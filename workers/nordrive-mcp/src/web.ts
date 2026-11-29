@@ -1,8 +1,11 @@
 // API pública para la web www.nordrivecars.com (sin sesión):
 //   GET  /api/web/coches      → coches publicados a la venta (solo datos públicos, ver lib/web-listings.ts toWebCar)
 //   POST /api/web/solicitud   → solicitud de información de un coche: se guarda en solicitudes_coche y avisa al móvil
+//   POST /api/web/pide-tu-coche → formulario «Pide tu coche» (antes Tally): se guarda en solicitudes_importacion y avisa
 // La web nunca toca la base de datos directamente: todo pasa por aquí con la clave de servicio.
-import { LEAD_RATE_LIMIT, WEB_ORIGINS, ipHash, leadNotice, toWebCar, validateLead, type LeadInput } from "../../../lib/web-listings"
+import {
+    LEAD_RATE_LIMIT, WEB_ORIGINS, carRequestNotice, ipHash, leadNotice, toWebCar, validateCarRequest, validateLead, type LeadInput,
+} from "../../../lib/web-listings"
 import { db, logCall } from "./db"
 import { notifyOwner } from "./push"
 import type { Env } from "./env"
@@ -71,6 +74,33 @@ export async function webApi(request: Request, env: Env, path: string): Promise<
         }
         await notifyOwner(client, env, leadNotice(car, lead))
         await logCall(client, { herramienta: "solicitud_web", ok: true, resumen: `${car.brand} ${car.model}: ${lead.nombre}` })
+        return json({ ok: true })
+    }
+
+    if (path === "/api/web/pide-tu-coche" && request.method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+        const check = validateCarRequest(body)
+        if (!check.ok) return check.robot ? json({ ok: true }) : json({ ok: false, error: check.error }, 400)
+        const req = check.request
+
+        const hash = await ipHash(request.headers.get("CF-Connecting-IP") ?? "desconocida", env.MCP_SECRET)
+        const since = new Date(Date.now() - 3600_000).toISOString()
+        const recent = await client.from("solicitudes_importacion").select("id", { count: "exact", head: true })
+            .gte("creado_en", since).or(`ip_hash.eq.${hash},email.eq.${req.email}`)
+        if ((recent.count ?? 0) >= LEAD_RATE_LIMIT) return json({ ok: false, error: "Ya hemos recibido tu solicitud. Te contactamos enseguida." }, 429)
+
+        const ins = await client.from("solicitudes_importacion").insert({ ...req, ip_hash: hash })
+        if (ins.error) {
+            // Red de seguridad: si no se puede guardar (p. ej. falta ejecutar supabase/2026-11_pide_tu_coche.sql), la solicitud
+            // no se pierde: llega igualmente por notificación con los datos de contacto y queda entera en mcp_logs
+            console.error("pide-tu-coche:", ins.error.message, JSON.stringify(req))
+            await notifyOwner(client, env, { ...carRequestNotice(req), body: `${req.telefono} · ${req.email}
+${req.coche_buscado.slice(0, 100)} · ${req.presupuesto}` })
+            await logCall(client, { herramienta: "pide_tu_coche_web", ok: false, resumen: `SIN GUARDAR · ${req.nombre} · ${req.telefono} · ${req.email}`, error: JSON.stringify(req) })
+            return json({ ok: true })
+        }
+        await notifyOwner(client, env, carRequestNotice(req))
+        await logCall(client, { herramienta: "pide_tu_coche_web", ok: true, resumen: `${req.nombre}: ${req.coche_buscado.slice(0, 120)}` })
         return json({ ok: true })
     }
 

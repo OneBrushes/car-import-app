@@ -2,7 +2,7 @@
 
 import {
   Car, MapPin, Scale, Archive, Home, FileText, TrendingUp, CheckSquare, Heart,
-  Map as MapIcon, Network, Wallet, EyeOff, Eye, Shield, PanelLeftClose, PanelLeftOpen, Calculator, Users, Newspaper, Landmark, Warehouse, Bot,
+  Map as MapIcon, Network, Wallet, EyeOff, Eye, Shield, PanelLeftClose, PanelLeftOpen, Calculator, Users, Newspaper, Landmark, Warehouse, Bot, Inbox,
   type LucideIcon,
 } from "lucide-react"
 import { useRouter } from "next/navigation"
@@ -54,6 +54,7 @@ export function getNavGroups(role: string | null | undefined, donationsVisible: 
       label: "Operaciones",
       items: [
         { id: "management", label: "Comprados", icon: Archive, roles: MANAGER_ROLES },
+        { id: "requests", label: "Solicitudes", icon: Inbox, roles: MANAGER_ROLES },
         { id: "customers", label: "Clientes", icon: Users, roles: MANAGER_ROLES },
         { id: "expenses", label: "Gastos", icon: Wallet, roles: IMPORTER_ROLES },
         { id: "fiscal", label: "Fiscal", icon: Landmark, roles: IMPORTER_ROLES },

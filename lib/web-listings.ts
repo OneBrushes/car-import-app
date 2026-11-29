@@ -94,7 +94,7 @@ export function leadNotice(car: { brand: string; model: string }, lead: Lead) {
     return {
         title: `📩 Solicitud: ${car.brand} ${car.model}`,
         body: [`${lead.nombre}${contacto ? ` · ${contacto}` : ""}`, lead.mensaje ? lead.mensaje.slice(0, 140) : null].filter(Boolean).join("\n"),
-        url: "/?tab=management",
+        url: "/?tab=requests",
         tag: `solicitud-${lead.coche_id}`,
     }
 }
@@ -108,3 +108,51 @@ export function whatsappLink(telefono: string, texto: string): string {
 
 /** Enlace a la ficha del coche en la web */
 export const webCarUrl = (id: string) => `${WEB_SITE_URL}/coches/?coche=${id}`
+
+// --- Formulario «Pide tu coche» (sustituye al de Tally) ---------------------------------------------------------------
+
+/** Campos del formulario (los mismos que las columnas de solicitudes_importacion) */
+export const CAR_REQUEST_FIELDS = ["region", "uso", "presupuesto", "coche_buscado", "plazo", "objetivo", "freno", "como_nos_conocio"] as const
+export type CarRequestField = (typeof CAR_REQUEST_FIELDS)[number]
+
+export const CAR_REQUEST_LABELS: Record<CarRequestField, string> = {
+    region: "De dónde es",
+    uso: "Uso",
+    presupuesto: "Presupuesto total",
+    coche_buscado: "Coche que busca",
+    plazo: "Cuándo lo quiere",
+    objetivo: "Qué quiere conseguir",
+    freno: "Qué le frena",
+    como_nos_conocio: "Cómo nos conoció",
+}
+
+export interface CarRequest extends Record<CarRequestField, string> { nombre: string; email: string; telefono: string }
+
+/** Valida el formulario «Pide tu coche». Todas las preguntas son obligatorias, como en Tally */
+export function validateCarRequest(input: Record<string, unknown>): { ok: true; request: CarRequest } | { ok: false; error: string; robot?: boolean } {
+    if (str(input.empresa, 200)) return { ok: false, error: "spam", robot: true }
+    const nombre = str(input.nombre, 100)
+    if (nombre.length < 2) return { ok: false, error: "Escribe tu nombre y apellidos" }
+    const email = str(input.email, 200).toLowerCase()
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) return { ok: false, error: "El correo electrónico no parece correcto" }
+    const telefono = str(input.telefono, 30).replace(/[^\d+ ]/g, "").replace(/\s+/g, " ").trim()
+    if (telefono.replace(/\D/g, "").length < 9) return { ok: false, error: "El teléfono no parece correcto" }
+    const answers = {} as Record<CarRequestField, string>
+    for (const f of CAR_REQUEST_FIELDS) {
+        const v = str(input[f], f === "coche_buscado" || f === "freno" ? 2000 : 200)
+        if (!v) return { ok: false, error: `Falta responder: ${CAR_REQUEST_LABELS[f]}` }
+        answers[f] = v
+    }
+    if (input.acepta !== true) return { ok: false, error: "Tienes que aceptar que usemos tus datos para contactarte" }
+    return { ok: true, request: { nombre, email, telefono, ...answers } }
+}
+
+/** Notificación al móvil cuando llega una solicitud «Pide tu coche» */
+export function carRequestNotice(r: Pick<CarRequest, "nombre" | "coche_buscado" | "presupuesto" | "plazo" | "telefono">) {
+    return {
+        title: `🚗 Pide tu coche: ${r.nombre}`,
+        body: [r.coche_buscado.replace(/\s+/g, " ").slice(0, 110), `${r.presupuesto} · ${r.plazo} · ${r.telefono}`].join("\n"),
+        url: "/?tab=requests",
+        tag: "pide-tu-coche",
+    }
+}
