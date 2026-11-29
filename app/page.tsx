@@ -35,7 +35,7 @@ import { ConnectionStatus } from "@/components/connection-status"
 import { LiveCursors } from "@/components/live-cursors"
 import { useAuth } from "@/components/auth-provider"
 import { Loader2, LogOut, User as UserIcon, Shield, Menu, FileSpreadsheet, Download, Bell, BellOff, BellRing } from "lucide-react"
-import { usePwa, IosInstallDialog, PushDialog } from "@/components/pwa"
+import { usePwa, IosInstallDialog, PushDialog, PushPrompt } from "@/components/pwa"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { cn } from "@/lib/utils"
 import {
@@ -249,6 +249,7 @@ export default function Home() {
       <LiveCursors />
       <IosInstallDialog open={pwa.iosHelpOpen} onOpenChange={pwa.setIosHelpOpen} />
       <PushDialog pwa={pwa} />
+      <PushPrompt pwa={pwa} enabled={isClaudeOwner} />
       <CommandPalette navGroups={navGroups} onNavigate={(tab) => handleTabSelect(tab as TabType)} />
       {/* Connection Status Indicator */}
       <ConnectionStatus />
