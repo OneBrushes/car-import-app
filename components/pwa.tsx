@@ -321,17 +321,25 @@ export function IosInstallDialog({ open, onOpenChange }: { open: boolean; onOpen
 // Sale abajo en iPhone/Android mientras no estén activadas. En iPhone el permiso solo se puede pedir con un toque del
 // usuario (no se puede pedir solo), por eso es un aviso con botón. «Ahora no» lo esconde unos días.
 
-const PROMPT_KEY = "nordrive-push-prompt-hasta"
-const isMobile = () => isIos() || /android/i.test(navigator.userAgent)
+// Clave nueva: así vuelve a salir aunque antes se pulsara «Ahora no»
+const PROMPT_KEY = "nordrive-push-prompt-v2"
+let reported = false
 
 export function PushPrompt({ pwa, enabled }: { pwa: Pwa; enabled: boolean }) {
   const [hidden, setHidden] = useState(true)
 
   useEffect(() => {
-    if (!enabled || !isMobile()) { setHidden(true); return }
+    if (!enabled) { setHidden(true); return }
     let until = 0
     try { until = Number(localStorage.getItem(PROMPT_KEY) || 0) } catch { /* sin almacenamiento */ }
     setHidden(Date.now() < until)
+  }, [enabled, pwa.push])
+
+  // Una vez por sesión: cómo ve este dispositivo las notificaciones (para poder ayudar si no se activan)
+  useEffect(() => {
+    if (!enabled || reported || pwa.push === "cargando" || pwa.push === "activado") return
+    reported = true
+    report("aviso mostrado", `estado = ${pwa.push}`)
   }, [enabled, pwa.push])
 
   const later = (days: number) => {
@@ -339,15 +347,22 @@ export function PushPrompt({ pwa, enabled }: { pwa: Pwa; enabled: boolean }) {
     setHidden(true)
   }
 
-  const show = enabled && !hidden && (pwa.push === "desactivado" || pwa.push === "instalar-primero" || pwa.push === "bloqueado")
-  if (!show) return null
+  if (!enabled || hidden || pwa.push === "cargando" || pwa.push === "activado") return null
 
   const ios = isIos()
-  const content = pwa.push === "instalar-primero"
-    ? { title: "Recibe los avisos en el iPhone", text: "Añade NorDrive a la pantalla de inicio y ábrela desde ese icono: así te llegan las solicitudes y los coches nuevos.", action: "Cómo hacerlo", onAction: () => pwa.setIosHelpOpen(true) }
-    : pwa.push === "bloqueado"
-      ? { title: "Las notificaciones están bloqueadas", text: ios ? "Ajustes del iPhone → Notificaciones → NorDrive → Permitir notificaciones. Luego vuelve aquí." : "Permítelas en los ajustes del navegador para este sitio.", action: "Comprobar", onAction: () => pwa.setPushOpen(true) }
-      : { title: "Activa las notificaciones", text: "Te avisamos al momento de solicitudes de la web, coches nuevos y cambios de precio.", action: "Activar", onAction: () => pwa.enablePush() }
+  const v = iosVersion()
+  const content =
+    pwa.push === "instalar-primero"
+      ? { title: "Recibe los avisos en el iPhone", text: "Añade NorDrive a la pantalla de inicio y ábrela desde ese icono: así te llegan las solicitudes y los coches nuevos.", action: "Cómo hacerlo", onAction: () => pwa.setIosHelpOpen(true) }
+      : pwa.push === "bloqueado"
+        ? { title: "Las notificaciones están bloqueadas", text: ios ? "Ajustes del iPhone → Notificaciones → NorDrive → Permitir notificaciones. Luego vuelve aquí." : "Permítelas en los ajustes del navegador para este sitio.", action: "Comprobar", onAction: () => pwa.setPushOpen(true) }
+        : pwa.push === "no-soportado"
+          ? ios
+            ? v != null && v < 16.4
+              ? { title: "Actualiza el iPhone", text: "Las notificaciones necesitan iOS 16.4 o posterior: Ajustes → General → Actualización de software.", action: "Entendido", onAction: () => later(14) }
+              : { title: "Este icono de NorDrive es antiguo", text: "Se añadió antes de que NorDrive fuera una app y con él el iPhone no deja recibir avisos. Bórralo, vuelve a añadirla desde Safari y ábrela desde el icono nuevo.", action: "Cómo hacerlo", onAction: () => pwa.setIosHelpOpen(true) }
+            : { title: "Este navegador no admite avisos", text: "Ábrela en Chrome, Edge o Safari actualizados, o instálala como app.", action: "Entendido", onAction: () => later(14) }
+          : { title: "Activa las notificaciones", text: "Te avisamos al momento de solicitudes de la web, coches nuevos y cambios de precio.", action: "Activar", onAction: () => pwa.enablePush() }
 
   return (
     <div className="fixed inset-x-3 z-50 animate-in slide-in-from-bottom-6 fade-in duration-300 md:left-auto md:right-6 md:w-96"
@@ -363,7 +378,7 @@ export function PushPrompt({ pwa, enabled }: { pwa: Pwa; enabled: boolean }) {
           </div>
         </div>
         <div className="mt-3 flex gap-2">
-          <button onClick={() => later(pwa.push === "bloqueado" ? 14 : 3)} className="flex-1 rounded-xl border px-3 py-2.5 text-sm font-medium">Ahora no</button>
+          <button onClick={() => later(1)} className="flex-1 rounded-xl border px-3 py-2.5 text-sm font-medium">Ahora no</button>
           <button onClick={content.onAction} disabled={pwa.busy}
             className="flex flex-[1.4] items-center justify-center gap-2 rounded-xl bg-primary px-3 py-2.5 text-sm font-semibold text-primary-foreground disabled:opacity-60">
             {pwa.busy && <Loader2 className="h-4 w-4 animate-spin" />} {content.action}
