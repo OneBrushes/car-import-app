@@ -70,7 +70,7 @@ begin
     'sent', (select count(*) from ses where sent),
     'people_sent', (select count(distinct visitor) from ses where sent),
     -- personas (aperturas) que llegaron al menos a cada pregunta
-    'by_step', coalesce((select jsonb_agg(jsonb_build_object('step', s, 'sessions', (select count(*) from ses where max_step >= s or (sent and s <= 11)))) order by s)
+    'by_step', coalesce((select jsonb_agg(jsonb_build_object('step', s, 'sessions', (select count(*) from ses where max_step >= s or (sent and s <= 11))) order by s)
                          from generate_series(1, 11) s), '[]'::jsonb),
     'by_day', coalesce((select jsonb_agg(d order by d->>'day') from (
         select jsonb_build_object('day', (opened_at at time zone 'Europe/Madrid')::date, 'opens', count(*), 'started', count(*) filter (where started), 'sent', count(*) filter (where sent)) d
