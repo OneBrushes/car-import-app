@@ -15,7 +15,8 @@
     "import:hacienda": "tsx scripts/import-hacienda.ts",
     "buscador": "tsx tools/buscador/run.ts",
     "revision:mobile": "tsx tools/revision-mobile/revisar.ts",
-    "buscador:simular": "tsx tools/buscador/run.ts --simular"
+    "buscador:simular": "tsx tools/buscador/run.ts --simular",
+    "subir-doc": "tsx scripts/subir-documento.ts"
   },
   "dependencies": {
     "@hookform/resolvers": "^3.10.0",
