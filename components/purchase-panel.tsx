@@ -21,6 +21,10 @@ import {
   displayName, documentPath, formatBytes, sniffMime, validateDocument, type CarDocument, type DocumentType,
 } from "@/lib/car-documents"
 import { webCarUrl, whatsappLink } from "@/lib/web-listings"
+import { rebuildSite } from "@/lib/blog"
+
+/** Vuelve a generar la web (páginas fijas de los coches para Google). Tarda 2–3 min; si falla, la regenera GitHub cada día */
+const refreshWebPages = () => rebuildSite().catch(e => console.warn("No se pudo regenerar la web:", e))
 
 const eur = (n: number | null | undefined) => (n == null ? "—" : `${Math.round(n).toLocaleString("es-ES")} €`)
 const today = () => new Date().toISOString().slice(0, 10)
@@ -591,6 +595,7 @@ function WebSection({ car, photos, run }: { car: PanelData["car"]; photos: numbe
     const p = priceValue()
     if (Number.isNaN(p)) { toast.error("Precio no válido"); return }
     run(() => supabase.from("inventory_cars").update({ precio_web: p, descripcion_web: descripcion.trim() || null }).eq("id", car.id), published ? "Guardado: la web se actualiza en un minuto" : "Guardado")
+      .then(ok => { if (ok && published) refreshWebPages() })
   }
   const toggle = () => {
     const p = priceValue()
@@ -598,6 +603,7 @@ function WebSection({ car, photos, run }: { car: PanelData["car"]; photos: numbe
     const patch: Record<string, unknown> = { publicado_web: !published, precio_web: p, descripcion_web: descripcion.trim() || null }
     if (!published) patch.publicado_web_en = new Date().toISOString()
     run(() => supabase.from("inventory_cars").update(patch).eq("id", car.id), published ? "Retirado de la web" : "Publicado: sale en la web en un minuto")
+      .then(ok => { if (ok) refreshWebPages() })
   }
   const setLeadState = async (id: string, estado: Solicitud["estado"]) => {
     const { error } = await supabase.from("solicitudes_coche").update({ estado }).eq("id", id)
