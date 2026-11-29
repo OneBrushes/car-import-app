@@ -3,7 +3,7 @@
 // Ficha de un coche de Comprados en un panel lateral (a pantalla completa en el móvil). Se abre al tocar un coche en el
 // tablero o en la lista. La parte de arriba cambia según la fase: pago (reservado), checklist (trámites) o fase.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
-import { ChevronLeft, ChevronRight, ExternalLink, Loader2, Plus, X } from "lucide-react"
+import { ChevronLeft, ChevronRight, Download, ExternalLink, Loader2, Plus, Upload, X } from "lucide-react"
 import { toast } from "sonner"
 import { supabase } from "@/lib/supabase"
 import { Sheet, SheetContent, SheetDescription, SheetTitle } from "@/components/ui/sheet"
@@ -16,6 +16,10 @@ import {
   type ClaudeEstimate, type ExpenseCategory, type LogisticStage, type PurchaseCar,
 } from "@/lib/purchases"
 import { cn } from "@/lib/utils"
+import {
+  DOCUMENTS_BUCKET, DOCUMENTS_TABLE, DOCUMENT_TYPES, DOCUMENT_TYPE_ICONS, DOCUMENT_TYPE_LABELS,
+  displayName, documentPath, formatBytes, sniffMime, validateDocument, type CarDocument, type DocumentType,
+} from "@/lib/car-documents"
 
 const eur = (n: number | null | undefined) => (n == null ? "—" : `${Math.round(n).toLocaleString("es-ES")} €`)
 const today = () => new Date().toISOString().slice(0, 10)
@@ -128,6 +132,7 @@ function PanelBody({ data, run }: { data: PanelData; run: Run }) {
 
       {t.reservado ? <PaymentSection car={car} run={run} /> : stage && <StageSection car={car} stage={stage} run={run} />}
       <ExpensesSection car={car} run={run} />
+      <DocumentsSection carId={car.id} />
       <Section title="Cuentas">
         {forecast ? (
           <dl className="space-y-1.5 text-sm">
@@ -406,5 +411,141 @@ function MoneyInput({ label, value, onChange }: { label: string; value: string; 
         <span className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 text-sm">€</span>
       </div>
     </label>
+  )
+}
+
+// --- Documentos (PDF, fotos, facturas) ---------------------------------------------------------------------------------
+
+type DocWithUrls = CarDocument & { viewUrl?: string; downloadUrl?: string }
+
+function DocumentsSection({ carId }: { carId: string }) {
+  const [docs, setDocs] = useState<DocWithUrls[] | null>(null)
+  const [missingTable, setMissingTable] = useState(false)
+  const [pending, setPending] = useState<{ file: File; nombre: string; tipo: DocumentType } | null>(null)
+  const [uploading, setUploading] = useState(false)
+  const fileRef = useRef<HTMLInputElement>(null)
+
+  const load = useCallback(async () => {
+    const { data, error } = await supabase.from(DOCUMENTS_TABLE).select("*").eq("comprado_id", carId).order("creado_en", { ascending: false })
+    if (error) { setMissingTable(/coche_documentos|PGRST205|42P01/.test(`${error.message} ${error.code ?? ""}`)); setDocs([]); return }
+    const list = (data ?? []) as CarDocument[]
+    // Enlaces firmados (1 hora): uno para abrir y otro que descarga con el nombre del documento.
+    // Son enlaces normales (<a>): el iPhone los abre sin bloquearlos como ventanas emergentes.
+    const bucket = supabase.storage.from(DOCUMENTS_BUCKET)
+    const urls = await Promise.all(list.map(async d => {
+      const ext = d.ruta_storage.split(".").pop()
+      const [view, down] = await Promise.all([
+        bucket.createSignedUrl(d.ruta_storage, 3600),
+        bucket.createSignedUrl(d.ruta_storage, 3600, { download: `${d.nombre}.${ext}` }),
+      ])
+      return { viewUrl: view.data?.signedUrl, downloadUrl: down.data?.signedUrl }
+    }))
+    setDocs(list.map((d, i) => ({ ...d, ...urls[i] })))
+  }, [carId])
+
+  useEffect(() => { setDocs(null); load() }, [load])
+
+  const pick = async (picked: File | undefined) => {
+    if (!picked) return
+    // Algunos archivos llegan sin tipo (p. ej. desde Archivos del iPhone): se deduce de los primeros bytes
+    const type = picked.type || sniffMime(new Uint8Array(await picked.slice(0, 16).arrayBuffer())) || ""
+    const file = type === picked.type ? picked : new File([picked], picked.name, { type })
+    const problem = validateDocument(type || null, file.size)
+    if (problem) { toast.error(problem); return }
+    setPending({ file, nombre: displayName(file.name), tipo: "otro" })
+  }
+
+  const upload = async () => {
+    if (!pending) return
+    const nombre = pending.nombre.trim() || displayName(pending.file.name)
+    setUploading(true)
+    try {
+      const path = documentPath(carId, nombre, pending.file.type)
+      const up = await supabase.storage.from(DOCUMENTS_BUCKET).upload(path, pending.file, { contentType: pending.file.type, upsert: false })
+      if (up.error) throw new Error(/bucket|not found/i.test(up.error.message) ? "Falta ejecutar supabase/2026-11_documentos_coches.sql en Supabase" : up.error.message)
+      const ins = await supabase.from(DOCUMENTS_TABLE).insert({ comprado_id: carId, nombre, tipo: pending.tipo, ruta_storage: path, tamano_bytes: pending.file.size })
+      if (ins.error) { await supabase.storage.from(DOCUMENTS_BUCKET).remove([path]); throw new Error(ins.error.message) }
+      toast.success("Documento subido")
+      setPending(null)
+      await load()
+    } catch (e) {
+      toast.error(`No se pudo subir: ${e instanceof Error ? e.message : String(e)}`)
+    } finally { setUploading(false) }
+  }
+
+  const remove = async (d: CarDocument) => {
+    if (!window.confirm(`¿Borrar «${d.nombre}»?`)) return
+    const del = await supabase.from(DOCUMENTS_TABLE).delete().eq("id", d.id)
+    if (del.error) { toast.error(del.error.message); return }
+    await supabase.storage.from(DOCUMENTS_BUCKET).remove([d.ruta_storage])
+    toast.success("Documento borrado")
+    load()
+  }
+
+  return (
+    <Section title="Documentos" right={docs && docs.length > 0 ? <span className="text-xs text-muted-foreground">{docs.length}</span> : undefined}>
+      {missingTable ? (
+        <p className="text-sm text-muted-foreground">Falta ejecutar <code>supabase/2026-11_documentos_coches.sql</code> en Supabase.</p>
+      ) : docs === null ? (
+        <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+      ) : (
+        <>
+          {docs.length > 0 ? (
+            <ul className="mb-3 divide-y rounded-lg border">
+              {docs.map(d => (
+                <li key={d.id} className="flex items-center gap-2 py-1.5 pl-3 pr-1 text-sm">
+                  <span className="text-base" aria-hidden>{DOCUMENT_TYPE_ICONS[d.tipo] ?? "📎"}</span>
+                  <a href={d.viewUrl} target="_blank" rel="noopener noreferrer" className="min-w-0 flex-1 py-1">
+                    <p className="truncate font-medium">{d.nombre}</p>
+                    <p className="text-xs text-muted-foreground">{[DOCUMENT_TYPE_LABELS[d.tipo] ?? d.tipo, shortDate(d.creado_en), formatBytes(d.tamano_bytes)].filter(Boolean).join(" · ")}</p>
+                  </a>
+                  {d.downloadUrl && (
+                    <a href={d.downloadUrl} className="rounded-md p-2.5 text-muted-foreground hover:bg-accent hover:text-foreground" aria-label={`Descargar ${d.nombre}`}>
+                      <Download className="h-4 w-4" />
+                    </a>
+                  )}
+                  <button onClick={() => remove(d)} className="rounded-md p-2.5 text-muted-foreground hover:bg-accent hover:text-destructive" aria-label={`Borrar ${d.nombre}`}>
+                    <X className="h-4 w-4" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            !pending && <p className="mb-3 text-sm text-muted-foreground">Sin documentos. Sube aquí reservas, facturas, la ficha técnica…</p>
+          )}
+
+          {/* PDF o imagen: en el iPhone deja elegir entre Fotos, Cámara y Archivos */}
+          <input ref={fileRef} type="file" accept="application/pdf,image/*" className="hidden"
+            onChange={e => { pick(e.target.files?.[0]); e.target.value = "" }} />
+
+          {pending ? (
+            <div className="space-y-2 rounded-lg border bg-muted/30 p-3">
+              <p className="truncate text-xs text-muted-foreground">{pending.file.name} · {formatBytes(pending.file.size)}</p>
+              {/* text-base en el móvil: con menos de 16 px el iPhone hace zoom al escribir */}
+              <input value={pending.nombre} onChange={e => setPending({ ...pending, nombre: e.target.value })} placeholder="Nombre"
+                className="w-full rounded-md border bg-background px-3 py-2 text-base outline-none focus:ring-2 focus:ring-ring sm:text-sm" />
+              <div className="flex flex-wrap gap-1.5">
+                {DOCUMENT_TYPES.map(t => (
+                  <button key={t} onClick={() => setPending({ ...pending, tipo: t })}
+                    className={cn("rounded-full border px-3 py-1.5 text-xs font-medium", pending.tipo === t ? "border-primary bg-primary text-primary-foreground" : "hover:bg-accent")}>
+                    {DOCUMENT_TYPE_ICONS[t]} {DOCUMENT_TYPE_LABELS[t]}
+                  </button>
+                ))}
+              </div>
+              <div className="flex gap-2">
+                <button onClick={upload} disabled={uploading} className="flex flex-1 items-center justify-center gap-2 rounded-md bg-primary px-3 py-2.5 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-60">
+                  {uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />} Subir
+                </button>
+                <button onClick={() => setPending(null)} disabled={uploading} className="rounded-md border px-3 py-2.5 text-sm">Cancelar</button>
+              </div>
+            </div>
+          ) : (
+            <button onClick={() => fileRef.current?.click()} className="flex w-full flex-wrap items-center justify-center gap-x-2 gap-y-0.5 rounded-lg border border-dashed px-3 py-3 text-sm font-medium hover:bg-accent">
+              <Upload className="h-4 w-4" /> Subir documento <span className="text-xs font-normal text-muted-foreground">PDF o imagen, máx. 20 MB</span>
+            </button>
+          )}
+        </>
+      )}
+    </Section>
   )
 }

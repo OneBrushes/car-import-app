@@ -34,6 +34,10 @@ import { notifyOwner } from "./push"
 import {
     EXPENSE_CATEGORIES, PURCHASE_STAGE_BY_NAME, PURCHASE_STAGE_NAMES, purchaseText, stagePatch, type PurchaseCar,
 } from "../../../lib/purchases"
+import {
+    DOCUMENTS_BUCKET, DOCUMENTS_TABLE, DOCUMENT_TYPES, MAX_DOCUMENT_BYTES, documentPath, documentsText, formatBytes, sniffMime, validateDocument,
+    type CarDocument,
+} from "../../../lib/car-documents"
 import { reviewChangeLines } from "../../../lib/listing-check"
 import { CARS_TABLE, CONTACTS_TABLE, costSettings, db, logCall, ownerId } from "./db"
 import { publicPrefix, pruneCarFolder, refreshFromListing, samePhoto, storePhotos, type StoredPhotos } from "./photos"
@@ -668,6 +672,94 @@ export function buildServer(env: Env): McpServer {
             const cars = (data ?? []) as PurchaseCar[]
             const text = cars.length ? cars.map(purchaseText).join("\n\n") : "No hay coches en Comprados con ese filtro."
             return { result: { content: [{ type: "text", text }] }, resumen: `${cars.length} coche(s)` }
+        }),
+    )
+
+
+    // --- Documentos de los coches de Comprados (bucket privado documentos-coches) --------------------------------------
+
+    const docsMissing = (msg: string) => /coche_documentos|PGRST205|42P01|bucket/i.test(msg)
+        ? `${msg} — falta ejecutar supabase/2026-11_documentos_coches.sql en Supabase` : msg
+
+    async function listDocuments(compradoId: string, withLinks: boolean): Promise<string> {
+        const { data, error } = await client.from(DOCUMENTS_TABLE).select("*").eq("comprado_id", compradoId).order("creado_en", { ascending: false })
+        if (error) throw new Error(docsMissing(`${error.message} ${error.code ?? ""}`))
+        const docs = (data ?? []) as CarDocument[]
+        const urls: Record<string, string | undefined> = {}
+        if (withLinks && docs.length) {
+            const signed = await client.storage.from(DOCUMENTS_BUCKET).createSignedUrls(docs.map(d => d.ruta_storage), 3600)
+            docs.forEach((d, i) => { urls[d.id] = signed.data?.[i]?.signedUrl ?? undefined })
+        }
+        return documentsText(docs, urls)
+    }
+
+    server.registerTool(
+        "subir_documento",
+        {
+            title: "Subir documento a un coche de Comprados",
+            description:
+                "Guarda un documento (PDF o imagen: reserva del viaje, factura, ficha técnica, informe…) en un coche de Comprados. " +
+                "Pasa el archivo en base64 (archivo_base64) o una URL pública (url), solo una de las dos. Máximo 20 MB. " +
+                "Tipos: viaje, tramites, factura, informe, otro. Acepta el id de Comprados o el del coche de Claude.",
+            inputSchema: {
+                comprado_id: z.string().uuid().describe("id de Comprados (o del coche de Claude)"),
+                nombre: z.string().trim().min(1).max(120).describe("Nombre para mostrar, p. ej. 'Reserva hotel Múnich'"),
+                tipo: z.enum(DOCUMENT_TYPES).default("otro"),
+                archivo_base64: z.string().optional().describe("Contenido del archivo en base64 (se admite el prefijo data:...;base64,)"),
+                url: z.string().url().optional().describe("URL pública https del archivo"),
+            },
+        },
+        async ({ comprado_id, nombre, tipo, archivo_base64, url }) => logged(client, "subir_documento", async () => {
+            if (!archivo_base64 === !url) return { result: errorResult("Pasa el archivo en archivo_base64 o en url (solo una de las dos).") }
+            const car = await findPurchase(comprado_id)
+            if (!car) return { result: errorResult(`No hay ningún coche tuyo en Comprados con id ${comprado_id}.`) }
+
+            let bytes: Uint8Array
+            if (archivo_base64) {
+                const clean = archivo_base64.replace(/^data:[^,]*,/, "").replace(/\s+/g, "")
+                if (clean.length > Math.ceil(MAX_DOCUMENT_BYTES / 3) * 4 + 4) return { result: errorResult("El archivo pasa de 20 MB.") }
+                try { bytes = Uint8Array.from(atob(clean), c => c.charCodeAt(0)) } catch { return { result: errorResult("archivo_base64 no es base64 válido.") } }
+            } else {
+                if (!url!.startsWith("https://")) return { result: errorResult("La URL tiene que ser https.") }
+                const res = await fetch(url!, { redirect: "follow" })
+                if (!res.ok) return { result: errorResult(`No se pudo descargar el archivo (HTTP ${res.status}).`) }
+                const declared = Number(res.headers.get("content-length") ?? 0)
+                if (declared > MAX_DOCUMENT_BYTES) return { result: errorResult(`El archivo pesa ${formatBytes(declared)}: el máximo son 20 MB.`) }
+                bytes = new Uint8Array(await res.arrayBuffer())
+            }
+            const mime = sniffMime(bytes)
+            const problem = validateDocument(mime, bytes.length)
+            if (problem) return { result: errorResult(problem) }
+
+            const path = documentPath(car.id, nombre, mime!)
+            const up = await client.storage.from(DOCUMENTS_BUCKET).upload(path, bytes, { contentType: mime!, upsert: false })
+            if (up.error) throw new Error(docsMissing(up.error.message))
+            const ins = await client.from(DOCUMENTS_TABLE).insert({ comprado_id: car.id, nombre, tipo, ruta_storage: path, tamano_bytes: bytes.length })
+            if (ins.error) {
+                await client.storage.from(DOCUMENTS_BUCKET).remove([path])
+                throw new Error(docsMissing(`${ins.error.message} ${ins.error.code ?? ""}`))
+            }
+            const list = await listDocuments(car.id, false)
+            return {
+                result: { content: [{ type: "text", text: `Subido «${nombre}» (${formatBytes(bytes.length)}) a ${car.brand} ${car.model}.\nDocumentos:\n${list}` }] },
+                carId: car.coche_claude_id ?? null,
+                resumen: `${car.brand} ${car.model}: ${nombre} (${tipo}, ${formatBytes(bytes.length)})`,
+            }
+        }),
+    )
+
+    server.registerTool(
+        "listar_documentos",
+        {
+            title: "Listar documentos de un coche de Comprados",
+            description: "Documentos de un coche de Comprados con un enlace temporal (1 hora) para abrir cada uno. Acepta el id de Comprados o el del coche de Claude.",
+            inputSchema: { comprado_id: z.string().uuid().describe("id de Comprados (o del coche de Claude)") },
+        },
+        async ({ comprado_id }) => logged(client, "listar_documentos", async () => {
+            const car = await findPurchase(comprado_id)
+            if (!car) return { result: errorResult(`No hay ningún coche tuyo en Comprados con id ${comprado_id}.`) }
+            const text = await listDocuments(car.id, true)
+            return { result: { content: [{ type: "text", text: `${car.brand} ${car.model}:\n${text}` }] }, carId: car.coche_claude_id ?? null, resumen: `${car.brand} ${car.model}` }
         }),
     )
 
