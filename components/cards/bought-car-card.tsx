@@ -175,6 +175,9 @@ export function BoughtCarCard({ car, onAddExpense, onRemoveExpense, onMarkAsSold
             {isClientCar && (
               <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-warning/10 text-warning">{car.client_name}</span>
             )}
+            {car.publicado_web && car.status !== "sold" && (
+              <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-success/10 text-success">🌐 En la web</span>
+            )}
             {car.invoice_number && (
               <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-muted text-muted-foreground">{car.invoice_number}</span>
             )}

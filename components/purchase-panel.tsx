@@ -20,6 +20,7 @@ import {
   DOCUMENTS_BUCKET, DOCUMENTS_TABLE, DOCUMENT_TYPES, DOCUMENT_TYPE_ICONS, DOCUMENT_TYPE_LABELS,
   displayName, documentPath, formatBytes, sniffMime, validateDocument, type CarDocument, type DocumentType,
 } from "@/lib/car-documents"
+import { webCarUrl, whatsappLink } from "@/lib/web-listings"
 
 const eur = (n: number | null | undefined) => (n == null ? "—" : `${Math.round(n).toLocaleString("es-ES")} €`)
 const today = () => new Date().toISOString().slice(0, 10)
@@ -133,6 +134,7 @@ function PanelBody({ data, run }: { data: PanelData; run: Run }) {
       {t.reservado ? <PaymentSection car={car} run={run} /> : stage && <StageSection car={car} stage={stage} run={run} />}
       <ExpensesSection car={car} run={run} />
       <DocumentsSection carId={car.id} />
+      {car.status !== "sold" && <WebSection car={car} photos={photo?.all.length ?? 0} run={run} />}
       <Section title="Cuentas">
         {forecast ? (
           <dl className="space-y-1.5 text-sm">
@@ -546,6 +548,144 @@ function DocumentsSection({ carId }: { carId: string }) {
           )}
         </>
       )}
+    </Section>
+  )
+}
+
+// --- Venta en la web (www.nordrivecars.com/coches) y solicitudes de información --------------------------------------
+
+type WebFields = { publicado_web?: boolean | null; precio_web?: number | string | null; descripcion_web?: string | null; publicado_web_en?: string | null }
+
+interface Solicitud {
+  id: string; nombre: string; email: string | null; telefono: string | null; mensaje: string | null
+  estado: "nueva" | "atendida" | "descartada"; creado_en: string
+}
+
+function WebSection({ car, photos, run }: { car: PanelData["car"]; photos: number; run: Run }) {
+  const web = car as PanelData["car"] & WebFields
+  const published = !!web.publicado_web
+  const [precio, setPrecio] = useState(web.precio_web != null ? String(web.precio_web) : "")
+  const [descripcion, setDescripcion] = useState(web.descripcion_web ?? "")
+  const [leads, setLeads] = useState<Solicitud[] | null>(null)
+  const [missing, setMissing] = useState(false)
+  const title = `${car.brand} ${car.model}`
+
+  useEffect(() => {
+    setPrecio(web.precio_web != null ? String(web.precio_web) : "")
+    setDescripcion(web.descripcion_web ?? "")
+  }, [web.precio_web, web.descripcion_web])
+
+  const loadLeads = useCallback(async () => {
+    const { data, error } = await supabase.from("solicitudes_coche").select("*").eq("comprado_id", car.id).order("creado_en", { ascending: false })
+    if (error) { setMissing(/solicitudes_coche|PGRST205|42P01/.test(`${error.message} ${error.code ?? ""}`)); setLeads([]); return }
+    setLeads((data ?? []) as Solicitud[])
+  }, [car.id])
+  useEffect(() => { loadLeads() }, [loadLeads])
+
+  const dirty = precio !== (web.precio_web != null ? String(web.precio_web) : "") || descripcion !== (web.descripcion_web ?? "")
+  const priceValue = () => {
+    const v = precio.trim() === "" ? null : Number(precio.replace(/\./g, "").replace(",", "."))
+    return v == null || (Number.isFinite(v) && v > 0) ? v : NaN
+  }
+  const save = () => {
+    const p = priceValue()
+    if (Number.isNaN(p)) { toast.error("Precio no válido"); return }
+    run(() => supabase.from("inventory_cars").update({ precio_web: p, descripcion_web: descripcion.trim() || null }).eq("id", car.id), published ? "Guardado: la web se actualiza en un minuto" : "Guardado")
+  }
+  const toggle = () => {
+    const p = priceValue()
+    if (Number.isNaN(p)) { toast.error("Precio no válido"); return }
+    const patch: Record<string, unknown> = { publicado_web: !published, precio_web: p, descripcion_web: descripcion.trim() || null }
+    if (!published) patch.publicado_web_en = new Date().toISOString()
+    run(() => supabase.from("inventory_cars").update(patch).eq("id", car.id), published ? "Retirado de la web" : "Publicado: sale en la web en un minuto")
+  }
+  const setLeadState = async (id: string, estado: Solicitud["estado"]) => {
+    const { error } = await supabase.from("solicitudes_coche").update({ estado }).eq("id", id)
+    if (error) toast.error(error.message)
+    else loadLeads()
+  }
+
+  if (missing) {
+    return (
+      <Section title="Venta en la web">
+        <p className="text-sm text-muted-foreground">Falta ejecutar <code>supabase/2026-11_web_coches.sql</code> en Supabase.</p>
+      </Section>
+    )
+  }
+
+  const nuevas = (leads ?? []).filter(l => l.estado === "nueva").length
+
+  return (
+    <Section title="Venta en la web" right={published ? (
+      <a href={webCarUrl(car.id)} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline">
+        Ver en la web <ExternalLink className="h-3 w-3" />
+      </a>
+    ) : undefined}>
+      <div className="space-y-3">
+        <button onClick={toggle} role="switch" aria-checked={published}
+          className={cn("flex w-full items-center justify-between gap-3 rounded-lg border p-3 text-left transition-colors",
+            published ? "border-success/40 bg-success/5" : "hover:bg-accent")}>
+          <span className="min-w-0">
+            <span className="block text-sm font-medium">{published ? "🌐 Publicado en nordrivecars.com" : "No está en la web"}</span>
+            <span className="block text-xs text-muted-foreground">
+              {published ? `Desde ${shortDate(web.publicado_web_en)} · toca para retirarlo` : "Toca para publicarlo en «Coches en venta»"}
+            </span>
+          </span>
+          <span className={cn("relative h-6 w-11 shrink-0 rounded-full transition-colors", published ? "bg-success" : "bg-muted-foreground/30")}>
+            <span className={cn("absolute top-0.5 h-5 w-5 rounded-full bg-white shadow transition-all", published ? "left-[22px]" : "left-0.5")} />
+          </span>
+        </button>
+
+        <MoneyInput label="Precio de venta en la web (vacío = «Consultar precio»)" value={precio} onChange={setPrecio} />
+        <label className="block text-xs text-muted-foreground">
+          Descripción del anuncio
+          <textarea value={descripcion} onChange={e => setDescripcion(e.target.value)} rows={4} maxLength={3000}
+            placeholder="Estado, extras, mantenimiento, garantía…"
+            className="mt-1 w-full rounded-md border bg-background px-3 py-2 text-base text-foreground outline-none focus:ring-2 focus:ring-ring sm:text-sm" />
+        </label>
+        <p className="text-xs text-muted-foreground">
+          {photos ? `Salen las ${photos} fotos del coche.` : "⚠️ Este coche no tiene fotos: en la web saldrá sin imagen."} Nunca se publica lo que te costó, los gastos ni los documentos.
+        </p>
+        {dirty && (
+          <button onClick={save} className="w-full rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground hover:bg-primary/90">Guardar</button>
+        )}
+      </div>
+
+      <div className="mt-5">
+        <h4 className="mb-2 flex items-center gap-2 text-sm font-medium">
+          Solicitudes de información
+          {nuevas > 0 && <span className="rounded-full bg-primary px-2 py-0.5 text-[11px] font-semibold text-primary-foreground">{nuevas} nueva{nuevas > 1 ? "s" : ""}</span>}
+        </h4>
+        {leads === null ? (
+          <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+        ) : leads.length === 0 ? (
+          <p className="text-sm text-muted-foreground">{published ? "Aún no ha preguntado nadie. Te llegará una notificación al móvil." : "Cuando lo publiques, las solicitudes de la web llegarán aquí."}</p>
+        ) : (
+          <ul className="space-y-2">
+            {leads.map(l => {
+              const greeting = `Hola ${l.nombre.split(" ")[0]}, te escribo de NorDrive por el ${title} que viste en nuestra web.`
+              return (
+                <li key={l.id} className={cn("rounded-lg border p-3 text-sm", l.estado === "nueva" ? "border-primary/40 bg-primary/5" : "opacity-75")}>
+                  <div className="flex items-baseline justify-between gap-2">
+                    <p className="font-medium">{l.nombre}</p>
+                    <span className="shrink-0 text-xs text-muted-foreground">{ago(l.creado_en)}</span>
+                  </div>
+                  <p className="text-xs text-muted-foreground">{[l.telefono, l.email].filter(Boolean).join(" · ")}</p>
+                  {l.mensaje && <p className="mt-1.5 whitespace-pre-line">{l.mensaje}</p>}
+                  <div className="mt-2 flex flex-wrap gap-1.5">
+                    {l.telefono && <a href={`tel:${l.telefono.replace(/\s/g, "")}`} className="rounded-full border px-3 py-1 text-xs font-medium hover:bg-accent">📞 Llamar</a>}
+                    {l.telefono && <a href={whatsappLink(l.telefono, greeting)} target="_blank" rel="noopener noreferrer" className="rounded-full border px-3 py-1 text-xs font-medium hover:bg-accent">💬 WhatsApp</a>}
+                    {l.email && <a href={`mailto:${l.email}?subject=${encodeURIComponent(title)}&body=${encodeURIComponent(greeting)}`} className="rounded-full border px-3 py-1 text-xs font-medium hover:bg-accent">✉️ Email</a>}
+                    {l.estado === "nueva"
+                      ? <button onClick={() => setLeadState(l.id, "atendida")} className="rounded-full border px-3 py-1 text-xs font-medium hover:bg-accent">✓ Atendida</button>
+                      : <button onClick={() => setLeadState(l.id, "nueva")} className="rounded-full px-3 py-1 text-xs text-muted-foreground hover:bg-accent">Marcar como nueva</button>}
+                  </div>
+                </li>
+              )
+            })}
+          </ul>
+        )}
+      </div>
     </Section>
   )
 }

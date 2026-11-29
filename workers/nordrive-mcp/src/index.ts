@@ -13,6 +13,7 @@ import { CARS_TABLE, costSettings, db, logCall, ownerId } from "./db"
 import { reviewCars, runDailyBatch, saveReviews, saveSummary, reviewableCars, SUMMARY_TABLE } from "./revision"
 import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewedToday, type CarRow } from "../../../lib/listing-check"
 import type { Env } from "./env"
+import { webApi } from "./web"
 import { deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
 
 const SCOPE = "coches"
@@ -92,6 +93,7 @@ async function defaultHandler(request: Request, env: Env): Promise<Response> {
     if (url.pathname === "/api/revision") return revisionApi(request, env)
     if (url.pathname.startsWith("/api/anuncios/")) return localReviewApi(request, env, url.pathname)
     if (url.pathname.startsWith("/api/push/")) return pushApi(request, env, url.pathname)
+    if (url.pathname.startsWith("/api/web/")) return webApi(request, env, url.pathname)
     if (url.pathname !== "/authorize") return text("No encontrado", 404)
 
     const oauth = env.OAUTH_PROVIDER

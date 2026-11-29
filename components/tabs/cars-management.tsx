@@ -154,7 +154,8 @@ export function CarsManagement({ isActive = true }: { isActive?: boolean }) {
         // Reservado (señal pagada) y coche de Claude del que viene
         senal: car.senal != null ? Number(car.senal) : null,
         coche_claude_id: car.coche_claude_id ?? null,
-        photo: photos.get(car.id) ?? null
+        photo: photos.get(car.id) ?? null,
+        publicado_web: !!car.publicado_web
       }))
 
       setBoughtCars(formattedCars)
