@@ -3,6 +3,8 @@
 // Pestaña «Solicitudes»: lo que llega desde la web www.nordrivecars.com
 //   - «Pide tu coche»: el formulario de la web (antes Tally) → tabla solicitudes_importacion
 //   - «Coches en venta»: «Solicitar información» de un coche publicado → tabla solicitudes_coche
+//   - «Estadísticas»: cuánta gente ve el formulario, lo empieza, hasta dónde llega y lo envía
+//   - «Reseñas web»: las reseñas de la portada de la web (crear, editar, ocultar, ordenar)
 import { useCallback, useEffect, useMemo, useState } from "react"
 import { Inbox, Loader2, RefreshCw } from "lucide-react"
 import { toast } from "sonner"
@@ -10,6 +12,8 @@ import { supabase } from "@/lib/supabase"
 import { CAR_REQUEST_FIELDS, CAR_REQUEST_LABELS, whatsappLink } from "@/lib/web-listings"
 import { OPEN_CAR_EVENT, type OpenCarDetail } from "@/components/command-palette"
 import { cn } from "@/lib/utils"
+import { FormStatsView } from "@/components/requests/form-stats"
+import { WebReviewsEditor } from "@/components/requests/web-reviews-editor"
 
 type ImportState = "nueva" | "contactada" | "cliente" | "descartada"
 type CarLeadState = "nueva" | "atendida" | "descartada"
@@ -46,7 +50,7 @@ function ago(iso: string) {
 const missingTable = (msg: string, table: string) => new RegExp(`${table}|PGRST205|42P01`).test(msg)
 
 export function RequestsTab({ isActive }: { isActive: boolean }) {
-  const [view, setView] = useState<"import" | "cars">("import")
+  const [view, setView] = useState<"import" | "cars" | "stats" | "reviews">("import")
   const [onlyOpen, setOnlyOpen] = useState(true)
   const [imports, setImports] = useState<ImportRequest[] | null>(null)
   const [carLeads, setCarLeads] = useState<CarLead[] | null>(null)
@@ -92,7 +96,7 @@ export function RequestsTab({ isActive }: { isActive: boolean }) {
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
         <div>
           <h2 className="mb-1 text-2xl font-semibold tracking-tight">Solicitudes</h2>
-          <p className="text-muted-foreground">Lo que te llega desde la web: el formulario «Pide tu coche» y las preguntas de los coches en venta.</p>
+          <p className="text-muted-foreground">Lo que te llega desde la web: el formulario «Pide tu coche», las preguntas de los coches en venta, sus estadísticas y las reseñas.</p>
         </div>
         <button onClick={load} disabled={loading} className="inline-flex items-center gap-2 self-start rounded-md border px-3 py-1.5 text-sm hover:bg-accent disabled:opacity-60">
           <RefreshCw className={cn("h-4 w-4", loading && "animate-spin")} /> Actualizar
@@ -100,8 +104,8 @@ export function RequestsTab({ isActive }: { isActive: boolean }) {
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <div className="flex rounded-lg bg-muted p-1">
-          {([["import", "Pide tu coche", newImports], ["cars", "Coches en venta", newCars]] as const).map(([id, label, n]) => (
+        <div className="flex flex-wrap rounded-lg bg-muted p-1">
+          {([["import", "Pide tu coche", newImports], ["cars", "Coches en venta", newCars], ["stats", "Estadísticas", 0], ["reviews", "Reseñas web", 0]] as const).map(([id, label, n]) => (
             <button key={id} onClick={() => setView(id)}
               className={cn("flex items-center gap-2 rounded-md px-3 py-1.5 text-sm font-medium transition-all", view === id ? "bg-background text-foreground shadow-xs" : "text-muted-foreground")}>
               {label}
@@ -109,13 +113,17 @@ export function RequestsTab({ isActive }: { isActive: boolean }) {
             </button>
           ))}
         </div>
-        <label className="ml-auto flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
+        {(view === "import" || view === "cars") && <label className="ml-auto flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
           <input type="checkbox" checked={onlyOpen} onChange={e => setOnlyOpen(e.target.checked)} className="h-4 w-4 accent-primary" />
           Solo pendientes
-        </label>
+        </label>}
       </div>
 
-      {imports === null ? (
+      {view === "stats" ? (
+        <FormStatsView recent={imports ?? []} />
+      ) : view === "reviews" ? (
+        <WebReviewsEditor />
+      ) : imports === null ? (
         <div className="flex justify-center p-12"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div>
       ) : view === "import" ? (
         missing.import ? <Missing file="supabase/2026-11_pide_tu_coche.sql" /> : shownImports.length === 0 ? (
