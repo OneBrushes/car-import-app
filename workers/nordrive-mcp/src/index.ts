@@ -14,7 +14,7 @@ import { reviewCars, runDailyBatch, saveReviews, saveSummary, reviewableCars, SU
 import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewedToday, type CarRow } from "../../../lib/listing-check"
 import type { Env } from "./env"
 import { webApi } from "./web"
-import { deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
+import { PUSH_TABLE, deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
 
 const SCOPE = "coches"
 
@@ -214,9 +214,21 @@ async function pushApi(request: Request, env: Env, path: string): Promise<Respon
     const action = path.slice("/api/push/".length)
     try {
         if (action === "clave" && request.method === "GET") return json({ publicKey: env.VAPID_PUBLIC_KEY })
+        if (action === "estado" && request.method === "GET") {
+            const endpoint = new URL(request.url).searchParams.get("endpoint") ?? ""
+            const { data, error } = await client.from(PUSH_TABLE).select("ultimo_envio, fallos, dispositivo").eq("user_id", owner.userId).eq("endpoint", endpoint).maybeSingle()
+            if (error) return json({ error: error.message }, 500)
+            return json({ registrado: !!data, ultimo_envio: data?.ultimo_envio ?? null, fallos: data?.fallos ?? 0, dispositivo: data?.dispositivo ?? null })
+        }
         if (request.method !== "POST") return json({ error: "Método no permitido" }, 405)
         const body = (await request.json().catch(() => ({}))) as {
             subscription?: { endpoint?: string; keys?: { p256dh?: string; auth?: string } }; dispositivo?: string; endpoint?: string
+        }
+        if (action === "diagnostico") {
+            // El móvil avisa de en qué paso ha fallado al activar las notificaciones (para poder verlo en mcp_logs)
+            const info = body as Record<string, unknown>
+            await logCall(client, { herramienta: "push_diagnostico", ok: false, resumen: `${String(info.paso ?? "?")} · ${String(info.dispositivo ?? "?")}`.slice(0, 200), error: JSON.stringify(info).slice(0, 1000) })
+            return json({ ok: true })
         }
         if (action === "suscribir") {
             const s = body.subscription

@@ -35,7 +35,7 @@ import { ConnectionStatus } from "@/components/connection-status"
 import { LiveCursors } from "@/components/live-cursors"
 import { useAuth } from "@/components/auth-provider"
 import { Loader2, LogOut, User as UserIcon, Shield, Menu, FileSpreadsheet, Download, Bell, BellOff, BellRing } from "lucide-react"
-import { usePwa, IosInstallDialog } from "@/components/pwa"
+import { usePwa, IosInstallDialog, PushDialog } from "@/components/pwa"
 import { Sheet, SheetContent, SheetTitle } from "@/components/ui/sheet"
 import { cn } from "@/lib/utils"
 import {
@@ -248,6 +248,7 @@ export default function Home() {
     <div className="min-h-screen bg-background text-foreground flex relative w-full overflow-x-clip">
       <LiveCursors />
       <IosInstallDialog open={pwa.iosHelpOpen} onOpenChange={pwa.setIosHelpOpen} />
+      <PushDialog pwa={pwa} />
       <CommandPalette navGroups={navGroups} onNavigate={(tab) => handleTabSelect(tab as TabType)} />
       {/* Connection Status Indicator */}
       <ConnectionStatus />
@@ -354,27 +355,11 @@ export default function Home() {
                     <span>{pwa.ios ? "Añadir a pantalla de inicio" : "Instalar app"}</span>
                   </DropdownMenuItem>
                 )}
-                {isClaudeOwner && pwa.push !== "cargando" && pwa.push !== "no-soportado" && (
-                  pwa.push === "activado" ? (
-                    <>
-                      <DropdownMenuItem disabled={pwa.busy} onClick={() => pwa.testPush()}>
-                        <BellRing className="mr-2 h-4 w-4" />
-                        <span>Enviar notificación de prueba</span>
-                      </DropdownMenuItem>
-                      <DropdownMenuItem disabled={pwa.busy} onClick={() => pwa.disablePush()}>
-                        <BellOff className="mr-2 h-4 w-4" />
-                        <span>Desactivar notificaciones</span>
-                      </DropdownMenuItem>
-                    </>
-                  ) : (
-                    <DropdownMenuItem
-                      disabled={pwa.busy || pwa.push === "bloqueado"}
-                      onClick={() => pwa.enablePush()}
-                    >
-                      <Bell className="mr-2 h-4 w-4" />
-                      <span>{pwa.push === "bloqueado" ? "Notificaciones bloqueadas (ajustes)" : "Activar notificaciones"}</span>
-                    </DropdownMenuItem>
-                  )
+                {isClaudeOwner && (
+                  <DropdownMenuItem onClick={() => pwa.setPushOpen(true)}>
+                    {pwa.push === "activado" ? <BellRing className="mr-2 h-4 w-4" /> : pwa.push === "bloqueado" ? <BellOff className="mr-2 h-4 w-4" /> : <Bell className="mr-2 h-4 w-4" />}
+                    <span>Notificaciones{pwa.push === "activado" ? " · activadas" : ""}</span>
+                  </DropdownMenuItem>
                 )}
                 <DropdownMenuItem onClick={() => router.push("/profile")}>
                   <UserIcon className="mr-2 h-4 w-4" />

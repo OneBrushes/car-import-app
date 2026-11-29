@@ -3,14 +3,20 @@
 // App instalable (ordenador y móvil) y notificaciones push.
 //   - Ordenador (Chrome/Edge) y Android: botón "Instalar app" con el aviso nativo del navegador.
 //   - iPhone/iPad: Safari no tiene botón de instalar → se explican los pasos (Compartir → Añadir a pantalla de inicio).
-//     Las notificaciones en iPhone solo funcionan con la app abierta DESDE la pantalla de inicio (iOS 16.4 o posterior).
+//     Las notificaciones en iPhone solo funcionan con la app abierta DESDE el icono de la pantalla de inicio (iOS 16.4+).
+// La ventana «Notificaciones» comprueba cada requisito en este dispositivo y dice cuál falla. Si algo falla al activarlas,
+// se apunta en el servidor (mcp_logs, herramienta push_diagnostico) para poder ver qué ha pasado.
 import { useCallback, useEffect, useState } from "react"
 import { toast } from "sonner"
-import { Share, SquarePlus, Bell } from "lucide-react"
+import { Bell, CheckCircle2, CircleAlert, CircleX, Loader2, Share, SquarePlus } from "lucide-react"
 import { supabase } from "@/lib/supabase"
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog"
+import { cn } from "@/lib/utils"
 
 const API = process.env.NEXT_PUBLIC_MCP_WORKER || "https://nordrive-mcp.infonordrive.workers.dev"
+/** Clave pública VAPID (es pública por diseño; la misma que VAPID_PUBLIC_KEY del Worker). Va aquí para no tener que pedirla
+ *  por red entre el permiso y la suscripción: Safari en iPhone es muy estricto con eso */
+const VAPID_PUBLIC_KEY = process.env.NEXT_PUBLIC_VAPID_PUBLIC_KEY || "BNNC4zvxH0BTeTZ0OanZJ3Fe5hyE44mVEPBwVda0-z4vdWrj0cOgn_EnFmWAjsqQpkjQump-Vzl4NdppCRFCeXA"
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>
@@ -21,12 +27,18 @@ export type PushState = "cargando" | "no-soportado" | "instalar-primero" | "bloq
 
 const isIos = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
 const isStandalone = () => window.matchMedia("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone === true
+/** Versión de iOS (p. ej. 17.4) o null si no es un iPhone/iPad */
+function iosVersion(): number | null {
+  const m = /OS (\d+)_(\d+)/.exec(navigator.userAgent)
+  return m && isIos() ? Number(`${m[1]}.${m[2].padStart(2, "0")}`) : null
+}
 
 function deviceName() {
   const ua = navigator.userAgent
   const os = /iphone/i.test(ua) ? "iPhone" : /ipad/i.test(ua) || isIos() ? "iPad" : /android/i.test(ua) ? "Android" : /windows/i.test(ua) ? "Windows" : /mac os/i.test(ua) ? "Mac" : "Otro"
   const browser = /edg\//i.test(ua) ? "Edge" : /chrome|crios/i.test(ua) ? "Chrome" : /firefox|fxios/i.test(ua) ? "Firefox" : /safari/i.test(ua) ? "Safari" : ""
-  return `${os}${browser ? ` · ${browser}` : ""}${isStandalone() ? " (app)" : ""}`
+  const v = iosVersion()
+  return `${os}${v ? ` ${Math.floor(v)}.${Math.round((v % 1) * 100)}` : ""}${browser ? ` · ${browser}` : ""}${isStandalone() ? " (app)" : ""}`
 }
 
 function keyBytes(b64url: string) {
@@ -48,11 +60,33 @@ async function api(path: string, body?: unknown) {
   return json
 }
 
+/** Apunta en el servidor en qué paso ha fallado (no molesta si tampoco puede) */
+function report(paso: string, error: unknown) {
+  const message = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+  api("diagnostico", {
+    paso, error: message.slice(0, 500), dispositivo: deviceName(),
+    permiso: "Notification" in window ? Notification.permission : "sin Notification",
+    standalone: isStandalone(), sw: "serviceWorker" in navigator, push: "PushManager" in window,
+  }).catch(() => { })
+}
+
+async function swRegistration(): Promise<ServiceWorkerRegistration> {
+  const existing = await navigator.serviceWorker.getRegistration()
+  if (existing?.active) return existing
+  const reg = existing ?? (await navigator.serviceWorker.register("/sw.js"))
+  // Espera a que el service worker esté activo (como mucho 10 s)
+  return await Promise.race([
+    navigator.serviceWorker.ready,
+    new Promise<ServiceWorkerRegistration>((_, reject) => setTimeout(() => reject(new Error("El service worker no se activa")), 10000)),
+  ]).catch(() => reg)
+}
+
 export function usePwa(pushEnabled: boolean) {
   const [installEvent, setInstallEvent] = useState<BeforeInstallPromptEvent | null>(null)
   const [installed, setInstalled] = useState(false)
   const [ios, setIos] = useState(false)
   const [iosHelpOpen, setIosHelpOpen] = useState(false)
+  const [pushOpen, setPushOpen] = useState(false)
   const [push, setPush] = useState<PushState>("cargando")
   const [busy, setBusy] = useState(false)
 
@@ -74,7 +108,7 @@ export function usePwa(pushEnabled: boolean) {
     if (Notification.permission === "denied") { setPush("bloqueado"); return }
     const reg = await navigator.serviceWorker.getRegistration()
     const sub = await reg?.pushManager.getSubscription()
-    setPush(sub ? "activado" : "desactivado")
+    setPush(sub && Notification.permission === "granted" ? "activado" : "desactivado")
   }, [])
 
   useEffect(() => { if (pushEnabled) refreshPush().catch(() => setPush("no-soportado")) }, [pushEnabled, refreshPush])
@@ -93,19 +127,36 @@ export function usePwa(pushEnabled: boolean) {
   const enablePush = useCallback(async () => {
     if (push === "instalar-primero") { setIosHelpOpen(true); return }
     setBusy(true)
+    let paso = "permiso"
     try {
-      // Hay que pedir el permiso directamente con el toque (el iPhone no lo deja después de un await)
-      const permission = await Notification.requestPermission()
-      if (permission !== "granted") { setPush(permission === "denied" ? "bloqueado" : "desactivado"); toast.error("No has dado permiso para las notificaciones"); return }
-      const reg = (await navigator.serviceWorker.getRegistration()) ?? (await navigator.serviceWorker.register("/sw.js"))
-      await navigator.serviceWorker.ready
-      const { publicKey } = await api("clave")
-      const sub = (await reg.pushManager.getSubscription()) ?? (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(publicKey) }))
+      // 1) Permiso: lo primero, directamente con el toque (en iPhone no vale después de esperar a otra cosa)
+      const permission = Notification.permission === "granted" ? "granted" : await Notification.requestPermission()
+      if (permission !== "granted") {
+        setPush(permission === "denied" ? "bloqueado" : "desactivado")
+        toast.error(permission === "denied" ? "Has bloqueado las notificaciones: actívalas en Ajustes" : "No has dado permiso para las notificaciones")
+        report(paso, `permiso = ${permission}`)
+        return
+      }
+      // 2) Suscripción en este dispositivo (sin pedir nada por red antes)
+      paso = "service worker"
+      const reg = await swRegistration()
+      paso = "suscripción"
+      let sub = await reg.pushManager.getSubscription()
+      if (sub && sub.options?.applicationServerKey) {
+        // Si se creó con otra clave, se rehace
+        const current = new Uint8Array(sub.options.applicationServerKey as ArrayBuffer)
+        const expected = keyBytes(VAPID_PUBLIC_KEY)
+        if (current.length !== expected.length || current.some((b, i) => b !== expected[i])) { await sub.unsubscribe(); sub = null }
+      }
+      sub ??= await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(VAPID_PUBLIC_KEY) })
+      // 3) Registrarla en el servidor
+      paso = "registro en el servidor"
       await api("suscribir", { subscription: sub.toJSON(), dispositivo: deviceName() })
       setPush("activado")
       toast.success("Notificaciones activadas en este dispositivo")
     } catch (e) {
-      toast.error(`No se pudieron activar: ${e instanceof Error ? e.message : String(e)}`)
+      report(paso, e)
+      toast.error(`No se pudieron activar (${paso}): ${e instanceof Error ? e.message : String(e)}`)
       refreshPush().catch(() => { })
     } finally { setBusy(false) }
   }, [push, refreshPush])
@@ -125,8 +176,10 @@ export function usePwa(pushEnabled: boolean) {
     setBusy(true)
     try {
       const r = await api("prueba", {})
-      toast.success(`Prueba enviada a ${r.enviados} de ${r.dispositivos} dispositivo(s)`)
+      if (r.enviados > 0) toast.success(`Prueba enviada a ${r.enviados} de ${r.dispositivos} dispositivo(s). Debería llegarte en unos segundos.`)
+      else toast.error(r.dispositivos ? "El servidor no ha podido entregarla. Desactiva y vuelve a activar." : "No hay ningún dispositivo registrado: actívalas primero.")
     } catch (e) {
+      report("prueba", e)
       toast.error(e instanceof Error ? e.message : String(e))
     } finally { setBusy(false) }
   }, [])
@@ -134,9 +187,114 @@ export function usePwa(pushEnabled: boolean) {
   return {
     /** Se puede ofrecer "Instalar app" (no está ya instalada en este dispositivo) */
     canInstall: !installed && (Boolean(installEvent) || ios),
-    ios, installed, install, iosHelpOpen, setIosHelpOpen,
-    push, busy, enablePush, disablePush, testPush,
+    ios, installed, install, iosHelpOpen, setIosHelpOpen, pushOpen, setPushOpen,
+    push, busy, enablePush, disablePush, testPush, refreshPush,
   }
+}
+
+export type Pwa = ReturnType<typeof usePwa>
+
+// --- Ventana «Notificaciones»: comprueba cada requisito en este dispositivo -----------------------------------------------
+
+type CheckState = "ok" | "fail" | "warn" | "wait"
+interface Check { label: string; state: CheckState; detail?: string }
+
+export function PushDialog({ pwa }: { pwa: Pwa }) {
+  const [checks, setChecks] = useState<Check[] | null>(null)
+
+  const run = useCallback(async () => {
+    setChecks(null)
+    const ios = isIos()
+    const v = iosVersion()
+    const standalone = isStandalone()
+    const list: Check[] = []
+    if (ios) {
+      list.push(v == null ? { label: "Versión de iOS", state: "warn", detail: "No se ha podido saber" }
+        : v >= 16.4 ? { label: `iOS ${Math.floor(v)}.${Math.round((v % 1) * 100)}`, state: "ok" }
+          : { label: `iOS ${Math.floor(v)}.${Math.round((v % 1) * 100)}`, state: "fail", detail: "Hace falta iOS 16.4 o posterior: actualiza el iPhone en Ajustes → General → Actualización de software." })
+      list.push(standalone ? { label: "Abierta desde el icono de la pantalla de inicio", state: "ok" }
+        : { label: "Abierta desde el icono de la pantalla de inicio", state: "fail", detail: "Ahora estás en Safari. Añádela a la pantalla de inicio y ábrela desde ese icono (si ya tenías un icono antiguo, bórralo y vuelve a añadirla)." })
+    }
+    const swOk = "serviceWorker" in navigator
+    const pushOk = "PushManager" in window && "Notification" in window
+    list.push(pushOk && swOk ? { label: "El navegador admite notificaciones", state: "ok" }
+      : { label: "El navegador admite notificaciones", state: "fail", detail: ios ? "Solo en la app abierta desde el icono (iOS 16.4+)." : "Este navegador no las admite." })
+    let reg: ServiceWorkerRegistration | undefined
+    if (swOk) {
+      reg = await navigator.serviceWorker.getRegistration().catch(() => undefined)
+      list.push(reg?.active ? { label: "Service worker activo", state: "ok" } : { label: "Service worker activo", state: "warn", detail: "Se activa al pulsar «Activar»." })
+    }
+    if (pushOk) {
+      const p = Notification.permission
+      list.push(p === "granted" ? { label: "Permiso de notificaciones", state: "ok" }
+        : p === "denied" ? { label: "Permiso de notificaciones", state: "fail", detail: ios ? "Bloqueadas: Ajustes del iPhone → Notificaciones → NorDrive → Permitir notificaciones." : "Bloqueadas en el navegador: permítelas en los ajustes del sitio." }
+          : { label: "Permiso de notificaciones", state: "warn", detail: "Aún no lo has dado: pulsa «Activar notificaciones»." })
+      const sub = await reg?.pushManager.getSubscription().catch(() => null)
+      list.push(sub ? { label: "Suscrito en este dispositivo", state: "ok" } : { label: "Suscrito en este dispositivo", state: "warn", detail: "Pulsa «Activar notificaciones»." })
+      if (sub) {
+        const server = await api(`estado?endpoint=${encodeURIComponent(sub.endpoint)}`).catch((e: Error) => ({ error: e.message }))
+        list.push("error" in server ? { label: "Registrado en NorDrive", state: "fail", detail: server.error }
+          : server.registrado ? { label: "Registrado en NorDrive", state: "ok", detail: server.ultimo_envio ? `Última notificación: ${new Date(server.ultimo_envio).toLocaleString("es-ES")}` : undefined }
+            : { label: "Registrado en NorDrive", state: "fail", detail: "Este dispositivo no está en el servidor: pulsa «Activar notificaciones»." })
+      }
+    }
+    setChecks(list)
+  }, [])
+
+  useEffect(() => { if (pwa.pushOpen) run() }, [pwa.pushOpen, run, pwa.push])
+
+  const allOk = !!checks?.length && checks.every(c => c.state === "ok")
+  const Icon = ({ s }: { s: CheckState }) =>
+    s === "ok" ? <CheckCircle2 className="h-4 w-4 shrink-0 text-success" /> : s === "fail" ? <CircleX className="h-4 w-4 shrink-0 text-destructive" />
+      : s === "warn" ? <CircleAlert className="h-4 w-4 shrink-0 text-warning" /> : <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+
+  return (
+    <Dialog open={pwa.pushOpen} onOpenChange={pwa.setPushOpen}>
+      <DialogContent className="max-w-md">
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-2"><Bell className="h-5 w-5" /> Notificaciones</DialogTitle>
+          <DialogDescription>Avisos de coches nuevos, solicitudes de la web y la revisión diaria en este dispositivo.</DialogDescription>
+        </DialogHeader>
+
+        {checks === null ? (
+          <div className="flex justify-center py-6"><Loader2 className="h-5 w-5 animate-spin text-muted-foreground" /></div>
+        ) : (
+          <ul className="space-y-2.5">
+            {checks.map(c => (
+              <li key={c.label} className="flex gap-2.5 text-sm">
+                <Icon s={c.state} />
+                <div className="min-w-0">
+                  <p className={cn(c.state === "fail" && "font-medium")}>{c.label}</p>
+                  {c.detail && <p className="text-xs text-muted-foreground">{c.detail}</p>}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        <div className="flex flex-col gap-2 pt-2">
+          {pwa.push === "instalar-primero" ? (
+            <button onClick={() => { pwa.setPushOpen(false); pwa.setIosHelpOpen(true) }} className="rounded-md bg-primary px-3 py-2.5 text-sm font-medium text-primary-foreground">
+              Cómo añadirla a la pantalla de inicio
+            </button>
+          ) : pwa.push === "activado" && allOk ? (
+            <>
+              <button onClick={pwa.testPush} disabled={pwa.busy} className="flex items-center justify-center gap-2 rounded-md bg-primary px-3 py-2.5 text-sm font-medium text-primary-foreground disabled:opacity-60">
+                {pwa.busy && <Loader2 className="h-4 w-4 animate-spin" />} Enviar notificación de prueba
+              </button>
+              <button onClick={pwa.disablePush} disabled={pwa.busy} className="rounded-md border px-3 py-2 text-sm">Desactivar en este dispositivo</button>
+            </>
+          ) : (
+            <button onClick={pwa.enablePush} disabled={pwa.busy || pwa.push === "no-soportado"}
+              className="flex items-center justify-center gap-2 rounded-md bg-primary px-3 py-2.5 text-sm font-medium text-primary-foreground disabled:opacity-60">
+              {pwa.busy && <Loader2 className="h-4 w-4 animate-spin" />} {pwa.push === "activado" ? "Volver a activar" : "Activar notificaciones"}
+            </button>
+          )}
+          <button onClick={run} className="text-xs text-muted-foreground hover:underline">Volver a comprobar</button>
+        </div>
+      </DialogContent>
+    </Dialog>
+  )
 }
 
 export function IosInstallDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
@@ -149,8 +307,8 @@ export function IosInstallDialog({ open, onOpenChange }: { open: boolean; onOpen
         </DialogHeader>
         <ol className="space-y-3 text-sm">
           <li className="flex gap-3"><Share className="h-5 w-5 shrink-0 text-primary" /><span>Toca el botón <b>Compartir</b> (el cuadrado con la flecha hacia arriba, abajo en el iPhone).</span></li>
-          <li className="flex gap-3"><SquarePlus className="h-5 w-5 shrink-0 text-primary" /><span>Baja y toca <b>Añadir a pantalla de inicio</b> → <b>Añadir</b>.</span></li>
-          <li className="flex gap-3"><Bell className="h-5 w-5 shrink-0 text-primary" /><span>Abre NorDrive <b>desde el icono nuevo</b>, entra en tu cuenta y, en el menú de tu avatar, toca <b>Activar notificaciones</b>.</span></li>
+          <li className="flex gap-3"><SquarePlus className="h-5 w-5 shrink-0 text-primary" /><span>Baja y toca <b>Añadir a pantalla de inicio</b> → <b>Añadir</b>. Si ya tenías un icono de NorDrive de antes, bórralo primero.</span></li>
+          <li className="flex gap-3"><Bell className="h-5 w-5 shrink-0 text-primary" /><span>Abre NorDrive <b>desde el icono nuevo</b>, entra en tu cuenta y, en el menú de tu avatar, toca <b>Notificaciones</b> → <b>Activar</b>.</span></li>
         </ol>
         <p className="text-xs text-muted-foreground">Las notificaciones en iPhone necesitan iOS 16.4 o posterior y solo funcionan en la app abierta desde la pantalla de inicio, no en Safari.</p>
         <p className="text-xs text-muted-foreground">En un ordenador con Safari: menú <b>Archivo → Añadir al Dock</b>. Con Chrome o Edge: el icono de instalar de la barra de direcciones.</p>
