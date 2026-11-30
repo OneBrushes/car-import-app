@@ -1,0 +1,341 @@
+// Precio de venta en España con comparables (Wallapop + AutoScout24.es), en el Worker.
+//  · Cola (recalculos_cola): el botón de la app y el MCP procesan su coche al momento; «Recalcular todos», los coches nuevos
+//    y el recálculo de cada noche esperan a que el cron (cada minuto) los vaya cogiendo de uno en uno.
+//  · Plan gratuito: 50 peticiones por ejecución → un coche por ejecución (~7 al portal, ~10 a la IA, ~15 a Supabase).
+//  · Portales: ~1 petición por segundo y caché de 24 h por URL (busquedas_cache). IA: caché por anuncio (clasificaciones_cache).
+//  · Noche: la IA va por lotes (Message Batches, mitad de precio). 1.ª pasada: se buscan los anuncios y se apuntan los que
+//    necesitan IA (ia_pendientes); se manda un lote; al terminar (y la 2.ª ronda con Sonnet si Haiku dudó) se recalcula cada
+//    coche otra vez, ya todo desde la caché.
+//  · Sin ANTHROPIC_API_KEY: solo reglas de texto (la confianza no pasa de media).
+import type { SupabaseClient } from "@supabase/supabase-js"
+import { classifyParams, costUsd, classifyWithAI, HAIKU, makeAnthropic, parseAnswer, SONNET, type AiUsage } from "../../../lib/spain-prices/ai"
+import type { Classification } from "../../../lib/spain-prices/classify"
+import { DEFAULT_OPTIONS, type EstimateOptions } from "../../../lib/spain-prices/estimate"
+import { runPipeline, type CachedPage, type CarInput } from "../../../lib/spain-prices/pipeline"
+import {
+  manualPricePatch, normalizeSaleOptions, planSalePrice, RECALC_PRIORITY, RECALC_STATES, SALE_SETTINGS_KEY, type RecalcCar, type RecalcOrigin,
+} from "../../../lib/spain-prices/apply"
+import type { ImportCostSettings } from "../../../lib/import-costs"
+import { CARS_TABLE, costSettings } from "./db"
+import type { Env } from "./env"
+
+export const QUEUE_TABLE = "recalculos_cola"
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+const CACHE_HOURS = 24
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
+
+type AiAnswer = { answer: Partial<Classification> | null; model: "haiku" | "sonnet" }
+
+export interface QueueRow {
+  id: number
+  coche_id: string
+  origen: RecalcOrigin
+  estado: string
+  fase: string | null
+  lote: string | null
+  intentos: number
+}
+
+export interface ProcessOutcome {
+  ok: boolean
+  esperandoIa?: boolean
+  resumen: string
+  aplicado?: boolean
+  precio?: number | null
+}
+
+async function saleOptions(client: SupabaseClient): Promise<EstimateOptions> {
+  const { data } = await client.from("company_settings").select("value").eq("key", SALE_SETTINGS_KEY).maybeSingle()
+  return normalizeSaleOptions(data?.value, DEFAULT_OPTIONS)
+}
+
+export function anthropicClient(env: Env) {
+  return env.ANTHROPIC_API_KEY ? makeAnthropic(env.ANTHROPIC_API_KEY) : null
+}
+
+async function saveUsage(client: SupabaseClient, usage: AiUsage[], cocheId: string | null, motivo: string) {
+  if (!usage.length) return
+  const { error } = await client.from("ia_uso").insert(usage.map(u => ({
+    modelo: u.model, input_tokens: u.input_tokens, output_tokens: u.output_tokens, lote: u.batch,
+    coste_usd: costUsd(u.model, u.input_tokens, u.output_tokens, u.batch), coche_id: cocheId, motivo,
+  })))
+  if (error) console.error("ia_uso:", error.message)
+}
+
+/**
+ * Recalcula un coche. modoLote = la IA no se llama: se apunta en ia_pendientes y el coche queda esperando al lote.
+ * Devuelve el resumen; guarda precio, estadísticas, comparables e historial.
+ */
+export async function recalcCar(
+  client: SupabaseClient, env: Env, cocheId: string, origen: RecalcOrigin,
+  opts: { modoLote?: boolean; settings?: ImportCostSettings; saleOpts?: EstimateOptions } = {},
+): Promise<ProcessOutcome> {
+  const { data: car, error } = await client.from(CARS_TABLE).select("*").eq("id", cocheId).maybeSingle()
+  if (error) throw new Error(error.message)
+  if (!car) return { ok: false, resumen: "Ese coche ya no existe" }
+  const [settings, saleOpts] = await Promise.all([opts.settings ?? costSettings(client), opts.saleOpts ?? saleOptions(client)])
+
+  // Portales: ~1 petición por segundo; caché de 24 h por URL
+  let last = 0
+  const fetchText = async (url: string, headers: Record<string, string> = {}) => {
+    const wait = last + 1100 - Date.now()
+    if (wait > 0) await sleep(wait)
+    last = Date.now()
+    try {
+      const res = await fetch(url, { headers: { "User-Agent": UA, "Accept-Language": "es-ES,es;q=0.9", ...headers }, signal: AbortSignal.timeout(20_000) })
+      return { status: res.status, text: await res.text() }
+    } catch { return { status: 0, text: "" } }
+  }
+  const newPages: { url: string; status: number; pagina: unknown }[] = []
+  const since = new Date(Date.now() - CACHE_HOURS * 3600_000).toISOString()
+  const pageCache = {
+    get: async (url: string) => {
+      const { data } = await client.from("busquedas_cache").select("status, pagina, created_at").eq("url", url).gte("created_at", since).maybeSingle()
+      return data ? ({ ...(data.pagina as Omit<CachedPage, "status">), status: data.status } as CachedPage) : null
+    },
+    set: (url: string, page: CachedPage) => { newPages.push({ url, status: page.status, pagina: { listings: page.listings, next: page.next, pages: page.pages } }) },
+  }
+
+  // IA: caché por anuncio; en modo lote, lo que falta se apunta para el lote de la noche
+  const ai = anthropicClient(env)
+  const memo = new Map<string, AiAnswer>()
+  const newCache: { clave: string; modelo: string; respuesta: unknown }[] = []
+  const pending: { clave: string; prompt: string }[] = []
+  const usage: AiUsage[] = []
+  const loadCache = async (keys: string[]) => {
+    const missing = keys.filter(k => !memo.has(k))
+    for (let i = 0; i < missing.length; i += 150) {
+      const { data } = await client.from("clasificaciones_cache").select("clave, modelo, respuesta").in("clave", missing.slice(i, i + 150))
+      for (const row of data ?? []) memo.set(row.clave, { answer: row.respuesta as Partial<Classification> | null, model: row.modelo === "sonnet" ? "sonnet" : "haiku" })
+    }
+  }
+  const classifyAI = ai ? async (key: string, prompt: string): Promise<AiAnswer | null> => {
+    if (!memo.has(key) && key.startsWith("coche:")) await loadCache([key])
+    const hit = memo.get(key)
+    if (hit) return hit
+    if (opts.modoLote) { pending.push({ clave: key, prompt }); return { answer: null, model: "haiku" } }
+    try {
+      const r = await classifyWithAI(ai, prompt)
+      usage.push(...r.usage)
+      const value = { answer: r.answer, model: r.model }
+      memo.set(key, value)
+      newCache.push({ clave: key, modelo: r.model, respuesta: r.answer })
+      return value
+    } catch (e) {
+      console.error("IA:", e instanceof Error ? e.message : e)
+      return null
+    }
+  } : undefined
+
+  const input: CarInput = {
+    id: car.id, marca: car.marca, modelo: car.modelo, version: car.version, anio: car.anio, km: car.km,
+    potencia_cv: car.potencia_cv, combustible: car.combustible, carroceria: car.carroceria, acabado: car.acabado,
+  }
+  const r = await runPipeline(input, { fetchText, classifyAI, prefetchAI: loadCache, pageCache }, saleOpts)
+
+  // Cachés y gasto (una escritura de cada)
+  if (newPages.length) {
+    const { error: e } = await client.from("busquedas_cache").upsert(newPages.map(p => ({ ...p, created_at: new Date().toISOString() })))
+    if (e) console.error("busquedas_cache:", e.message)
+  }
+  if (newCache.length) {
+    const { error: e } = await client.from("clasificaciones_cache").upsert(newCache)
+    if (e) console.error("clasificaciones_cache:", e.message)
+  }
+  await saveUsage(client, usage, car.id, `recalcular (${origen})`)
+
+  if (pending.length) {
+    const uniq = [...new Map(pending.map(p => [p.clave, p])).values()]
+    const { error: e } = await client.from("ia_pendientes").upsert(uniq, { onConflict: "clave", ignoreDuplicates: true })
+    if (e) throw new Error(`ia_pendientes: ${e.message}`)
+    return { ok: true, esperandoIa: true, resumen: `${uniq.length} anuncio(s) esperan al lote de IA de esta noche` }
+  }
+
+  const plan = planSalePrice(car as RecalcCar, r, settings, origen)
+  const del = await client.from("comparables_espana").delete().eq("coche_id", car.id)
+  if (del.error) throw new Error(`comparables_espana: ${del.error.message}`)
+  if (plan.comparables.length) {
+    const ins = await client.from("comparables_espana").insert(plan.comparables)
+    if (ins.error) throw new Error(`comparables_espana: ${ins.error.message}`)
+  }
+  const upd = await client.from(CARS_TABLE).update(plan.carPatch).eq("id", car.id)
+  if (upd.error) throw new Error(upd.error.message)
+  const hist = await client.from("precio_venta_historial").insert(plan.historial)
+  if (hist.error) console.error("precio_venta_historial:", hist.error.message)
+  return { ok: true, resumen: plan.resumen, aplicado: plan.aplicado, precio: r.result.precio }
+}
+
+/** Mete coches en la cola (los que ya estén esperando no se duplican) */
+export async function enqueue(client: SupabaseClient, ids: string[], origen: RecalcOrigin, lote: string | null = null): Promise<number> {
+  if (!ids.length) return 0
+  const { data: busy } = await client.from(QUEUE_TABLE).select("coche_id").in("estado", ["pendiente", "procesando", "esperando_ia"])
+  const skip = new Set((busy ?? []).map(b => b.coche_id as string))
+  const rows = ids.filter(id => !skip.has(id)).map(coche_id => ({ coche_id, origen, prioridad: RECALC_PRIORITY[origen], lote }))
+  if (!rows.length) return 0
+  const { error } = await client.from(QUEUE_TABLE).insert(rows)
+  if (error) throw new Error(`recalculos_cola: ${error.message}`)
+  return rows.length
+}
+
+/** Coches activos (los que se recalculan con «Recalcular todos» y cada noche) */
+export async function activeCarIds(client: SupabaseClient): Promise<string[]> {
+  const { data, error } = await client.from(CARS_TABLE).select("id").in("estado", [...RECALC_STATES])
+  if (error) throw new Error(error.message)
+  return (data ?? []).map(c => c.id as string)
+}
+
+async function finishItem(client: SupabaseClient, id: number, patch: Record<string, unknown>) {
+  const { error } = await client.from(QUEUE_TABLE).update({ ...patch, terminado_en: new Date().toISOString() }).eq("id", id)
+  if (error) console.error("recalculos_cola:", error.message)
+}
+
+/** Procesa un elemento de la cola ya cogido (estado «procesando») */
+export async function processItem(client: SupabaseClient, env: Env, item: QueueRow, settings?: ImportCostSettings): Promise<ProcessOutcome> {
+  try {
+    const modoLote = item.origen === "noche" && item.fase !== "final" && !!env.ANTHROPIC_API_KEY
+    const out = await recalcCar(client, env, item.coche_id, item.origen, { modoLote, settings })
+    if (out.esperandoIa) await client.from(QUEUE_TABLE).update({ estado: "esperando_ia", resultado: out.resumen }).eq("id", item.id)
+    else await finishItem(client, item.id, { estado: out.ok ? "hecho" : "error", resultado: out.resumen, error: out.ok ? null : out.resumen })
+    return out
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e)
+    // Hasta 3 intentos (el cron lo vuelve a coger a los 10 min); luego queda en error
+    await finishItem(client, item.id, item.intentos >= 3 ? { estado: "error", error: message } : { estado: "pendiente", error: message })
+    return { ok: false, resumen: message }
+  }
+}
+
+/** Botón de la app / MCP: mete el coche en la cola con prioridad y lo procesa ya */
+export async function recalcNow(client: SupabaseClient, env: Env, cocheId: string, origen: "boton" | "mcp"): Promise<ProcessOutcome> {
+  // Si estaba en la cola (p. ej. de «Recalcular todos»), se coge ese mismo elemento
+  const { data: queued } = await client.from(QUEUE_TABLE).select("*").eq("coche_id", cocheId).in("estado", ["pendiente", "esperando_ia"]).maybeSingle()
+  let item = queued as QueueRow | null
+  if (item) {
+    await client.from(QUEUE_TABLE).update({ estado: "procesando", empezado_en: new Date().toISOString(), intentos: item.intentos + 1, fase: "final" }).eq("id", item.id)
+    item = { ...item, fase: "final", intentos: item.intentos + 1 }
+  } else {
+    const { data, error } = await client.from(QUEUE_TABLE)
+      .insert({ coche_id: cocheId, origen, prioridad: RECALC_PRIORITY[origen], estado: "procesando", empezado_en: new Date().toISOString(), intentos: 1 })
+      .select("*").single()
+    if (error) {
+      // Lo está procesando el cron ahora mismo
+      if (/recalculos_cola_un_coche|duplicate/i.test(error.message)) return { ok: false, resumen: "Ya se está recalculando ese coche; espera un minuto" }
+      throw new Error(error.message)
+    }
+    item = data as QueueRow
+  }
+  return processItem(client, env, item)
+}
+
+// --- Lotes de IA (noche) ----------------------------------------------------------------------------------------------
+
+/** Mira el lote en curso, recoge sus resultados, manda el siguiente o devuelve los coches a la cola. Pocas peticiones. */
+export async function handleAiBatches(client: SupabaseClient, env: Env): Promise<string | null> {
+  const ai = anthropicClient(env)
+  if (!ai) return null
+  const { data: open } = await client.from("ia_lotes").select("*").eq("estado", "en_curso").limit(1).maybeSingle()
+  if (open) {
+    // Se consulta como mucho cada 4 minutos
+    if (open.revisado_en && Date.now() - Date.parse(open.revisado_en) < 4 * 60_000) return null
+    const batch = await ai.messages.batches.retrieve(open.id)
+    await client.from("ia_lotes").update({ revisado_en: new Date().toISOString() }).eq("id", open.id)
+    if (batch.processing_status !== "ended") return null
+    const claves = open.claves as string[]
+    const usage: AiUsage[] = []
+    const cache: { clave: string; modelo: string; respuesta: unknown }[] = []
+    const toSonnet: string[] = []
+    let ok = 0, fallos = 0
+    for await (const item of await ai.messages.batches.results(open.id)) {
+      const clave = claves[Number(item.custom_id.slice(1))]
+      if (!clave) continue
+      if (item.result.type !== "succeeded") { fallos++; cache.push({ clave, modelo: open.ronda, respuesta: null }); continue }
+      const msg = item.result.message
+      usage.push({ model: open.ronda === "sonnet" ? SONNET : HAIKU, input_tokens: msg.usage.input_tokens, output_tokens: msg.usage.output_tokens, batch: true })
+      const answer = parseAnswer(msg)
+      ok++
+      // Misma regla que en directo: a Sonnet solo si Haiku duda pero propone un acabado concreto
+      if (open.ronda === "haiku" && answer?.seguridad === "baja" && !/^(desconocid|no se sabe|unknown)/i.test(String(answer.acabado ?? "desconocido"))) {
+        toSonnet.push(clave)
+        continue
+      }
+      cache.push({ clave, modelo: open.ronda, respuesta: answer })
+    }
+    if (cache.length) await client.from("clasificaciones_cache").upsert(cache)
+    const done = cache.map(c => c.clave)
+    for (let i = 0; i < done.length; i += 150) await client.from("ia_pendientes").delete().in("clave", done.slice(i, i + 150))
+    if (toSonnet.length) await client.from("ia_pendientes").update({ modelo: "sonnet", lote_id: null }).in("clave", toSonnet)
+    await saveUsage(client, usage, null, `lote ${open.ronda}`)
+    const resumen = `${ok} clasificados, ${fallos} fallos${toSonnet.length ? `, ${toSonnet.length} pasan a Sonnet` : ""}`
+    await client.from("ia_lotes").update({ estado: "terminado", terminado_en: new Date().toISOString(), resumen }).eq("id", open.id)
+    return `Lote ${open.ronda} terminado: ${resumen}`
+  }
+
+  // ¿Queda algún coche de la noche por la 1.ª pasada? Entonces aún no se manda el lote
+  const { count: firstPass } = await client.from(QUEUE_TABLE).select("id", { count: "exact", head: true })
+    .eq("origen", "noche").is("fase", null).in("estado", ["pendiente", "procesando"])
+  if (firstPass) return null
+  const { data: pend } = await client.from("ia_pendientes").select("clave, prompt, modelo").is("lote_id", null).limit(5000)
+  if (pend?.length) {
+    const ronda = pend.some(p => p.modelo === "haiku") ? "haiku" : "sonnet"
+    const items = pend.filter(p => p.modelo === ronda)
+    const batch = await ai.messages.batches.create({
+      requests: items.map((p, i) => ({ custom_id: `c${i}`, params: classifyParams(ronda === "sonnet" ? SONNET : HAIKU, p.prompt) })),
+    })
+    await client.from("ia_lotes").insert({ id: batch.id, ronda, peticiones: items.length, claves: items.map(p => p.clave) })
+    const keys = items.map(p => p.clave)
+    for (let i = 0; i < keys.length; i += 150) await client.from("ia_pendientes").update({ lote_id: batch.id }).in("clave", keys.slice(i, i + 150))
+    return `Lote ${ronda} enviado: ${items.length} anuncios`
+  }
+  // Ya no queda nada por clasificar: los coches que esperaban vuelven a la cola para la 2.ª pasada (todo desde la caché)
+  const { count: anyPending } = await client.from("ia_pendientes").select("clave", { count: "exact", head: true })
+  if (anyPending) return null
+  const { data: waiting } = await client.from(QUEUE_TABLE).update({ estado: "pendiente", fase: "final" }).eq("estado", "esperando_ia").select("id")
+  return waiting?.length ? `${waiting.length} coche(s) vuelven a la cola tras el lote de IA` : null
+}
+
+/** Una ejecución del cron (cada minuto): lotes de IA y el siguiente coche de la cola */
+export async function runQueueTick(client: SupabaseClient, env: Env): Promise<{ lote: string | null; coche: ProcessOutcome | null }> {
+  let lote: string | null = null
+  try { lote = await handleAiBatches(client, env) } catch (e) { lote = `Error en el lote de IA: ${e instanceof Error ? e.message : e}` }
+  const { data, error } = await client.rpc("tomar_recalculo")
+  if (error) {
+    // Sin el SQL aún: no hay nada que hacer
+    if (/tomar_recalculo|schema cache|does not exist/i.test(error.message)) return { lote, coche: null }
+    throw new Error(error.message)
+  }
+  const item = (Array.isArray(data) ? data[0] : data) as QueueRow | undefined
+  if (!item) return { lote, coche: null }
+  return { lote, coche: await processItem(client, env, item) }
+}
+
+/** 02:00 de Madrid: todos los coches activos a la cola (IA por lotes) y limpieza de la caché de búsquedas */
+export async function nightlyEnqueue(client: SupabaseClient): Promise<number> {
+  await client.from("busquedas_cache").delete().lt("created_at", new Date(Date.now() - 2 * 86400_000).toISOString())
+  // Los que se recalcularon en las últimas 20 h no hace falta repetirlos
+  const { data } = await client.from(CARS_TABLE).select("id, fecha_recalculo").in("estado", [...RECALC_STATES])
+  const cutoff = Date.now() - 20 * 3600_000
+  const ids = (data ?? []).filter(c => !c.fecha_recalculo || Date.parse(c.fecha_recalculo) < cutoff).map(c => c.id as string)
+  return enqueue(client, ids, "noche")
+}
+
+/** Cambio a mano desde la app: poner un precio manual, aceptar la propuesta o mantener el tuyo */
+export async function setSalePrice(client: SupabaseClient, cocheId: string, accion: "manual" | "aplicar" | "mantener", precio?: number | null) {
+  const { data: car, error } = await client.from(CARS_TABLE).select("*").eq("id", cocheId).maybeSingle()
+  if (error) throw new Error(error.message)
+  if (!car) throw new Error("No existe ese coche")
+  const settings = await costSettings(client)
+  const { carPatch, historial } = manualPricePatch(car as RecalcCar, accion, settings, precio)
+  const upd = await client.from(CARS_TABLE).update(carPatch).eq("id", cocheId).select("*").single()
+  if (upd.error) throw new Error(upd.error.message)
+  if (historial) await client.from("precio_venta_historial").insert(historial)
+  return upd.data
+}
+
+/** Guarda el descuento de negociación (0–30 %) */
+export async function saveSaleSettings(client: SupabaseClient, negociacion: number) {
+  const current = await saleOptions(client)
+  const value = { ...current, negociacion: Math.min(0.3, Math.max(0, negociacion)) }
+  const { error } = await client.from("company_settings").upsert({ key: SALE_SETTINGS_KEY, value }, { onConflict: "key" })
+  if (error) throw new Error(error.message)
+  return value
+}

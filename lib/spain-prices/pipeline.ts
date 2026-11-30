@@ -27,7 +27,17 @@ export interface PipelineDeps {
   /** Clasificación con IA (con caché por anuncio). null = sin IA o fallo → seguir con reglas */
   classifyAI?: (cacheKey: string, prompt: string) => Promise<{ answer: Partial<Classification> | null; model: "haiku" | "sonnet" } | null>
   log?: (msg: string) => void
+  /** Caché de 24 h de las páginas de resultados ya leídas (para no repetir peticiones a los portales) */
+  pageCache?: {
+    get: (url: string) => Promise<CachedPage | null>
+    set: (url: string, page: CachedPage) => void
+  }
+  /** Carga de una vez las clasificaciones de IA ya guardadas de estos anuncios (una sola consulta) */
+  prefetchAI?: (keys: string[]) => Promise<void>
 }
+
+/** Una página de resultados ya leída: lo que se guarda en la caché */
+export interface CachedPage { status: number; listings: SpainListing[]; next: string | null; pages: number }
 
 export interface PipelineResult {
   target: Target & { traccion: Classification["traccion"]; cambio: Classification["cambio"]; clasificacion: Classification["fuente"] }
@@ -45,6 +55,24 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
   let peticiones = 0
   let aiFailed = !deps.classifyAI
   const log = deps.log ?? (() => { })
+
+  /** Página de resultados: de la caché (24 h) o del portal; solo se guardan en caché las que se han podido leer */
+  const getPage = async (url: string, headers: Record<string, string>, parse: (text: string) => Omit<CachedPage, "status"> | null) => {
+    const hit = await deps.pageCache?.get(url)
+    if (hit) return { status: hit.status, page: hit as CachedPage | null, cached: true }
+    const res = await deps.fetchText(url, headers); peticiones++
+    if (res.status !== 200) return { status: res.status, page: null, cached: false }
+    let parsed: Omit<CachedPage, "status"> | null = null
+    try { parsed = parse(res.text) } catch { parsed = null }
+    if (!parsed) return { status: res.status, page: null, cached: false }
+    const page: CachedPage = {
+      status: 200, next: parsed.next, pages: parsed.pages,
+      // La descripción solo hace falta para el acabado y los accidentes: se recorta para que la caché no pese
+      listings: parsed.listings.map(l => ({ ...l, descripcion: l.descripcion ? l.descripcion.slice(0, 800) : null })),
+    }
+    deps.pageCache?.set(url, page)
+    return { status: 200, page, cached: false }
+  }
 
   // 1) El coche alemán: reglas sobre marca + modelo + versión; lo guardado a mano manda; la IA solo si falta la carrocería
   const text = [car.marca, car.modelo, car.version].filter(Boolean).join(" ")
@@ -77,33 +105,31 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
     let next: string | undefined
     for (let page = 0; page < MAX_WALLAPOP_PAGES; page++) {
       const url = wallapopUrl(kw, q.anio, "most_relevance", next)
-      const res = await deps.fetchText(url, WALLAPOP_HEADERS); peticiones++
+      const res = await getPage(url, WALLAPOP_HEADERS, text => { const w = parseWallapop(JSON.parse(text)); return { listings: w.listings, next: w.nextPage, pages: 0 } })
       if (res.status !== 200) { avisos.push(`Wallapop respondió ${res.status || "sin conexión"}`); break }
-      let parsed
-      try { parsed = parseWallapop(JSON.parse(res.text)) } catch { avisos.push("Wallapop: respuesta no válida"); break }
-      listings.push(...parsed.listings)
-      log(`Wallapop «${kw}» p${page + 1}: ${parsed.listings.length}`)
-      if (!parsed.nextPage || !parsed.listings.length) break
-      next = parsed.nextPage
+      if (!res.page) { avisos.push("Wallapop: respuesta no válida"); break }
+      listings.push(...res.page.listings)
+      log(`Wallapop «${kw}» p${page + 1}: ${res.page.listings.length}${res.cached ? " (caché)" : ""}`)
+      if (!res.page.next || !res.page.listings.length) break
+      next = res.page.next
     }
   }
 
   // 3) AutoScout24.es (filtrado por carrocería en el propio portal)
   let as24Found = false
   for (const path of as24ModelSlugs(q)) {
-    const first = await deps.fetchText(as24Url(path, q), { Accept: "text/html" }); peticiones++
+    const parseAs = (text: string) => { const a = parseAs24(text, target.carroceria); return a && { listings: a.listings, next: null, pages: a.pages } }
+    const first = await getPage(as24Url(path, q), { Accept: "text/html" }, parseAs)
     if (first.status === 404) continue
     if (first.status !== 200) { avisos.push(`AutoScout24 respondió ${first.status || "sin conexión"}`); break }
-    const parsed = parseAs24(first.text, target.carroceria)
-    if (!parsed) continue
+    if (!first.page) continue
     as24Found = true
-    listings.push(...parsed.listings)
-    log(`AutoScout24 ${path} p1: ${parsed.listings.length} (de ${parsed.pages} págs.)`)
-    for (let page = 2; page <= Math.min(parsed.pages, MAX_AS24_PAGES); page++) {
-      const more = await deps.fetchText(as24Url(path, q, page), { Accept: "text/html" }); peticiones++
-      const p = more.status === 200 ? parseAs24(more.text, target.carroceria) : null
-      if (!p) break
-      listings.push(...p.listings)
+    listings.push(...first.page.listings)
+    log(`AutoScout24 ${path} p1: ${first.page.listings.length} (de ${first.page.pages} págs.)${first.cached ? " (caché)" : ""}`)
+    for (let page = 2; page <= Math.min(first.page.pages, MAX_AS24_PAGES); page++) {
+      const more = await getPage(as24Url(path, q, page), { Accept: "text/html" }, parseAs)
+      if (!more.page) break
+      listings.push(...more.page.listings)
     }
     break
   }
@@ -111,6 +137,7 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
 
   // 4) Clasificar cada anuncio: reglas; IA solo para los que podrían servir y no dicen el acabado
   const unique = [...new Map(listings.map(l => [`${l.fuente}:${l.anuncio_id}`, l])).values()]
+  if (deps.prefetchAI && deps.classifyAI) await deps.prefetchAI(unique.map(l => `${l.fuente}:${l.anuncio_id}`))
   const comparables: Comparable[] = []
   for (const l of unique) {
     const head = [l.titulo, l.version].filter(Boolean).join(" ")

@@ -14,6 +14,7 @@ import { reviewCars, runDailyBatch, saveReviews, saveSummary, reviewableCars, SU
 import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewedToday, type CarRow } from "../../../lib/listing-check"
 import type { Env } from "./env"
 import { webApi } from "./web"
+import { activeCarIds, enqueue, nightlyEnqueue, recalcNow, runQueueTick, saveSaleSettings, setSalePrice } from "./venta"
 import { PUSH_TABLE, deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
 
 const SCOPE = "coches"
@@ -57,6 +58,7 @@ export default {
     // Revisión diaria de anuncios: el cron salta cada 5 min de 04:00 a 05:59 UTC y solo trabaja a las 6 de Madrid
     // (06:00–06:55, en invierno y en verano). Cada ejecución revisa la siguiente tanda de coches pendientes de hoy (sin mobile.de).
     async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+        if (controller.cron === "* * * * *") { ctx.waitUntil(saleQueueTick(env, new Date(controller.scheduledTime))); return }
         if (madridHour(new Date(controller.scheduledTime)) !== 6) return
         ctx.waitUntil((async () => {
             const client = db(env)
@@ -94,6 +96,7 @@ async function defaultHandler(request: Request, env: Env): Promise<Response> {
     if (url.pathname.startsWith("/api/anuncios/")) return localReviewApi(request, env, url.pathname)
     if (url.pathname.startsWith("/api/push/")) return pushApi(request, env, url.pathname)
     if (url.pathname.startsWith("/api/web/")) return webApi(request, env, url.pathname)
+    if (url.pathname.startsWith("/api/venta/")) return ventaApi(request, env, url.pathname)
     if (url.pathname !== "/authorize") return text("No encontrado", 404)
 
     const oauth = env.OAUTH_PROVIDER
@@ -178,6 +181,85 @@ async function photosApi(request: Request, env: Env): Promise<Response> {
         return json({ error: message }, 500)
     }
 }
+
+// --- Precio de venta en España (comparables) -------------------------------------------------------------------------
+//   POST /api/venta/recalcular { id }            → recalcula ese coche ya (tarda ~10–20 s) y devuelve el resumen
+//   POST /api/venta/todos                        → mete todos los coches activos en la cola → { lote, total }
+//   POST /api/venta/cancelar { lote }            → saca de la cola los que aún no han empezado
+//   POST /api/venta/precio { id, accion, precio } → precio a mano ("manual"), aceptar la propuesta ("aplicar") o quedarte el tuyo ("mantener")
+//   POST /api/venta/ajustes { negociacion }      → descuento de negociación (0–0,30)
+// Todas con "Authorization: Bearer <sesión de Supabase>" de la cuenta dueña.
+
+async function ventaApi(request: Request, env: Env, path: string): Promise<Response> {
+    const origin = request.headers.get("Origin") ?? ""
+    const cors: Record<string, string> = {
+        "Access-Control-Allow-Origin": APP_ORIGINS.includes(origin) ? origin : APP_ORIGINS[0],
+        "Access-Control-Allow-Headers": "authorization, content-type",
+        "Access-Control-Allow-Methods": "POST, OPTIONS",
+        Vary: "Origin",
+    }
+    const json = (body: unknown, status = 200) => Response.json(body, { status, headers: cors })
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors })
+    if (request.method !== "POST") return json({ error: "Método no permitido" }, 405)
+    const client = db(env)
+    const owner = await ownerFromRequest(request, env, client)
+    if ("error" in owner) return json({ error: owner.error }, owner.status)
+    const body = (await request.json().catch(() => ({}))) as { id?: string; lote?: string; accion?: string; precio?: number; negociacion?: number }
+    const validId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id)
+    try {
+        switch (path) {
+            case "/api/venta/recalcular": {
+                if (!validId(body.id)) return json({ error: "Falta el id del coche" }, 400)
+                const out = await recalcNow(client, env, body.id, "boton")
+                await logCall(client, { herramienta: "recalcular_venta (app)", ok: out.ok, coche_id: body.id, resumen: out.resumen, error: out.ok ? undefined : out.resumen })
+                const { data: car } = await client.from(CARS_TABLE).select("*").eq("id", body.id).maybeSingle()
+                return json({ ...out, car }, out.ok ? 200 : 409)
+            }
+            case "/api/venta/todos": {
+                const lote = crypto.randomUUID()
+                const total = await enqueue(client, await activeCarIds(client), "todos", lote)
+                await logCall(client, { herramienta: "recalcular_todos (app)", ok: true, resumen: `${total} coche(s) en cola` })
+                return json({ lote, total })
+            }
+            case "/api/venta/cancelar": {
+                if (!body.lote) return json({ error: "Falta el lote" }, 400)
+                const { data } = await client.from("recalculos_cola").delete().eq("lote", body.lote).eq("estado", "pendiente").select("id")
+                return json({ cancelados: data?.length ?? 0 })
+            }
+            case "/api/venta/precio": {
+                if (!validId(body.id)) return json({ error: "Falta el id del coche" }, 400)
+                if (body.accion !== "manual" && body.accion !== "aplicar" && body.accion !== "mantener") return json({ error: "Acción no válida" }, 400)
+                const car = await setSalePrice(client, body.id, body.accion, typeof body.precio === "number" ? body.precio : null)
+                return json({ car })
+            }
+            case "/api/venta/ajustes": {
+                if (typeof body.negociacion !== "number" || !Number.isFinite(body.negociacion)) return json({ error: "Falta el descuento" }, 400)
+                return json(await saveSaleSettings(client, body.negociacion))
+            }
+        }
+        return json({ error: "No encontrado" }, 404)
+    } catch (e) {
+        return json({ error: e instanceof Error ? e.message : String(e) }, 500)
+    }
+}
+
+/** Cron de cada minuto: 02:00 de Madrid → coches activos a la cola; siempre → lotes de IA y el siguiente coche */
+async function saleQueueTick(env: Env, now: Date) {
+    const client = db(env)
+    try {
+        if (madridHour(now) === 2 && madridMinute(now) === 0) {
+            const n = await nightlyEnqueue(client)
+            await logCall(client, { herramienta: "recalculo_nocturno", ok: true, resumen: `${n} coche(s) en cola` })
+        }
+        const { lote, coche } = await runQueueTick(client, env)
+        if (lote) await logCall(client, { herramienta: "lote_ia", ok: !lote.startsWith("Error"), resumen: lote })
+        if (coche && !coche.esperandoIa) await logCall(client, { herramienta: "recalcular_venta (cola)", ok: coche.ok, resumen: coche.resumen, error: coche.ok ? undefined : coche.resumen })
+    } catch (e) {
+        await logCall(client, { herramienta: "recalcular_venta (cola)", ok: false, error: e instanceof Error ? e.message : String(e) })
+    }
+}
+
+const madridMinute = (d: Date) => Number(new Intl.DateTimeFormat("es-ES", { timeZone: "Europe/Madrid", minute: "2-digit" }).format(d))
 
 /** La sesión de Supabase de la app ("Authorization: Bearer …") tiene que ser la de la cuenta dueña (mcp_config) */
 async function ownerFromRequest(request: Request, env: Env, client: ReturnType<typeof db>): Promise<{ userId: string } | { error: string; status: number }> {

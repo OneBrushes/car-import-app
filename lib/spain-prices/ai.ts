@@ -1,7 +1,7 @@
 // Clasificación con IA (niveles 2 y 3): solo cuando las reglas de texto no bastan.
 //   Nivel 2: claude-haiku-5-5 (barato). Nivel 3: claude-sonnet-5-5 solo si Haiku responde con seguridad «baja».
 // Salida JSON validada con esquema (output_config.format). Sirve en el Worker y en Node (mismo SDK oficial).
-import type Anthropic from "@anthropic-ai/sdk"
+import Anthropic from "@anthropic-ai/sdk"
 import { BODY_TYPES, type Classification } from "./classify"
 
 export const HAIKU = "claude-haiku-5-5"
@@ -100,4 +100,9 @@ export async function classifyWithAI(client: Anthropic, prompt: string): Promise
   usage.push({ model: SONNET, input_tokens: sonnet.usage.input_tokens, output_tokens: sonnet.usage.output_tokens, batch: false })
   const second = parseAnswer(sonnet as unknown as Anthropic.Message)
   return { answer: second ?? first, model: second ? "sonnet" : "haiku", usage }
+}
+
+/** Cliente de la API (el Worker lo crea aquí para usar una sola copia del SDK) */
+export function makeAnthropic(apiKey: string): Anthropic {
+  return new Anthropic({ apiKey, maxRetries: 1, timeout: 60_000 })
 }

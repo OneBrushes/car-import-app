@@ -52,13 +52,15 @@ export interface CarRangeFilters {
     anioMax?: number | null
     beneficioMin?: number | null
     marcas?: string[]
+    /** Confianza del precio de venta con comparables ("sin" = aún sin calcular) */
+    confianzas?: ("alta" | "media" | "baja" | "sin")[]
 }
 
 const isSet = (n: number | null | undefined): n is number => n != null && Number.isFinite(n)
 
 /** Cuántos filtros hay puestos */
 export function activeFilterCount(f: CarRangeFilters): number {
-    return [f.precioMin, f.precioMax, f.costeMax, f.kmMin, f.kmMax, f.anioMin, f.anioMax, f.beneficioMin].filter(isSet).length + (f.marcas?.length ? 1 : 0)
+    return [f.precioMin, f.precioMax, f.costeMax, f.kmMin, f.kmMax, f.anioMin, f.anioMax, f.beneficioMin].filter(isSet).length + (f.marcas?.length ? 1 : 0) + (f.confianzas?.length ? 1 : 0)
 }
 
 /** ¿Cumple el coche todos los filtros? Si un filtro está puesto y al coche le falta ese dato, no lo cumple */
@@ -74,6 +76,7 @@ export function matchesCarFilters(car: Partial<ClaudeCar>, f: CarRangeFilters): 
     if (!inRange(car.anio, f.anioMin, f.anioMax)) return false
     if (!inRange(car.beneficio, f.beneficioMin, null)) return false
     if (f.marcas?.length && !f.marcas.some(m => m.toLowerCase() === (car.marca ?? "").toLowerCase())) return false
+    if (f.confianzas?.length && !f.confianzas.includes(car.confianza_precio ?? "sin")) return false
     return true
 }
 
@@ -167,6 +170,25 @@ export interface ClaudeCarFields {
     /** Por qué se vende fácil o difícil (demanda, color, cambio manual, precio de mercado…) */
     facilidad_venta_motivo?: string | null
     notas?: string | null
+    /** Precio de venta en España con comparables (lib/spain-prices) */
+    carroceria?: string | null
+    acabado?: string | null
+    /** De dónde sale precio_venta_estimado_espana: Claude, los comparables o puesto a mano (este nunca se pisa) */
+    precio_venta_fuente?: "claude" | "comparables" | "manual" | null
+    confianza_precio?: "alta" | "media" | "baja" | null
+    n_comparables?: number | null
+    nivel_comparables?: number | null
+    comparables_p25?: number | null
+    comparables_mediana?: number | null
+    comparables_p75?: number | null
+    dias_publicado_mediana?: number | null
+    resumen_comparables?: string | null
+    avisos_recalculo?: string | null
+    fecha_recalculo?: string | null
+    /** Precio manual: lo que proponen los comparables, pendiente de revisar */
+    precio_venta_propuesto?: number | null
+    beneficio_propuesto?: number | null
+    revisar_precio?: boolean | null
 }
 
 /** Columnas calculadas que se guardan junto al coche */

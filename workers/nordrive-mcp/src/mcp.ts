@@ -42,6 +42,8 @@ import { reviewChangeLines } from "../../../lib/listing-check"
 import { CARS_TABLE, CONTACTS_TABLE, costSettings, db, logCall, ownerId } from "./db"
 import { publicPrefix, pruneCarFolder, refreshFromListing, samePhoto, storePhotos, type StoredPhotos } from "./photos"
 import type { Env } from "./env"
+import { activeCarIds, enqueue, recalcNow } from "./venta"
+import { BODY_LABELS, BODY_TYPES } from "../../../lib/spain-prices/classify"
 
 // --- Esquemas ---------------------------------------------------------------------------------------------------------
 
@@ -68,7 +70,9 @@ const carFields = {
     co2: z.number().nonnegative().max(1000).describe("Emisiones de CO2 WLTP en g/km"),
     valor_hacienda: euros("Valor de tablas de Hacienda del modelo nuevo (Orden HAC/1501/2025). Si no lo das, la app lo busca sola en las tablas con marca, modelo, versión, año, CV y combustible (y avisa si hay que verificar la versión); también puedes consultarlo con buscar_valor_hacienda"),
     impuesto_matriculacion: euros("Impuesto de matriculación (IEDMT) que has calculado. Si lo das, es el que se aplica al coste; la app guarda también el suyo y avisa si difieren más de 100 €"),
-    precio_venta_estimado_espana: euros("Precio de venta estimado en España"),
+    precio_venta_estimado_espana: euros("Precio de venta estimado en España. La app lo recalcula sola con anuncios comparables de Wallapop y AutoScout24.es (recalcular_venta); el tuyo es la primera estimación"),
+    carroceria: z.enum(BODY_TYPES).describe("Carrocería: berlina, familiar (Estate, Avant, Touring, Kombi), suv, suv_coupe (Q3 Sportback, X4, GLC Coupé…), coupe, cabrio, compacto (hatchback), monovolumen o pickup. Sirve para buscar comparables en España"),
+    acabado: z.string().trim().min(1).max(60).describe("Acabado o paquete de equipamiento: AMG Line, S line, M Sport, R-Line, GT Line… («base» si no lleva). Sirve para buscar comparables en España"),
     transporte: euros("Transporte (si no lo das, se usa el de los ajustes de la app). Si das viaje_coste_ruta, el transporte pasa a ser viaje_coste_ruta + viaje_extras"),
     viaje_ciudad_origen: z.string().trim().min(1).max(80).describe("Ciudad donde está el coche (origen del viaje para traerlo conduciendo), p. ej. Bitburg"),
     viaje_km: z.number().int().positive().max(5000).describe("Kilómetros de la ruta en coche hasta Sant Cugat (ViaMichelin)"),
@@ -148,6 +152,8 @@ function summary(c: ClaudeCar) {
     if (ad.anuncio_estado === "retirado") parts.push(`⚠️ Anuncio retirado en la última revisión (${ad.anuncio_fallos_seguidos ?? 1}/2)`)
     else if (ad.anuncio_estado === "no_comprobado") parts.push("Anuncio sin comprobar hoy (revisar con revisar_anuncios_pendientes)")
     if (ad.precio_bajado) parts.push("📉 Ha bajado de precio")
+    if (c.precio_venta_fuente === "comparables" && c.confianza_precio) parts.push(`Venta según ${c.n_comparables ?? "?"} comparables en España (confianza ${c.confianza_precio}; p25 ${eur(c.comparables_p25)} · mediana ${eur(c.comparables_mediana)} · p75 ${eur(c.comparables_p75)})`)
+    else if (c.precio_venta_fuente === "manual") parts.push(`Venta puesta a mano por el usuario${c.revisar_precio && c.precio_venta_propuesto ? ` · los comparables proponen ${eur(c.precio_venta_propuesto)}` : ""}`)
     if (c.aviso_impuesto) parts.push(`⚠️ ${c.aviso_impuesto}`)
     return parts.join("\n")
 }
@@ -209,6 +215,7 @@ async function autoHaciendaValue(client: SupabaseClient, car: Partial<ClaudeCar>
 const NEWER_COLUMNS = [
     "facilidad_venta", "facilidad_venta_motivo", "valor_hacienda_origen", "valor_hacienda_version", "verificar_version",
     "viaje_ciudad_origen", "viaje_km", "viaje_horas", "viaje_coste_ruta", "viaje_extras", "viaje_detalle", "retirado_en",
+    "carroceria", "acabado", "precio_venta_fuente",
 ]
 
 /** Guarda la fila; si falla porque aún no se ha ejecutado el SQL de alguna columna nueva, la guarda sin ellas */
@@ -302,7 +309,8 @@ export function buildServer(env: Env): McpServer {
                 "Cada vez que envíes o recibas un mensaje de un vendedor, regístralo con registrar_contacto (no lo escribas en las notas). " +
                 "Al guardar un coche, valora siempre facilidad_venta (1 fácil … 5 difícil) con su motivo. " +
                 "Cuando el usuario cierre un trato (señal pagada) usa pasar_a_comprados con estado reservado; cuando pague el resto, actualizar_comprado con estado comprado. " +
-                "Los gastos del coche (vuelo, hotel, transporte…) se apuntan con anadir_gastos, aunque aún no esté pagado.",
+                "Los gastos del coche (vuelo, hotel, transporte…) se apuntan con anadir_gastos, aunque aún no esté pagado. " +
+                "Al guardar un coche indica carroceria y acabado: la app recalcula sola el precio de venta en España con anuncios comparables (recalcular_venta).",
         },
     )
 
@@ -322,6 +330,7 @@ export function buildServer(env: Env): McpServer {
             const url = normalizeListingUrl(args.url)
             const { foto_url, fotos, foto_posicion_y, ...rest } = args
             const incoming = defined({ ...rest, url }) as ClaudeCarFields
+            if (incoming.precio_venta_estimado_espana !== undefined) incoming.precio_venta_fuente = "claude"
             const [owner, settings, existing] = await Promise.all([
                 ownerId(client),
                 costSettings(client),
@@ -371,6 +380,11 @@ export function buildServer(env: Env): McpServer {
 
             ;[car] = await attachContacts(client, [car])
             const action = existing.data ? "Actualizado (la URL ya estaba guardada)" : "Guardado"
+            // Coche nuevo: a la cola del precio de venta con comparables (lo coge el Worker en un minuto)
+            if (!existing.data) {
+                const queued = await enqueue(client, [car.id], "nuevo").catch(() => 0)
+                if (queued) notes.push("En un minuto la app recalculará el precio de venta con anuncios comparables de España (Wallapop y AutoScout24.es) y actualizará el beneficio; puedes verlo con listar_coches o forzarlo ya con recalcular_venta.")
+            }
             if (!existing.data) await notifyOwner(client, env, {
                 title: `🚗 Nuevo coche: ${carName(car)}`,
                 body: [`Coste en España ${eur(car.coste_total_espana)} · beneficio ${eur(car.beneficio)}`, car.valor_hacienda_origen === "pendiente" ? "⚠️ Hacienda pendiente" : null].filter(Boolean).join("\n"),
@@ -435,6 +449,7 @@ export function buildServer(env: Env): McpServer {
         },
         async ({ id, foto_url, fotos, foto_posicion_y, ...changes }) => logged(client, "actualizar_coche", async () => {
             const patch = defined({ ...changes, url: changes.url ? normalizeListingUrl(changes.url) : undefined }) as Partial<ClaudeCar>
+            if (patch.precio_venta_estimado_espana !== undefined) patch.precio_venta_fuente = "claude"
             const photoChange = foto_url !== undefined || fotos !== undefined || foto_posicion_y !== undefined
             if (Object.keys(patch).length === 0 && !photoChange) return { result: errorResult("No has indicado ningún cambio."), carId: id }
 
@@ -1148,6 +1163,41 @@ export function buildServer(env: Env): McpServer {
                 carId: id,
                 resumen: `${review.nombre}: ${estado}${precio ? ` · ${eur(precio)}` : ""}${review.patch.estado === "retirado" ? " → vendido / retirado" : ""}`,
             }
+        }),
+    )
+
+    server.registerTool(
+        "recalcular_venta",
+        {
+            title: "Recalcular precio de venta en España",
+            description:
+                "Recalcula el precio de venta en España con anuncios comparables de Wallapop y AutoScout24.es (mismo modelo, combustible, carrocería y acabado; " +
+                "año, km y potencia parecidos), descuenta la negociación y actualiza el beneficio. Con id: ese coche, tarda unos 20 s y devuelve el resumen. " +
+                "Con todos=true: mete en la cola todos los coches activos (se procesan de uno en uno, ~1 por minuto). " +
+                "Si el usuario puso el precio a mano, no se cambia: queda una propuesta para que la revise en la app.",
+            inputSchema: {
+                id: z.string().uuid().optional().describe("id del coche (lo devuelven guardar_coche y listar_coches)"),
+                todos: z.boolean().optional().describe("true = todos los coches activos a la cola"),
+            },
+        },
+        async ({ id, todos }) => logged(client, "recalcular_venta", async () => {
+            if (todos) {
+                const n = await enqueue(client, await activeCarIds(client), "todos", crypto.randomUUID())
+                return { result: { content: [{ type: "text", text: `${n} coche(s) en la cola (los que ya estaban no se repiten). Se recalculan de uno en uno, ~1 por minuto; el progreso se ve en la app.` }] }, resumen: `${n} en cola` }
+            }
+            if (!id) return { result: errorResult("Indica el id del coche o todos=true.") }
+            const out = await recalcNow(client, env, id, "mcp")
+            if (!out.ok) return { result: errorResult(out.resumen), carId: id }
+            const { data } = await client.from(CARS_TABLE).select("*").eq("id", id).maybeSingle()
+            const c = data as ClaudeCar | null
+            const lines = [out.resumen]
+            if (c) {
+                if (c.n_comparables) lines.push(`Comparables: ${c.n_comparables} · p25 ${eur(c.comparables_p25)} · mediana ${eur(c.comparables_mediana)} · p75 ${eur(c.comparables_p75)}${c.dias_publicado_mediana != null ? ` · ${c.dias_publicado_mediana} días publicados (mediana)` : ""}`)
+                lines.push(`Clasificado como ${c.carroceria ? BODY_LABELS[c.carroceria as keyof typeof BODY_LABELS] ?? c.carroceria : "¿?"}, acabado ${c.acabado ?? "¿?"} (si no es correcto, corrígelo con actualizar_coche y vuelve a recalcular)`)
+                if (c.avisos_recalculo) lines.push(`⚠️ ${c.avisos_recalculo}`)
+                lines.push(`Coste en España ${eur(c.coste_total_espana)} · beneficio ${eur(c.beneficio)}`)
+            }
+            return { result: { content: [{ type: "text", text: lines.join("\n") }] }, carId: id, resumen: out.resumen }
         }),
     )
 

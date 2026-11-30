@@ -1,0 +1,159 @@
+// Qué se guarda tras un recálculo: columnas del coche, fila del historial y comparables. Sin acceso a la base de datos
+// (lo usan el Worker y los tests).
+//  · Precio manual (precio_venta_fuente = "manual"): NO se toca; la propuesta va a precio_venta_propuesto y se marca para revisar.
+//  · Sin comparables suficientes: no se toca el precio; quedan las estadísticas y el aviso.
+//  · Si no: precio_venta_estimado_espana = el de los comparables, y se recalculan coste, beneficio y margen con la fórmula de la app.
+import { computeClaudeCar, type ClaudeCarFields } from "../claude-cars"
+import type { ImportCostSettings } from "../import-costs"
+import type { EstimateOptions } from "./estimate"
+import type { PipelineResult } from "./pipeline"
+
+export type SalePriceSource = "claude" | "comparables" | "manual"
+export type RecalcOrigin = "boton" | "mcp" | "nuevo" | "todos" | "noche"
+
+export const RECALC_PRIORITY: Record<RecalcOrigin, number> = { boton: 3, mcp: 3, nuevo: 2, todos: 1, noche: 0 }
+
+/** Estados en los que se recalcula («Recalcular todos» y cada noche) */
+export const RECALC_STATES = ["candidato", "nuevo", "interesante", "contactado"] as const
+
+export type RecalcCar = ClaudeCarFields & {
+  id: string
+  beneficio?: number | null
+  precio_venta_fuente?: SalePriceSource | null
+  facilidad_venta_motivo?: string | null
+}
+
+export interface SalePricePlan {
+  carPatch: Record<string, unknown>
+  historial: Record<string, unknown>
+  comparables: Record<string, unknown>[]
+  /** Una línea para el registro, el MCP y los avisos */
+  resumen: string
+  aplicado: boolean
+}
+
+const eur = (n: number | null | undefined) => (n == null ? "—" : `${Math.round(n).toLocaleString("es-ES")} €`)
+
+/** Máximo de comparables guardados por coche (todos los usados + los descartados más parecidos) */
+const MAX_ROWS = 120
+
+export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: ImportCostSettings, origen: RecalcOrigin | "app", now = new Date()): SalePricePlan {
+  const res = r.result
+  const nowIso = now.toISOString()
+  const name = [car.marca, car.modelo, car.version].filter(Boolean).join(" ") || car.url
+  const before = car.precio_venta_estimado_espana ?? null
+  const fuenteAntes = car.precio_venta_fuente ?? (before != null ? "claude" : null)
+
+  const stats: Record<string, unknown> = {
+    carroceria: r.target.carroceria,
+    acabado: r.target.acabado,
+    traccion: r.target.traccion,
+    cambio: r.target.cambio,
+    confianza_precio: res.precio != null ? res.confianza : null,
+    n_comparables: res.n,
+    nivel_comparables: res.precio != null ? res.nivel : null,
+    comparables_p25: res.p25,
+    comparables_mediana: res.mediana,
+    comparables_p75: res.p75,
+    dias_publicado_mediana: res.dias_mediana,
+    resumen_comparables: res.resumen,
+    avisos_recalculo: r.avisos.length ? r.avisos.join(" · ") : null,
+    fecha_recalculo: nowIso,
+    updated_at: nowIso,
+  }
+  // Facilidad de venta por los días que llevan publicados los comparables (solo si hay bastantes con ese dato)
+  if (res.facilidad_venta != null && res.dias_mediana != null && res.n >= 4) {
+    stats.facilidad_venta = res.facilidad_venta
+    stats.facilidad_venta_motivo = `Los comparables llevan ${res.dias_mediana} días publicados (mediana de ${res.n} anuncios en España)`
+  }
+
+  let carPatch: Record<string, unknown>
+  let aplicado = false
+  let beneficioNuevo: number | null = null
+  let resumen: string
+  if (res.precio == null) {
+    carPatch = { ...stats, precio_venta_propuesto: null, beneficio_propuesto: null, revisar_precio: false }
+    resumen = `${name}: sin comparables suficientes (${res.n}); el precio de venta no cambia (${eur(before)})`
+  } else if (fuenteAntes === "manual") {
+    beneficioNuevo = computeClaudeCar({ ...car, precio_venta_estimado_espana: res.precio }, settings, now).beneficio
+    const changed = before == null || Math.abs(res.precio - before) >= 100
+    carPatch = { ...stats, precio_venta_propuesto: res.precio, beneficio_propuesto: beneficioNuevo, revisar_precio: changed }
+    resumen = `${name}: tu precio manual (${eur(before)}) se mantiene; propuesta ${eur(res.precio)} (${res.confianza}, ${res.n} comparables)${changed ? " · para revisar" : ""}`
+  } else {
+    const calc = computeClaudeCar({ ...car, precio_venta_estimado_espana: res.precio }, settings, now)
+    beneficioNuevo = calc.beneficio
+    aplicado = true
+    carPatch = {
+      ...stats, ...calc,
+      precio_venta_estimado_espana: res.precio, precio_venta_fuente: "comparables",
+      precio_venta_propuesto: null, beneficio_propuesto: null, revisar_precio: false,
+    }
+    resumen = `${name}: ${eur(before)} → ${eur(res.precio)} (${res.confianza}, ${res.n} comparables) · beneficio ${eur(car.beneficio)} → ${eur(beneficioNuevo)}`
+  }
+
+  const historial = {
+    coche_id: car.id, origen,
+    precio_anterior: before, fuente_anterior: fuenteAntes,
+    precio_nuevo: res.precio, fuente_nueva: "comparables", aplicado,
+    beneficio_anterior: car.beneficio ?? null, beneficio_nuevo: beneficioNuevo,
+    confianza: res.precio != null ? res.confianza : null, n_comparables: res.n,
+    p25: res.p25, mediana: res.mediana, p75: res.p75, resumen: res.resumen,
+  }
+
+  // Comparables: todos los usados y, de los descartados, primero los de la misma carrocería
+  const key = (c: { fuente: string; anuncio_id: string }) => `${c.fuente}:${c.anuncio_id}`
+  const rows = r.comparables.map(c => {
+    const d = res.decisiones.get(key(c))
+    return {
+      coche_id: car.id, fuente: c.fuente, anuncio_id: c.anuncio_id, url: c.url, titulo: c.titulo?.slice(0, 200) ?? null,
+      version: c.version?.slice(0, 200) ?? null, precio: c.precio, anio: c.anio, km: c.km, cv: c.cv,
+      carroceria: c.carroceria, acabado: c.acabado, combustible: c.combustible ?? null, dias_publicado: c.dias_publicado,
+      clasificacion: c.clasificacion_fuente, usado: !!d?.usado, peso: d?.peso ?? null, motivo: d?.motivo ?? null,
+    }
+  })
+  const rank = (row: (typeof rows)[number]) => (row.usado ? 0 : row.carroceria === r.target.carroceria ? 1 : 2)
+  const comparables = rows.sort((a, b) => rank(a) - rank(b) || a.precio - b.precio).slice(0, MAX_ROWS)
+
+  return { carPatch, historial, comparables, resumen, aplicado }
+}
+
+/** Cambio de precio hecho a mano en la app (o aceptar / descartar la propuesta) */
+export function manualPricePatch(
+  car: RecalcCar & { precio_venta_propuesto?: number | null },
+  accion: "manual" | "aplicar" | "mantener",
+  settings: ImportCostSettings,
+  precio?: number | null,
+  now = new Date(),
+): { carPatch: Record<string, unknown>; historial: Record<string, unknown> | null } {
+  const nowIso = now.toISOString()
+  if (accion === "mantener") return { carPatch: { revisar_precio: false, updated_at: nowIso }, historial: null }
+  const nuevo = accion === "aplicar" ? car.precio_venta_propuesto ?? null : precio ?? null
+  if (nuevo == null || !(nuevo > 0)) throw new Error(accion === "aplicar" ? "No hay ninguna propuesta que aplicar" : "Falta el precio")
+  const fuente: SalePriceSource = accion === "aplicar" ? "comparables" : "manual"
+  const calc = computeClaudeCar({ ...car, precio_venta_estimado_espana: nuevo }, settings, now)
+  return {
+    carPatch: {
+      ...calc, precio_venta_estimado_espana: Math.round(nuevo), precio_venta_fuente: fuente,
+      precio_venta_propuesto: null, beneficio_propuesto: null, revisar_precio: false, updated_at: nowIso,
+    },
+    historial: {
+      coche_id: car.id, origen: "app",
+      precio_anterior: car.precio_venta_estimado_espana ?? null, fuente_anterior: car.precio_venta_fuente ?? null,
+      precio_nuevo: Math.round(nuevo), fuente_nueva: fuente, aplicado: true,
+      beneficio_anterior: car.beneficio ?? null, beneficio_nuevo: calc.beneficio,
+      resumen: accion === "aplicar" ? "Propuesta de los comparables aceptada" : "Precio puesto a mano",
+    },
+  }
+}
+
+/** Ajustes guardados en company_settings 'venta_espana' (con límites razonables) */
+export const SALE_SETTINGS_KEY = "venta_espana"
+export function normalizeSaleOptions(raw: unknown, base: EstimateOptions): EstimateOptions {
+  const v = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
+  const num = (x: unknown, min: number, max: number, def: number) => (typeof x === "number" && Number.isFinite(x) && x >= min && x <= max ? x : def)
+  return {
+    negociacion: num(v.negociacion, 0, 0.3, base.negociacion),
+    diasViejo: num(v.diasViejo, 1, 365, base.diasViejo),
+    pesoViejo: num(v.pesoViejo, 0, 1, base.pesoViejo),
+  }
+}

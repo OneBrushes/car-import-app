@@ -9,6 +9,8 @@ import {
 import { PhotoViewer } from "@/components/photo-viewer"
 import { ClaudeReviewPanel } from "@/components/claude-review-panel"
 import { ClaudeSearchPanel } from "@/components/claude-search-panel"
+import { SalePriceReview, SalePriceValue, SpainComparables } from "@/components/spain-comparables"
+import { SpainPricePanel } from "@/components/spain-price-panel"
 import { BOOKMARKLET, photosFromPasted } from "@/components/import-from-url"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { autoFramingY, DEFAULT_PHOTO_POSITION_Y } from "@/lib/image-size"
@@ -106,11 +108,12 @@ function SaleEaseMeter({ car, onPatch }: { car: ClaudeCar; onPatch: (changes: Pa
   )
 }
 
-type SortKey = "recientes" | "margen" | "beneficio" | "facil" | "barato" | "precio_de" | "km" | "anio"
+type SortKey = "recientes" | "margen" | "beneficio" | "beneficio_comparables" | "facil" | "barato" | "precio_de" | "km" | "anio"
 const SORT_OPTIONS: { key: SortKey; label: string }[] = [
   { key: "recientes", label: "Más recientes" },
   { key: "margen", label: "Mayor % de beneficio" },
   { key: "beneficio", label: "Más dinero ganado" },
+  { key: "beneficio_comparables", label: "Más beneficio con precio de comparables" },
   { key: "facil", label: "Más fácil de vender" },
   { key: "barato", label: "Más barato (coste en España)" },
   { key: "precio_de", label: "Más barato en Alemania" },
@@ -150,6 +153,8 @@ function sortValue(car: ClaudeCar, key: SortKey): number | null {
     case "recientes": return Date.parse(car.created_at ?? "") || null
     case "margen": return car.margen_pct ?? null
     case "beneficio": return car.beneficio ?? null
+    // Solo los recalculados; si tu precio es manual y hay propuesta, el beneficio con la propuesta
+    case "beneficio_comparables": return car.fecha_recalculo ? (car.revisar_precio && car.beneficio_propuesto != null ? car.beneficio_propuesto : car.beneficio ?? null) : null
     case "facil": return car.facilidad_venta ? -car.facilidad_venta : null
     case "barato": return car.coste_total_espana ? -car.coste_total_espana : null
     case "precio_de": return car.precio_alemania ? -car.precio_alemania : null
@@ -353,6 +358,8 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
 
       <ClaudeReviewPanel cars={cars} />
 
+      <SpainPricePanel cars={cars} />
+
       <div className="flex flex-wrap items-center gap-1.5">
         <Select value={sort} onValueChange={v => changeSort(v as SortKey)}>
           <SelectTrigger size="sm" className="h-8 w-auto gap-1.5 rounded-full text-sm" aria-label="Ordenar por">
@@ -396,6 +403,19 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
               onChange={(_, costeMax) => changeRanges({ ...ranges, costeMax })} />
             <RangeInput label="Beneficio mín. (€)" min={ranges.beneficioMin} step={500} onlyMin
               onChange={beneficioMin => changeRanges({ ...ranges, beneficioMin })} />
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="mr-1 text-xs font-medium text-muted-foreground">Confianza del precio de venta</span>
+            {(["alta", "media", "baja", "sin"] as const).map(c => {
+              const on = ranges.confianzas?.includes(c)
+              return (
+                <button key={c} type="button"
+                  onClick={() => changeRanges({ ...ranges, confianzas: on ? ranges.confianzas!.filter(x => x !== c) : [...(ranges.confianzas ?? []), c] })}
+                  className={`rounded-full border px-2.5 py-0.5 text-xs transition-colors ${on ? "border-primary bg-primary text-primary-foreground" : "hover:bg-accent"}`}>
+                  {c === "sin" ? "Sin calcular" : c[0].toUpperCase() + c.slice(1)}
+                </button>
+              )
+            })}
           </div>
           {brands.length > 1 && (
             <div className="flex flex-wrap items-center gap-1.5">
@@ -716,7 +736,7 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
           <dt className="text-muted-foreground">Coste en España</dt>
           <dd className="tabular text-right text-lg font-semibold tracking-tight">{formatEUR(car.coste_total_espana ?? 0)}</dd>
           <dt className="text-muted-foreground">Venta estimada</dt>
-          <dd className="tabular text-right font-medium">{car.precio_venta_estimado_espana ? formatEUR(car.precio_venta_estimado_espana) : "—"}</dd>
+          <dd className="tabular text-right font-medium"><SalePriceValue car={car} onPatch={onPatch} /></dd>
         </dl>
 
         {car.beneficio != null && (
@@ -733,7 +753,11 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
           </p>
         )}
 
+        <SalePriceReview car={car} onPatch={onPatch} />
+
         <SaleEaseMeter car={car} onPatch={onPatch} />
+
+        <SpainComparables car={car} onPatch={onPatch} />
 
         {car.aviso_impuesto && (
           <p className="flex gap-1.5 rounded-lg bg-warning/10 px-3 py-2 text-xs text-warning">

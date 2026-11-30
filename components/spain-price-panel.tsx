@@ -1,0 +1,166 @@
+"use client"
+
+// Panel «Precio de venta en España» de la pestaña Guardados por Claude: «Recalcular todos» con su progreso,
+// descuento de negociación y gasto de IA del mes. Los recálculos los hace el Worker (cola + cron cada minuto).
+import { useCallback, useEffect, useState } from "react"
+import { ChevronDown, ChevronUp, Loader2, RefreshCw, Scale, X } from "lucide-react"
+import { toast } from "sonner"
+import { supabase } from "@/lib/supabase"
+import { Button } from "@/components/ui/button"
+import type { ClaudeCar } from "@/lib/claude-cars"
+import { ventaApi } from "@/components/spain-comparables"
+
+const LOTE_KEY = "nordrive.venta.lote"
+
+interface Progress { total: number; hechos: number; errores: number; esperando: number }
+
+export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
+  const [open, setOpen] = useState(false)
+  const [lote, setLote] = useState<string | null>(null)
+  const [progress, setProgress] = useState<Progress | null>(null)
+  const [queued, setQueued] = useState<number>(0)
+  const [starting, setStarting] = useState(false)
+  const [negociacion, setNegociacion] = useState<string>("5")
+  const [spend, setSpend] = useState<{ modelo: string; llamadas: number; usd: number }[] | null>(null)
+
+  const toReview = cars.filter(c => c.revisar_precio).length
+  const recalculated = cars.filter(c => c.fecha_recalculo).length
+
+  useEffect(() => {
+    try { setLote(localStorage.getItem(LOTE_KEY)) } catch {}
+    supabase.from("company_settings").select("value").eq("key", "venta_espana").maybeSingle().then(({ data }) => {
+      const v = (data?.value as { negociacion?: number } | null)?.negociacion
+      if (typeof v === "number") setNegociacion(String(Math.round(v * 1000) / 10))
+    })
+  }, [])
+
+  const loadProgress = useCallback(async () => {
+    const pending = await supabase.from("recalculos_cola").select("id", { count: "exact", head: true }).in("estado", ["pendiente", "procesando", "esperando_ia"])
+    setQueued(pending.count ?? 0)
+    if (!lote) { setProgress(null); return }
+    const { data } = await supabase.from("recalculos_cola").select("estado").eq("lote", lote)
+    const rows = data ?? []
+    setProgress({
+      total: rows.length,
+      hechos: rows.filter(r => r.estado === "hecho").length,
+      errores: rows.filter(r => r.estado === "error").length,
+      esperando: rows.filter(r => r.estado === "esperando_ia").length,
+    })
+  }, [lote])
+
+  useEffect(() => {
+    loadProgress()
+    const t = setInterval(loadProgress, 8000)
+    return () => clearInterval(t)
+  }, [loadProgress])
+
+  const loadSpend = useCallback(async () => {
+    const start = new Date(); start.setDate(1); start.setHours(0, 0, 0, 0)
+    const { data } = await supabase.from("ia_uso").select("modelo, coste_usd").gte("created_at", start.toISOString()).limit(10000)
+    const by = new Map<string, { llamadas: number; usd: number }>()
+    for (const r of data ?? []) {
+      const m = by.get(r.modelo) ?? { llamadas: 0, usd: 0 }
+      m.llamadas++; m.usd += Number(r.coste_usd) || 0
+      by.set(r.modelo, m)
+    }
+    setSpend([...by.entries()].map(([modelo, v]) => ({ modelo, ...v })))
+  }, [])
+  useEffect(() => { if (open) loadSpend() }, [open, loadSpend])
+
+  const startAll = async () => {
+    if (!window.confirm(`Se recalculará el precio de venta de los coches activos con anuncios de Wallapop y AutoScout24.es (uno por minuto, más o menos). Los precios puestos a mano no se tocan. ¿Empezar?`)) return
+    setStarting(true)
+    try {
+      const { lote: id, total } = await ventaApi<{ lote: string; total: number }>("todos")
+      setLote(id)
+      try { localStorage.setItem(LOTE_KEY, id) } catch {}
+      toast.success(total ? `${total} coche(s) en cola` : "No hay coches nuevos que meter en la cola")
+    } catch (e: any) {
+      toast.error("No se pudo empezar: " + (e?.message ?? e))
+    } finally {
+      setStarting(false)
+    }
+  }
+
+  const cancel = async () => {
+    if (!lote) return
+    try {
+      const { cancelados } = await ventaApi<{ cancelados: number }>("cancelar", { lote })
+      toast.success(`${cancelados} coche(s) sacados de la cola`)
+      loadProgress()
+    } catch (e: any) {
+      toast.error(e?.message ?? String(e))
+    }
+  }
+
+  const saveNegotiation = async () => {
+    const pct = Number(negociacion.replace(",", "."))
+    if (!(pct >= 0 && pct <= 30)) { toast.error("El descuento tiene que estar entre 0 y 30 %"); return }
+    try {
+      await ventaApi("ajustes", { negociacion: pct / 100 })
+      toast.success(`Descuento de negociación: ${pct} % (se aplica en los próximos recálculos)`)
+    } catch (e: any) {
+      toast.error("No se pudo guardar: " + (e?.message ?? e))
+    }
+  }
+
+  const running = progress && progress.total > 0 && progress.hechos + progress.errores < progress.total
+  const pct = progress?.total ? Math.round(((progress.hechos + progress.errores) / progress.total) * 100) : 0
+  const totalUsd = spend?.reduce((n, s) => n + s.usd, 0) ?? 0
+
+  return (
+    <div className="rounded-xl border bg-card">
+      <div className="flex flex-wrap items-center gap-2 px-4 py-3">
+        <button type="button" onClick={() => setOpen(v => !v)} className="flex min-w-0 flex-1 items-center gap-2 text-left">
+          <Scale className="h-5 w-5 shrink-0 text-primary" />
+          <span className="font-medium">Precio de venta en España</span>
+          <span className="hidden text-sm text-muted-foreground sm:inline">
+            · {recalculated} con comparables{toReview ? ` · ${toReview} para revisar` : ""}{queued ? ` · ${queued} en cola` : ""}
+          </span>
+          {open ? <ChevronUp className="h-4 w-4 shrink-0" /> : <ChevronDown className="h-4 w-4 shrink-0" />}
+        </button>
+        {running ? (
+          <div className="flex items-center gap-2 text-sm">
+            <div className="h-2 w-28 overflow-hidden rounded-full bg-muted"><div className="h-full bg-primary transition-all" style={{ width: `${pct}%` }} /></div>
+            <span className="tabular text-muted-foreground">{progress!.hechos + progress!.errores}/{progress!.total}</span>
+            <Button size="sm" variant="ghost" className="h-7 px-2" onClick={cancel} title="Sacar de la cola los que aún no han empezado"><X className="h-3.5 w-3.5" /></Button>
+          </div>
+        ) : (
+          <Button size="sm" variant="outline" onClick={startAll} disabled={starting}>
+            {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Recalcular todos
+          </Button>
+        )}
+      </div>
+      {open && (
+        <div className="space-y-3 border-t px-4 py-3 text-sm">
+          <p className="text-muted-foreground">
+            Busca anuncios parecidos en Wallapop y AutoScout24.es (mismo modelo, combustible, carrocería y acabado; año, km y potencia parecidos),
+            calcula el precio entre el p25 y la mediana ajustado por km y le resta la negociación. Se recalcula solo con cada coche nuevo y cada noche.
+            Si pones un precio a mano, no se cambia: te aparece la propuesta para que decidas.
+          </p>
+          {progress && progress.total > 0 && (
+            <p className="text-muted-foreground">
+              Último «Recalcular todos»: {progress.hechos} hechos{progress.errores ? `, ${progress.errores} con error` : ""}{progress.esperando ? `, ${progress.esperando} esperando a la IA` : ""} de {progress.total}.
+            </p>
+          )}
+          <div className="flex flex-wrap items-end gap-4">
+            <label className="space-y-1 text-xs font-medium text-muted-foreground">
+              <span>Descuento de negociación (%)</span>
+              <div className="flex gap-1.5">
+                <input type="number" min={0} max={30} step={0.5} value={negociacion} onChange={e => setNegociacion(e.target.value)}
+                  className="h-8 w-20 rounded-md border bg-background px-2 text-sm tabular outline-none focus-visible:ring-2 focus-visible:ring-ring/50" />
+                <Button size="sm" variant="outline" className="h-8" onClick={saveNegotiation}>Guardar</Button>
+              </div>
+            </label>
+            <div className="text-xs text-muted-foreground">
+              <p className="font-medium">Gasto de IA este mes{spend ? `: ${totalUsd.toFixed(3)} $` : ""}</p>
+              {spend?.length ? spend.map(s => (
+                <p key={s.modelo} className="tabular">{s.modelo.replace("claude-", "")}: {s.llamadas} llamadas · {s.usd.toFixed(4)} $</p>
+              )) : spend ? <p>Ninguna llamada todavía</p> : null}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

@@ -14,6 +14,8 @@ export interface Env {
     VAPID_PUBLIC_KEY?: string
     /** Secreto: clave privada VAPID (base64url, "d"). Se genera con node scripts/generar-vapid.mjs */
     VAPID_PRIVATE_KEY?: string
+    /** Secreto: clave de la API de Anthropic (clasificación de anuncios españoles con Haiku / Sonnet). Sin ella, solo reglas */
+    ANTHROPIC_API_KEY?: string
     /** KV donde el proveedor OAuth guarda clientes, permisos y tokens (solo hashes) */
     OAUTH_KV: KVNamespace
     /** Lo inyecta OAuthProvider en el defaultHandler */
