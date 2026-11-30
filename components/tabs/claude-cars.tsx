@@ -11,6 +11,7 @@ import { ClaudeReviewPanel } from "@/components/claude-review-panel"
 import { ClaudeSearchPanel } from "@/components/claude-search-panel"
 import { SalePriceReview, SalePriceValue, SpainComparables } from "@/components/spain-comparables"
 import { SpainPricePanel } from "@/components/spain-price-panel"
+import { ClaudeDiscardDialog } from "@/components/claude-discard-dialog"
 import { BOOKMARKLET, photosFromPasted } from "@/components/import-from-url"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { autoFramingY, DEFAULT_PHOTO_POSITION_Y } from "@/lib/image-size"
@@ -302,29 +303,16 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
     }
   }
 
-  // Coches activos (no descartados, vendidos, reservados ni comprados) que no dan beneficio: beneficio 0 o negativo
-  const unprofitable = useMemo(
-    () => cars.filter(c => ["candidato", "nuevo", "interesante", "contactado"].includes(c.estado) && c.beneficio != null && c.beneficio <= 0),
-    [cars],
-  )
-  const [discarding, setDiscarding] = useState(false)
-
-  /** Pasa a «Descartado» todos los coches activos con beneficio ≤ 0 (se puede deshacer desde el aviso) */
-  const discardUnprofitable = async () => {
-    const list = unprofitable
-    if (!list.length) return
-    const porEstado = Object.entries(list.reduce<Record<string, number>>((acc, c) => ({ ...acc, [c.estado]: (acc[c.estado] ?? 0) + 1 }), {}))
-      .map(([e, n]) => `${n} ${CLAUDE_CAR_STATE_LABELS[e as ClaudeCarState].toLowerCase()}`).join(", ")
-    if (!window.confirm(`Se pasarán a «Descartado» ${list.length} coche(s) con beneficio de 0 € o negativo (${porEstado}).\n\nLos reservados y comprados no se tocan. Podrás deshacerlo justo después. ¿Seguir?`)) return
-    setDiscarding(true)
+  /** Pasa a «Descartado» los coches elegidos en el panel «Descartar coches» (se puede deshacer desde el aviso) */
+  const discardCars = async (list: ClaudeCar[]): Promise<boolean> => {
+    if (!list.length) return false
     const previous = list.map(c => ({ id: c.id, estado: c.estado }))
     const ids = list.map(c => c.id)
     const now = new Date().toISOString()
     const { error } = await supabase.from("coches_claude").update({ estado: "descartado", updated_at: now }).in("id", ids)
-    setDiscarding(false)
-    if (error) { toast.error("No se pudieron descartar: " + error.message); return }
+    if (error) { toast.error("No se pudieron descartar: " + error.message); return false }
     setCars(prev => prev.map(c => (ids.includes(c.id) ? { ...c, estado: "descartado" } : c)))
-    toast.success(`${list.length} coche(s) sin beneficio pasados a Descartado`, {
+    toast.success(`${list.length} coche(s) pasados a Descartado`, {
       duration: 15000,
       action: {
         label: "Deshacer",
@@ -342,6 +330,7 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
         },
       },
     })
+    return true
   }
 
   const moveToMyCars = async (car: ClaudeCar) => {
@@ -385,10 +374,7 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
           <p className="text-muted-foreground">Coches que Claude encuentra y guarda desde claude.ai. Coste y beneficio con la misma fórmula que la Calculadora.</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="outline" size="sm" onClick={discardUnprofitable} disabled={discarding || !unprofitable.length}
-            title={unprofitable.length ? "Pasar a Descartado los coches activos con beneficio de 0 € o negativo" : "No hay coches activos con beneficio de 0 € o negativo"}>
-            {discarding ? <Loader2 className="h-4 w-4 animate-spin" /> : <XCircle className="h-4 w-4" />} Descartar sin beneficio <span className="tabular opacity-60">{unprofitable.length}</span>
-          </Button>
+          <ClaudeDiscardDialog cars={cars} onDiscard={discardCars} />
           <Button variant="outline" size="sm" onClick={() => setShowLogs(v => !v)}>
             <History className="h-4 w-4" /> Registro
           </Button>

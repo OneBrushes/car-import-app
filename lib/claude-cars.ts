@@ -464,3 +464,26 @@ export function carPhotoList(car: Pick<ClaudeCarFields, "foto_url" | "fotos">): 
     const main = car.foto_url && photos.includes(car.foto_url) ? car.foto_url : photos[0] ?? null
     return { photos, main, startIndex: main ? Math.max(0, photos.indexOf(main)) : 0 }
 }
+
+// --- Descartar coches en bloque (botón «Descartar coches» de la pestaña) ---------------------------------------------------
+
+/** Estados que se pueden descartar en bloque (nunca reservados, comprados, vendidos ni ya descartados) */
+export const BULK_DISCARD_STATES = ["candidato", "nuevo", "interesante", "contactado"] as const
+
+export interface DiscardCriteria {
+    /** Descartar si el beneficio es igual o menor que esto (null = no usar este criterio) */
+    maxBeneficio?: number | null
+    /** Descartar si el capital inicial (coste total en España) es mayor que esto (null = no usar este criterio) */
+    minCapital?: number | null
+}
+
+/** Coches activos que cumplen ALGUNO de los criterios puestos (el beneficio solo cuenta si está calculado) */
+export function discardCandidates<T extends Pick<ClaudeCar, "estado" | "beneficio" | "coste_total_espana">>(cars: T[], c: DiscardCriteria): T[] {
+    const useBenefit = c.maxBeneficio != null && Number.isFinite(c.maxBeneficio)
+    const useCapital = c.minCapital != null && Number.isFinite(c.minCapital)
+    if (!useBenefit && !useCapital) return []
+    return cars.filter(car => (BULK_DISCARD_STATES as readonly string[]).includes(car.estado) && (
+        (useBenefit && car.beneficio != null && car.beneficio <= c.maxBeneficio!) ||
+        (useCapital && car.coste_total_espana != null && car.coste_total_espana > c.minCapital!)
+    ))
+}
