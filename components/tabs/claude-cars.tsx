@@ -302,6 +302,48 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
     }
   }
 
+  // Coches activos (no descartados, vendidos, reservados ni comprados) que no dan beneficio: beneficio 0 o negativo
+  const unprofitable = useMemo(
+    () => cars.filter(c => ["candidato", "nuevo", "interesante", "contactado"].includes(c.estado) && c.beneficio != null && c.beneficio <= 0),
+    [cars],
+  )
+  const [discarding, setDiscarding] = useState(false)
+
+  /** Pasa a «Descartado» todos los coches activos con beneficio ≤ 0 (se puede deshacer desde el aviso) */
+  const discardUnprofitable = async () => {
+    const list = unprofitable
+    if (!list.length) return
+    const porEstado = Object.entries(list.reduce<Record<string, number>>((acc, c) => ({ ...acc, [c.estado]: (acc[c.estado] ?? 0) + 1 }), {}))
+      .map(([e, n]) => `${n} ${CLAUDE_CAR_STATE_LABELS[e as ClaudeCarState].toLowerCase()}`).join(", ")
+    if (!window.confirm(`Se pasarán a «Descartado» ${list.length} coche(s) con beneficio de 0 € o negativo (${porEstado}).\n\nLos reservados y comprados no se tocan. Podrás deshacerlo justo después. ¿Seguir?`)) return
+    setDiscarding(true)
+    const previous = list.map(c => ({ id: c.id, estado: c.estado }))
+    const ids = list.map(c => c.id)
+    const now = new Date().toISOString()
+    const { error } = await supabase.from("coches_claude").update({ estado: "descartado", updated_at: now }).in("id", ids)
+    setDiscarding(false)
+    if (error) { toast.error("No se pudieron descartar: " + error.message); return }
+    setCars(prev => prev.map(c => (ids.includes(c.id) ? { ...c, estado: "descartado" } : c)))
+    toast.success(`${list.length} coche(s) sin beneficio pasados a Descartado`, {
+      duration: 15000,
+      action: {
+        label: "Deshacer",
+        onClick: async () => {
+          // Cada coche vuelve a su estado de antes (agrupados por estado: una actualización por estado)
+          const groups = new Map<string, string[]>()
+          for (const p of previous) groups.set(p.estado, [...(groups.get(p.estado) ?? []), p.id])
+          for (const [estado, gids] of groups) {
+            const { error: e } = await supabase.from("coches_claude").update({ estado, updated_at: new Date().toISOString() }).in("id", gids)
+            if (e) { toast.error("No se pudo deshacer: " + e.message); return }
+          }
+          const back = new Map(previous.map(p => [p.id, p.estado]))
+          setCars(prev => prev.map(c => (back.has(c.id) ? { ...c, estado: back.get(c.id)! } : c)))
+          toast.success("Deshecho: los coches vuelven a su estado")
+        },
+      },
+    })
+  }
+
   const moveToMyCars = async (car: ClaudeCar) => {
     if (!user) return
     setBusyId(car.id)
@@ -342,7 +384,11 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
           </h2>
           <p className="text-muted-foreground">Coches que Claude encuentra y guarda desde claude.ai. Coste y beneficio con la misma fórmula que la Calculadora.</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" size="sm" onClick={discardUnprofitable} disabled={discarding || !unprofitable.length}
+            title={unprofitable.length ? "Pasar a Descartado los coches activos con beneficio de 0 € o negativo" : "No hay coches activos con beneficio de 0 € o negativo"}>
+            {discarding ? <Loader2 className="h-4 w-4 animate-spin" /> : <XCircle className="h-4 w-4" />} Descartar sin beneficio <span className="tabular opacity-60">{unprofitable.length}</span>
+          </Button>
           <Button variant="outline" size="sm" onClick={() => setShowLogs(v => !v)}>
             <History className="h-4 w-4" /> Registro
           </Button>
