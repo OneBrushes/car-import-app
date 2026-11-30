@@ -33,6 +33,9 @@ const SUV_MODELS = /\b(q2|q3|q4|q5|q7|q8|e tron|sq5|sq7|sq8|rs q3|rsq3|rs q8|x1|
 const SUV_COUPE_MODELS = /\b(x4|x6|x2|glc coupe|gle coupe|q8|e tron sportback|taigo|evoque coupe)\b/
 const ESTATE = /\b(estate|kombi|touring|avant|variant|sports? ?tourer|sportstourer|sw|break|sportbreak|shooting brake|allroad|t modell|sportswagon|sports ?wagon|tourer|combi|familiar|station ?wagon|wagon|alltrack)\b/
 const CABRIO = /\b(cabrio|cabriolet|convertible|roadster|spider|spyder|descapotable)\b/
+/** Solo se fabrican (o casi siempre se venden) como coupé o como descapotable */
+const COUPE_ONLY_MODELS = /\b(scirocco|tt|tts|tt rs|rcz|370 ?z|350 ?z|gt ?86|gr ?86|brz|cayman|supra|amg gt|m2|alpine|a110|corrado|eos)\b/
+const CABRIO_ONLY_MODELS = /\b(boxster|mx ?5|miata|z4|slk|slc|124 spider)\b/
 const COUPE = /\b(coupe|coupé)\b/
 const VAN = /\b(touran|sharan|clase v|v klasse|vito|tourneo|zafira|galaxy|s max|caddy|multivan|california|alhambra|classe b|clase b|b klasse|serie 2 active tourer|2er active tourer|2er gran tourer)\b/
 const PICKUP = /\b(amarok|hilux|ranger|navara|clase x|x klasse|pick ?up)\b/
@@ -43,6 +46,9 @@ export function classifyBody(text: string): BodyType | null {
   const t = norm(text)
   if (PICKUP.test(t)) return "pickup"
   if (CABRIO.test(t)) return "cabrio"
+  // Modelos que solo existen con una carrocería: el anuncio no lo dice porque no hace falta («Scirocco R» = coupé)
+  if (CABRIO_ONLY_MODELS.test(t)) return "cabrio"
+  if (COUPE_ONLY_MODELS.test(t)) return "coupe"
   const suv = SUV_MODELS.test(t)
   if (suv && (SUV_COUPE_MODELS.test(t) || /\b(sportback|coupe)\b/.test(t))) return "suv_coupe"
   if (suv) return "suv"

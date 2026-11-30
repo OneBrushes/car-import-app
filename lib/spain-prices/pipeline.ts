@@ -5,7 +5,7 @@ import { classifyPrompt } from "./ai"
 import { classifyFuel, classifyText, isMhev, listingFuel, mergeClassification, modelMatcher, type Classification, type BodyType } from "./classify"
 import { estimate, DEFAULT_OPTIONS, type Comparable, type EstimateOptions, type EstimateResult, type Target } from "./estimate"
 import {
-  WALLAPOP_HEADERS, as24ModelSlugs, as24Url, cochesNetPaths, cochesNetUrl, parseAs24, parseCochesNet, parseWallapop, wallapopKeywords, wallapopUrl, type CarQuery, type SpainListing,
+  WALLAPOP_HEADERS, as24ModelSlugs, as24Url, bestCochesNetSlug, cochesNetMakeUrl, cochesNetModelSlugs, cochesNetPaths, cochesNetUrl, parseAs24, parseCochesNet, parseWallapop, wallapopKeywords, wallapopUrl, type CarQuery, type SpainListing,
 } from "./sources"
 
 export interface CarInput {
@@ -162,6 +162,27 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
         listings.push(...res.page.listings)
         log(`coches.net ${path}: ${res.page.listings.length}${res.cached ? " (caché)" : ""}`)
         break
+      }
+      // No ha reconocido el modelo con el nombre del coche: se mira en la página de la marca cómo lo llama coches.net
+      if (!cnFound && !avisos.some(a => a.startsWith("coches.net"))) {
+        const makeRes = await deps.fetchText(cochesNetMakeUrl(q), { Accept: "text/html" }); peticiones++
+        const make = cochesNetMakeUrl(q).split("/")[3]
+        const slug = makeRes.status === 200 ? bestCochesNetSlug(cochesNetModelSlugs(makeRes.text, make), q) : null
+        const path = slug ? `${make}/${slug}` : null
+        if (path && !cochesNetPaths(q).includes(path)) {
+          const res = await getPage(cochesNetUrl(path, q), { Accept: "text/html" }, text => {
+            const c = parseCochesNet(text)
+            return c && { listings: c.modeloReconocido ? c.listings : [], next: null, pages: c.modeloReconocido ? 1 : 0 }
+          })
+          if (res.status === 200 && res.page?.pages) {
+            cnFound = true
+            listings.push(...res.page.listings)
+            log(`coches.net ${path} (por la página de la marca): ${res.page.listings.length}${res.cached ? " (caché)" : ""}`)
+          } else if (res.status === 403 || res.status === 429 || (res.status === 200 && !res.page)) {
+            avisos.push("coches.net ha bloqueado la consulta: se deja fuera hasta mañana")
+            await deps.cochesNet.markBlocked()
+          }
+        }
       }
       if (!cnFound && !avisos.some(a => a.startsWith("coches.net"))) avisos.push("coches.net: no se ha encontrado el modelo")
     }

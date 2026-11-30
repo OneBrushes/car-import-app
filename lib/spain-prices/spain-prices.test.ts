@@ -246,3 +246,17 @@ describe("IA: solo Haiku", () => {
     expect(r.usage.every(u => u.model === HAIKU)).toBe(true)
   })
 })
+
+describe("modelos de una sola carrocería", () => {
+  it("Scirocco, Cayman, TT… son coupé y Boxster, MX-5, Z4… descapotables aunque el anuncio no lo diga", async () => {
+    const { classifyBody } = await import("./classify")
+    expect(classifyBody("VOLKSWAGEN Scirocco 2.0 TSI DSG R")).toBe("coupe")
+    expect(classifyBody("Porsche 718 Cayman PDK")).toBe("coupe")
+    expect(classifyBody("Audi TT RS")).toBe("coupe")
+    expect(classifyBody("Audi TT Roadster")).toBe("cabrio")
+    expect(classifyBody("Mazda MX-5 1.5 Skyactiv-G")).toBe("cabrio")
+    expect(classifyBody("BMW Z4 sDrive30i")).toBe("cabrio")
+    expect(classifyBody("Volkswagen Golf GTI")).toBe("compacto")
+    expect(classifyBody("Mercedes C 220 d Estate")).toBe("familiar")
+  })
+})

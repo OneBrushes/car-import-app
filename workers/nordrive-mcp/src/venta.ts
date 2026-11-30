@@ -249,7 +249,8 @@ export async function recalcNow(client: SupabaseClient, env: Env, cocheId: strin
     }
     item = data as QueueRow
   }
-  return processItem(client, env, item)
+  // Con el botón (o el MCP) se recalcula como tal (con coches.net), aunque el coche estuviera en la cola de «Recalcular todos»
+  return processItem(client, env, { ...item, origen })
 }
 
 // --- Lotes de IA (noche) ----------------------------------------------------------------------------------------------

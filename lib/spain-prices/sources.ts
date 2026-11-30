@@ -185,6 +185,8 @@ export function cochesNetPaths(q: CarQuery): string[] {
   const make = cnSlug(/^mercedes$/i.test(q.marca) ? "Mercedes-Benz" : q.marca)
   const out: string[] = []
   const model = q.modelo.trim()
+  // MINI de 3/5 puertas: en coches.net es el modelo «mini» (no «cooper_s»)
+  if (make === "mini" && !/clubman|countryman|paceman|aceman|cabrio|coup|roadster/i.test(`${model} ${q.version ?? ""}`)) out.push("mini/mini")
   // SUV coupé: «Q3 Sportback», «GLC Coupé», «X4»… el modelo propio primero
   if (q.carroceria === "suv_coupe" && !/sportback|coup/i.test(model)) out.push(`${make}/${cnSlug(`${model} sportback`)}`, `${make}/${cnSlug(`${model} coupe`)}`)
   out.push(`${make}/${cnSlug(model)}`)
@@ -233,4 +235,38 @@ export function parseCochesNet(html: string, now = Date.now()): { listings: Spai
     }
   })
   return { listings, modeloReconocido: modelId !== 0 }
+}
+
+/** Página de la marca en coches.net (para saber cómo llama a cada modelo) */
+export const cochesNetMakeUrl = (q: Pick<CarQuery, "marca">) =>
+  `https://www.coches.net/${cnSlug(/^mercedes$/i.test(q.marca) ? "Mercedes-Benz" : q.marca)}/segunda-mano/`
+
+/** Enlaces que no son modelos en la página de la marca (colores, carrocerías, combustibles…) */
+const CN_NOT_MODEL = /^(color_|berlina$|cabrio$|coupe$|4x4$|familiar$|monovolumen$|todoterreno$|pick_up$|furgoneta$|km0$|ocasion$|electrico$|hibrido$|diesel$|gasolina$|automatico$|manual$|deportivo$|compacto$|suv$)/
+
+/** Modelos (slugs) que enlaza la página de la marca: /<marca>/<modelo>/segunda-mano/ */
+export function cochesNetModelSlugs(html: string, make: string): string[] {
+  const re = new RegExp(`coches\\.net/${make.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/([a-z0-9_-]+)/segunda-mano/`, "g")
+  const out = new Set<string>()
+  for (const m of html.matchAll(re)) if (!CN_NOT_MODEL.test(m[1])) out.add(m[1])
+  return [...out]
+}
+
+/**
+ * El modelo de coches.net que mejor encaja con el coche: todas las palabras del slug tienen que estar en el modelo o la versión
+ * («cooper» para un «Cooper S»; «q3» para un «RS Q3»; «q3_sportback» solo si dice Sportback). Gana el que más palabras casa.
+ */
+export function bestCochesNetSlug(slugs: string[], q: Pick<CarQuery, "modelo" | "version" | "carroceria"> & { marca?: string }): string | null {
+  const text = ` ${`${q.modelo} ${q.version ?? ""}`.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, " ")} `
+  // MINI: el de 3/5 puertas (One, Cooper, Cooper S, John Cooper Works\u2026) es el modelo \u00abmini\u00bb; los dem\u00e1s tienen nombre propio
+  if (/^mini$/i.test(q.marca ?? "") && slugs.includes("mini") && !/ (clubman|countryman|paceman|aceman|cabrio|cabriolet|coupe|roadster) /.test(text)) return "mini"
+  const words = new Set(text.trim().split(" "))
+  let best: { slug: string; score: number } | null = null
+  for (const slug of slugs) {
+    const parts = slug.split(/[_-]+/).filter(Boolean)
+    if (!parts.length || !parts.every(p => words.has(p) || text.includes(` ${p} `))) continue
+    const score = parts.length * 10 + slug.length
+    if (!best || score > best.score) best = { slug, score }
+  }
+  return best?.slug ?? null
 }
