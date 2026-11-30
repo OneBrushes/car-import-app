@@ -1,0 +1,168 @@
+// Fuentes de anuncios en España: Wallapop (API de su web) y AutoScout24.es (JSON __NEXT_DATA__ de la página de resultados).
+// Aquí solo se construyen las URLs y se leen las respuestas (funciones puras, con tests). Las peticiones las hace quien
+// llama, con ritmo de ~1 por segundo y caché de 24 h.
+import type { BodyType } from "./classify"
+
+export type SourceName = "wallapop" | "autoscout24"
+
+/** Anuncio español normalizado */
+export interface SpainListing {
+  fuente: SourceName
+  anuncio_id: string
+  url: string
+  titulo: string
+  /** Versión del anuncio (Wallapop type_attributes.version / AutoScout24 modelVersionInput) */
+  version: string | null
+  descripcion: string | null
+  precio: number
+  anio: number | null
+  km: number | null
+  cv: number | null
+  /** Carrocería según el portal (AutoScout24 la filtra en la búsqueda) */
+  carroceria_portal: BodyType | null
+  dias_publicado: number | null
+  /** Combustible tal como lo da el portal («Diesel», «Diésel», «Gasolina»…) */
+  combustible_portal?: string | null
+}
+
+export interface CarQuery {
+  marca: string
+  modelo: string
+  version: string | null
+  anio: number | null
+  carroceria: BodyType | null
+  /** Potencia del coche: AutoScout24 filtra por kW (±8 kW ≈ ±10 CV) */
+  cv?: number | null
+}
+
+const slug = (s: string) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
+
+/** Motor «corto» de la versión: «C 220 d», «40 TDI», «320d», «2.0 TSI»… (para las palabras de búsqueda) */
+export function engineToken(version: string | null): string | null {
+  if (!version) return null
+  const v = version.replace(/\([^)]*\)/g, " ")
+  const m = /\b([A-Z]{1,3}) ?(\d{3}) ?(d|e|i|h)?\b/.exec(v) // C 220 d, E 300 e, GLC 300
+    ?? /\b(\d{2}) (TDI|TFSI|TSI)(e)?\b/i.exec(v) // 40 TDI
+    ?? /\b(\d{3})([dix])\b/.exec(v) // 320d
+    ?? /\b(\d\.\d) ?(TDI|TSI|TFSI|CDI|HDI|dCi|BlueHDi|EcoBoost)\b/i.exec(v)
+  return m ? m.slice(1).filter(Boolean).join(" ").replace(/\s+/g, " ") : null
+}
+
+/** Palabra de carrocería que ayuda a la búsqueda (no hace falta para berlina, compacto ni SUV normal) */
+const BODY_KEYWORD: Partial<Record<BodyType, string>> = { familiar: "familiar", suv_coupe: "sportback", coupe: "coupe", cabrio: "cabrio" }
+
+/** Palabras para buscar en Wallapop: marca + modelo + motor (+ carrocería si no es la de serie) */
+export function wallapopKeywords(q: CarQuery): string[] {
+  const marca = q.marca.replace(/-benz/i, "").trim()
+  const modelo = q.modelo.replace(/^clase\s+/i, "").replace(/\b(sportback|coupe|coupé|estate|avant|touring|variant)\b/gi, "").trim()
+  const engine = engineToken(q.version)
+  const base = [marca, engine && /^[A-Z]{1,3} \d{3}/.test(engine) ? engine : `${modelo} ${engine ?? ""}`].join(" ").replace(/\s+/g, " ").trim()
+  const extra = q.carroceria ? BODY_KEYWORD[q.carroceria] : undefined
+  // Dos búsquedas cuando la carrocería ayuda (p. ej. «mercedes c 220 d familiar» y «mercedes c 220 d estate»)
+  if (q.carroceria === "familiar") return [`${base} estate`, `${base} familiar`].map(s => s.toLowerCase())
+  return [extra ? `${base} ${extra}` : base].map(s => s.toLowerCase())
+}
+
+export function wallapopUrl(keywords: string, anio: number | null, order: "most_relevance" | "price_low_to_high" | "newest" = "most_relevance", nextPage?: string): string {
+  const p = new URLSearchParams({
+    keywords, category_id: "100", latitude: "40.4168", longitude: "-3.7038", distance: "1000000", order_by: order, source: "search_box",
+  })
+  if (anio) { p.set("min_year", String(anio - 2)); p.set("max_year", String(anio + 2)) }
+  if (nextPage) p.set("next_page", nextPage)
+  return `https://api.wallapop.com/api/v3/search?${p}`
+}
+export const WALLAPOP_HEADERS = { "X-DeviceOS": "0", Accept: "application/json" }
+
+export function parseWallapop(json: unknown, now = Date.now()): { listings: SpainListing[]; nextPage: string | null } {
+  const j = json as { data?: { section?: { payload?: { items?: any[] } } }; meta?: { next_page?: string } }
+  const items = j?.data?.section?.payload?.items ?? []
+  const listings: SpainListing[] = []
+  for (const it of items) {
+    const price = Number(it?.price?.amount)
+    if (!Number.isFinite(price) || price <= 0) continue
+    const ta = it.type_attributes ?? {}
+    listings.push({
+      fuente: "wallapop",
+      anuncio_id: String(it.id),
+      url: it.web_slug ? `https://es.wallapop.com/item/${it.web_slug}` : `https://es.wallapop.com/item/${it.id}`,
+      titulo: String(it.title ?? ""),
+      version: ta.version ? String(ta.version) : null,
+      descripcion: it.description ? String(it.description).slice(0, 2000) : null,
+      precio: Math.round(price),
+      anio: Number.isFinite(Number(ta.year)) ? Number(ta.year) : null,
+      km: Number.isFinite(Number(ta.km)) ? Number(ta.km) : null,
+      cv: Number.isFinite(Number(ta.horsepower)) ? Number(ta.horsepower) : null,
+      carroceria_portal: null,
+      combustible_portal: ta.engine ? String(ta.engine) : null,
+      dias_publicado: it.created_at ? Math.max(0, Math.floor((now - Number(it.created_at)) / 86400000)) : null,
+    })
+  }
+  return { listings, nextPage: j?.meta?.next_page ?? null }
+}
+
+// --- AutoScout24.es --------------------------------------------------------------------------------------------------------
+
+/** Código de carrocería del filtro de AutoScout24 */
+const AS24_BODY: Partial<Record<BodyType, number>> = { compacto: 1, cabrio: 2, coupe: 3, suv: 4, suv_coupe: 4, familiar: 5, berlina: 6, monovolumen: 12 }
+const AS24_BODY_REVERSE: Record<number, BodyType> = { 1: "compacto", 2: "cabrio", 3: "coupe", 5: "familiar", 6: "berlina" }
+
+/** Rutas posibles del modelo en AutoScout24 (se prueba en orden; la primera que existe se guarda en caché) */
+export function as24ModelSlugs(q: CarQuery): string[] {
+  const make = slug(q.marca === "Mercedes" ? "Mercedes-Benz" : q.marca)
+  const out: string[] = []
+  const engine = engineToken(q.version)
+  const merc = engine && /^([A-Z]{1,3}) (\d{3})/.exec(engine) // C 220 → c-220
+  if (merc) out.push(`${make}/${slug(`${merc[1]}-${merc[2]}`)}`)
+  const bmw = q.version && /\b(\d{3})[dixe]\b/.exec(q.version) // 320d → 320
+  if (bmw && /bmw/i.test(q.marca)) out.push(`${make}/${bmw[1]}`)
+  const model = q.modelo.replace(/^(clase|serie)\s+/i, m => m).replace(/\b(sportback|coupe|coupé|estate|avant|touring|variant|cabrio|cabriolet)\b/gi, "").trim()
+  if (model) out.push(`${make}/${slug(model)}`)
+  return [...new Set(out)]
+}
+
+export function as24Url(modelPath: string, q: CarQuery, page = 1): string {
+  const p = new URLSearchParams({ cy: "E", atype: "C", sort: "standard", desc: "0" })
+  if (q.anio) { p.set("fregfrom", String(q.anio - 2)); p.set("fregto", String(q.anio + 2)) }
+  const body = q.carroceria ? AS24_BODY[q.carroceria] : undefined
+  if (body) p.set("body", String(body))
+  if (q.cv) { const kw = q.cv / 1.35962; p.set("powertype", "kw"); p.set("powerfrom", String(Math.floor(kw - 8))); p.set("powerto", String(Math.ceil(kw + 8))) }
+  // SUV coupé: el portal no lo separa del SUV normal, pero sí filtra por texto de la versión
+  if (q.carroceria === "suv_coupe" && q.version) { const w = /(sportback|coup[eé])/i.exec(q.version); if (w) p.set("version", w[1].toLowerCase().replace("é", "e")) }
+  if (page > 1) p.set("page", String(page))
+  return `https://www.autoscout24.es/lst/${modelPath}?${p}`
+}
+
+/** Lee los anuncios del __NEXT_DATA__ de una página de resultados. null = la página no tiene datos (modelo inexistente) */
+export function parseAs24(html: string, bodyFilter: BodyType | null): { listings: SpainListing[]; pages: number } | null {
+  const m = /<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/.exec(html)
+  if (!m) return null
+  let pp: any
+  try { pp = JSON.parse(m[1])?.props?.pageProps } catch { return null }
+  if (!pp || !Array.isArray(pp.listings)) return null
+  const listings: SpainListing[] = []
+  for (const l of pp.listings) {
+    const price = Number(l?.price?.priceRaw)
+    if (!Number.isFinite(price) || price <= 0) continue
+    const reg = /(\d{2})-(\d{4})/.exec(l?.tracking?.firstRegistration ?? "")
+    const powerText = (l.vehicleDetails ?? []).map((d: any) => d?.data).find((d: string) => /kW|CV/i.test(d ?? "")) ?? ""
+    const cv = /\((\d{2,3})\s*CV\)/i.exec(powerText) ?? /(\d{2,3})\s*CV/i.exec(powerText)
+    const kw = /(\d{2,3})\s*kW/i.exec(powerText)
+    const version = [l.vehicle?.model, l.vehicle?.modelVersionInput].filter(Boolean).join(" ")
+    listings.push({
+      fuente: "autoscout24",
+      anuncio_id: String(l.id),
+      url: l.url ? `https://www.autoscout24.es${l.url}` : `https://www.autoscout24.es/anuncios/${l.id}`,
+      titulo: [l.vehicle?.make, version].filter(Boolean).join(" "),
+      version: l.vehicle?.modelVersionInput ?? null,
+      descripcion: null,
+      precio: Math.round(price),
+      anio: reg ? Number(reg[2]) : null,
+      km: Number.isFinite(Number(l?.tracking?.mileage)) ? Number(l.tracking.mileage) : null,
+      cv: cv ? Number(cv[1]) : kw ? Math.round(Number(kw[1]) * 1.35962) : null,
+      combustible_portal: l.vehicle?.fuel ?? null,
+      carroceria_portal: bodyFilter && AS24_BODY[bodyFilter] && AS24_BODY_REVERSE[AS24_BODY[bodyFilter]!] ? bodyFilter : null,
+      dias_publicado: null,
+    })
+  }
+  return { listings, pages: Number(pp.numberOfPages) || 1 }
+}

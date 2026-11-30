@@ -54,3 +54,6 @@ tools/revision-mobile/.env
 tools/revision-mobile/logs/
 tools/revision-mobile/perfil/
 tools/revision-mobile/estado.json
+
+# Informes locales (pruebas de precios)
+informes/

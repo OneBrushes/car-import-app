@@ -19,6 +19,7 @@
     "subir-doc": "tsx scripts/subir-documento.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.14.0",
     "@hookform/resolvers": "^3.10.0",
     "@nivo/bar": "^0.99.0",
     "@nivo/core": "^0.99.0",
