@@ -1,4 +1,4 @@
-# Instala (o actualiza) la tarea "NorDrive - revision mobile.de" del Programador de tareas de Windows.
+﻿# Instala (o actualiza) la tarea "NorDrive - revision mobile.de" del Programador de tareas de Windows.
 # Revisa una vez al día los anuncios de mobile.de desde la conexión de casa (tools/revision-mobile/revisar.ts).
 #
 #   powershell -ExecutionPolicy Bypass -File tools\revision-mobile\instalar-tarea.ps1
@@ -37,7 +37,7 @@ $arranque.Delay = "PT2M"   # 2 minutos para que haya red
 
 # WakeToRun = "Activar el equipo para ejecutar esta tarea"; StartWhenAvailable = "Ejecutar la tarea lo antes posible si se
 # omitió un inicio programado"; IgnoreNew = si ya está en marcha (p. ej. sesión + arranque a la vez), no se lanza otra.
-# Máximo 2 h (el script espera hasta 1 h a tener red sin VPN y, si mobile.de bloquea, hasta 15 min más).
+# Máximo 2 h (el script espera hasta 1 h a tener red sin VPN ; si mobile.de bloquea, para en el acto).
 $ajustes = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Hours 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -RestartCount 2 -RestartInterval (New-TimeSpan -Minutes 10)
@@ -45,7 +45,15 @@ $ajustes = New-ScheduledTaskSettingsSet -WakeToRun -StartWhenAvailable -Multiple
 # correrá si la sesión se abre sola; si no, la lanza el disparador "al iniciar sesión".
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERDOMAIN\$env:USERNAME" -LogonType Interactive -RunLevel Limited
 
-Register-ScheduledTask -TaskName $nombre -Action $accion -Trigger @($diario, $sesion, $arranque) -Settings $ajustes -Principal $principal -Force | Out-Null
+# "Al iniciar el sistema" necesita permisos de administrador; sin ellos se instala con los otros dos disparadores
+# (al encender el PC tienes que iniciar sesión, así que "al iniciar sesión" ya cubre ese caso)
+$sinArranque = $false
+try {
+    Register-ScheduledTask -TaskName $nombre -Action $accion -Trigger @($diario, $sesion, $arranque) -Settings $ajustes -Principal $principal -Force -ErrorAction Stop | Out-Null
+} catch {
+    Register-ScheduledTask -TaskName $nombre -Action $accion -Trigger @($diario, $sesion) -Settings $ajustes -Principal $principal -Force -ErrorAction Stop | Out-Null
+    $sinArranque = $true
+}
 
 # Permitir que las tareas despierten el PC ("Permitir temporizadores de reactivación" en el plan de energía actual)
 $sub = "238c9fa8-0aad-41ed-83f4-97be242c8f20"   # Suspender
@@ -56,7 +64,8 @@ powercfg /SETACTIVE SCHEME_CURRENT | Out-Null
 
 Write-Host "Tarea '$nombre' instalada:"
 Write-Host "  · cada día a las $Hora (despierta el PC si está en SUSPENSIÓN)"
-Write-Host "  · al iniciar sesión y al iniciar el sistema (+2 min)"
+if ($sinArranque) { Write-Host "  · al iniciar sesión (sin 'al iniciar el sistema': hace falta ejecutar como administrador)" }
+else { Write-Host "  · al iniciar sesión y al iniciar el sistema (+2 min)" }
 Write-Host "  · solo una revisión al día; logs en $logs"
 Write-Host "Temporizadores de reactivación activados en el plan de energía actual."
 Write-Host "Probar ahora:  Start-ScheduledTask -TaskName '$nombre'"

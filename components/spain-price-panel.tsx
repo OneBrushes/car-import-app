@@ -77,12 +77,16 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
     let stop = false
     ;(async () => {
       try {
-        for (let i = 0; i < 500 && !stop; i++) {
-          const r = await ventaApi<{ procesado: string | null; quedan: number }>("siguiente").catch(() => null)
-          if (!r || (!r.procesado && !r.quedan)) break
-          if (!r.procesado) await new Promise(res => setTimeout(res, 5000))
-          loadProgress()
-        }
+        // 3 coches a la vez (cada uno es una ejecución del servidor con su propio límite de peticiones)
+        await Promise.all([0, 1, 2].map(async lane => {
+          await new Promise(res => setTimeout(res, lane * 1500))
+          for (let i = 0; i < 500 && !stop; i++) {
+            const r = await ventaApi<{ procesado: string | null; quedan: number }>("siguiente").catch(() => null)
+            if (!r || (!r.procesado && !r.quedan)) break
+            if (!r.procesado) await new Promise(res => setTimeout(res, 5000))
+            loadProgress()
+          }
+        }))
       } finally {
         drivingRef.current = false
       }
@@ -91,7 +95,7 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
   }, [running, loadProgress])
 
   const startAll = async () => {
-    if (!window.confirm(`Se recalculará el precio de venta de los coches activos con anuncios de Wallapop y AutoScout24.es (unos 3 por minuto con la app abierta; si la cierras, sigue el servidor a 1 por minuto). Los precios puestos a mano no se tocan. ¿Empezar?`)) return
+    if (!window.confirm(`Se recalculará el precio de venta de los coches activos con anuncios de Wallapop y AutoScout24.es (con la app abierta van 3 a la vez, unos 30 por minuto; si la cierras, sigue el servidor a 1 por minuto). Los precios puestos a mano no se tocan. ¿Empezar?`)) return
     setStarting(true)
     try {
       const { lote: id, total } = await ventaApi<{ lote: string; total: number }>("todos")

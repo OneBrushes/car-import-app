@@ -1,6 +1,7 @@
 # Revisión de mobile.de desde el PC de casa
 
-> **Estado (30/11/2026): no instalar todavía.** Probado otra vez desde casa con 10 anuncios: la petición normal da
+> **Estado (30/11/2026): tarea instalada aunque mobile.de bloquea**, por si deja de hacerlo; cada día dejará el aviso «bloqueada hoy».
+>  Probado otra vez desde casa con 10 anuncios: la petición normal da
 > **403**, y Google Chrome manejado por Playwright pasa unos segundos en la página de comprobación de mobile.de y acaba en
 > **«Zugriff verweigert / Access denied»** (su protección anti-bots). El script se para al primer bloqueo, como debe: no
 > se usan trucos para ocultar la automatización ni para saltar el bloqueo. Mientras tanto, los anuncios
@@ -32,7 +33,7 @@ El resto de portales (AutoScout24…) los revisa el servidor cada día de 06:00 
    ```
    powershell -ExecutionPolicy Bypass -File tools\revision-mobile\instalar-tarea.ps1
    ```
-   Esto crea la tarea «NorDrive - revision mobile.de» con tres disparadores:
+   Esto crea la tarea «NorDrive - revision mobile.de» (instalada el 30/11/2026, sin «al iniciar el sistema» porque eso pide administrador):
    - cada día a las **08:00**, con «Activar el equipo para ejecutar esta tarea»;
    - **al iniciar sesión**;
    - **al iniciar el sistema**, 2 minutos después para esperar a la red.
