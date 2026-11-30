@@ -178,8 +178,11 @@ export async function enqueue(client: SupabaseClient, ids: string[], origen: Rec
 }
 
 /** Coches activos (los que se recalculan con «Recalcular todos» y cada noche) */
-export async function activeCarIds(client: SupabaseClient): Promise<string[]> {
-  const { data, error } = await client.from(CARS_TABLE).select("id").in("estado", [...RECALC_STATES])
+/** Coches activos; soloNuevos = solo los que aún no tienen precio con comparables (nunca recalculados) */
+export async function activeCarIds(client: SupabaseClient, soloNuevos = false): Promise<string[]> {
+  let q = client.from(CARS_TABLE).select("id").in("estado", [...RECALC_STATES])
+  if (soloNuevos) q = q.is("fecha_recalculo", null)
+  const { data, error } = await q
   if (error) throw new Error(error.message)
   return (data ?? []).map(c => c.id as string)
 }
@@ -343,9 +346,9 @@ async function rawSaleSettings(client: SupabaseClient): Promise<Record<string, u
 }
 
 /** «Recalcular todos» (app o MCP, siempre a petición del usuario): todos los coches activos a la cola */
-export async function startRecalcAll(client: SupabaseClient): Promise<{ lote: string; total: number }> {
+export async function startRecalcAll(client: SupabaseClient, soloNuevos = false): Promise<{ lote: string; total: number }> {
   const lote = crypto.randomUUID()
-  return { lote, total: await enqueue(client, await activeCarIds(client), "todos", lote) }
+  return { lote, total: await enqueue(client, await activeCarIds(client, soloNuevos), "todos", lote) }
 }
 
 export async function saveSaleSettings(client: SupabaseClient, negociacion: number) {

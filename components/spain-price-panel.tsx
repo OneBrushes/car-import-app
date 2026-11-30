@@ -94,11 +94,17 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
     return () => { stop = true }
   }, [running, loadProgress])
 
-  const startAll = async () => {
-    if (!window.confirm(`Se recalculará el precio de venta de los coches activos con anuncios de Wallapop y AutoScout24.es (con la app abierta van 3 a la vez, unos 30 por minuto; si la cierras, sigue el servidor a 1 por minuto). Los precios puestos a mano no se tocan. ¿Empezar?`)) return
+  // Coches activos (los que entran en «Recalcular todos») y cuántos aún no tienen precio con comparables
+  const active = cars.filter(c => ["candidato", "nuevo", "interesante", "contactado"].includes(c.estado))
+  const pendingNew = active.filter(c => !c.fecha_recalculo).length
+  const anyDone = active.some(c => c.fecha_recalculo)
+
+  const startAll = async (soloNuevos = false) => {
+    const n = soloNuevos ? pendingNew : active.length
+    if (!window.confirm(`Se recalculará el precio de venta de ${n} coche(s)${soloNuevos ? " que aún no tienen precio con comparables" : " activos (también los ya calculados)"} con anuncios de Wallapop y AutoScout24.es (con la app abierta van 3 a la vez, unos 30 por minuto; si la cierras, sigue el servidor a 1 por minuto). Los precios puestos a mano no se tocan. ¿Empezar?`)) return
     setStarting(true)
     try {
-      const { lote: id, total } = await ventaApi<{ lote: string; total: number }>("todos")
+      const { lote: id, total } = await ventaApi<{ lote: string; total: number }>("todos", { solo_nuevos: soloNuevos })
       setLote(id)
       try { localStorage.setItem(LOTE_KEY, id) } catch {}
       toast.success(total ? `${total} coche(s) en cola` : "No hay coches nuevos que meter en la cola")
@@ -151,8 +157,18 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
             <span className="tabular text-muted-foreground">{progress!.hechos + progress!.errores}/{progress!.total}</span>
             <Button size="sm" variant="ghost" className="h-7 px-2" onClick={cancel} title="Sacar de la cola los que aún no han empezado"><X className="h-3.5 w-3.5" /></Button>
           </div>
+        ) : anyDone ? (
+          // Ya se pasaron: elegir entre los nuevos (sin calcular) o todos otra vez
+          <div className="flex flex-wrap gap-1.5">
+            <Button size="sm" onClick={() => startAll(true)} disabled={starting || !pendingNew} title={pendingNew ? "Solo los coches que aún no tienen precio con comparables" : "Todos los coches activos ya tienen precio con comparables"}>
+              {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Solo los nuevos <span className="tabular opacity-70">{pendingNew}</span>
+            </Button>
+            <Button size="sm" variant="outline" onClick={() => startAll(false)} disabled={starting} title="Volver a calcular todos los coches activos, también los ya calculados">
+              Todos de nuevo <span className="tabular opacity-60">{active.length}</span>
+            </Button>
+          </div>
         ) : (
-          <Button size="sm" variant="outline" onClick={startAll} disabled={starting}>
+          <Button size="sm" variant="outline" onClick={() => startAll(false)} disabled={starting}>
             {starting ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />} Recalcular todos
           </Button>
         )}

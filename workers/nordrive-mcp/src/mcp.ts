@@ -1174,11 +1174,12 @@ export function buildServer(env: Env): McpServer {
             inputSchema: {
                 id: z.string().uuid().optional().describe("id del coche (lo devuelven guardar_coche y listar_coches)"),
                 todos: z.boolean().optional().describe("true = todos los coches activos a la cola"),
+                solo_nuevos: z.boolean().optional().describe("Con todos=true: solo los coches que aún no tienen precio con comparables"),
             },
         },
-        async ({ id, todos }) => logged(client, "recalcular_venta", async () => {
+        async ({ id, todos, solo_nuevos }) => logged(client, "recalcular_venta", async () => {
             if (todos) {
-                const { total: n } = await startRecalcAll(client)
+                const { total: n } = await startRecalcAll(client, solo_nuevos === true)
                 return { result: { content: [{ type: "text", text: `${n} coche(s) en la cola (los que ya estaban no se repiten). Se recalculan de uno en uno, ~1 por minuto; el progreso se ve en la app.` }] }, resumen: `${n} en cola` }
             }
             if (!id) return { result: errorResult("Indica el id del coche o todos=true.") }

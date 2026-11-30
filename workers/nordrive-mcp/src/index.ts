@@ -223,8 +223,9 @@ async function ventaApi(request: Request, env: Env, path: string): Promise<Respo
                 return json({ ...out, car }, out.ok ? 200 : 409)
             }
             case "/api/venta/todos": {
-                const { lote, total } = await startRecalcAll(client)
-                await logCall(client, { herramienta: "recalcular_todos (app)", ok: true, resumen: `${total} coche(s) en cola` })
+                const soloNuevos = (body as { solo_nuevos?: boolean }).solo_nuevos === true
+                const { lote, total } = await startRecalcAll(client, soloNuevos)
+                await logCall(client, { herramienta: soloNuevos ? "recalcular_nuevos (app)" : "recalcular_todos (app)", ok: true, resumen: `${total} coche(s) en cola` })
                 return json({ lote, total })
             }
             case "/api/venta/siguiente": {

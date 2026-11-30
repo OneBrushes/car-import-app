@@ -35,6 +35,13 @@ export const CONFIDENCE_STYLES: Record<string, string> = {
 
 const SOURCE_LABELS: Record<string, string> = { claude: "de Claude", comparables: "comparables", manual: "a mano" }
 
+/** Qué quiere decir la confianza del precio (se ve al pasar el ratón o mantener pulsado) */
+export const CONFIDENCE_HELP: Record<string, string> = {
+  alta: "Confianza alta: 8 o más anuncios muy parecidos en España (mismo acabado, año ±1, km ±35.000). El precio es fiable.",
+  media: "Confianza media: entre 4 y 7 anuncios parecidos, o anuncios que no dicen el acabado, o hubo que ampliar a año ±2 y km ±50.000. Orientativo pero razonable.",
+  baja: "Confianza baja: menos de 4 anuncios parecidos en España, o solo se encontraron con otros acabados. Tómalo solo como orientación y compruébalo en «Comparables en España».",
+}
+
 interface ComparableRow {
   id: number
   fuente: string
@@ -94,9 +101,9 @@ export function SalePriceValue({ car, onPatch }: { car: ClaudeCar; onPatch: (cha
       </span>
       {(car.precio_venta_fuente || car.confianza_precio) && (
         <span className="flex items-center gap-1 text-xs font-normal text-muted-foreground">
-          {car.precio_venta_fuente && SOURCE_LABELS[car.precio_venta_fuente]}
+          {car.precio_venta_fuente && SOURCE_LABELS[car.precio_venta_fuente]}{car.precio_venta_fuente === "comparables" && car.n_comparables != null ? ` (${car.n_comparables})` : ""}
           {car.precio_venta_fuente === "comparables" && car.confianza_precio && (
-            <span className={`rounded px-1 text-[10px] font-semibold uppercase ${CONFIDENCE_STYLES[car.confianza_precio]}`}>{car.confianza_precio}</span>
+            <span title={CONFIDENCE_HELP[car.confianza_precio]} className={`cursor-help rounded px-1 text-[10px] font-semibold uppercase ${CONFIDENCE_STYLES[car.confianza_precio]}`}>{car.confianza_precio}</span>
           )}
         </span>
       )}
@@ -180,7 +187,7 @@ export function SpainComparables({ car, onPatch }: { car: ClaudeCar; onPatch: (c
           <Scale className="h-4 w-4 shrink-0 text-muted-foreground" />
           <span className="truncate">Comparables en España</span>
           {car.n_comparables != null && car.fecha_recalculo && <span className="tabular text-xs text-muted-foreground">{car.n_comparables}</span>}
-          {car.confianza_precio && <span className={`rounded px-1 text-[10px] font-semibold uppercase ${CONFIDENCE_STYLES[car.confianza_precio]}`}>{car.confianza_precio}</span>}
+          {car.confianza_precio && <span title={CONFIDENCE_HELP[car.confianza_precio]} className={`cursor-help rounded px-1 text-[10px] font-semibold uppercase ${CONFIDENCE_STYLES[car.confianza_precio]}`}>{car.confianza_precio}</span>}
           {open ? <ChevronUp className="ml-auto h-3.5 w-3.5 shrink-0" /> : <ChevronDown className="ml-auto h-3.5 w-3.5 shrink-0" />}
         </button>
         <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={recalc} disabled={recalculating} title="Buscar comparables ahora (tarda unos 20 s)">
