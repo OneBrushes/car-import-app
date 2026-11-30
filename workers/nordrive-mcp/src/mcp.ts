@@ -42,7 +42,7 @@ import { reviewChangeLines } from "../../../lib/listing-check"
 import { CARS_TABLE, CONTACTS_TABLE, costSettings, db, logCall, ownerId } from "./db"
 import { publicPrefix, pruneCarFolder, refreshFromListing, samePhoto, storePhotos, type StoredPhotos } from "./photos"
 import type { Env } from "./env"
-import { activeCarIds, enqueue, recalcNow } from "./venta"
+import { enqueue, recalcNow, startRecalcAll } from "./venta"
 import { BODY_LABELS, BODY_TYPES } from "../../../lib/spain-prices/classify"
 
 // --- Esquemas ---------------------------------------------------------------------------------------------------------
@@ -1173,7 +1173,7 @@ export function buildServer(env: Env): McpServer {
             description:
                 "Recalcula el precio de venta en España con anuncios comparables de Wallapop y AutoScout24.es (mismo modelo, combustible, carrocería y acabado; " +
                 "año, km y potencia parecidos), descuenta la negociación y actualiza el beneficio. Con id: ese coche, tarda unos 20 s y devuelve el resumen. " +
-                "Con todos=true: mete en la cola todos los coches activos (se procesan de uno en uno, ~1 por minuto). " +
+                "Con todos=true: mete en la cola todos los coches activos (se procesan de uno en uno, ~1 por minuto) y activa el recálculo de cada noche; úsalo solo si el usuario lo pide. " +
                 "Si el usuario puso el precio a mano, no se cambia: queda una propuesta para que la revise en la app.",
             inputSchema: {
                 id: z.string().uuid().optional().describe("id del coche (lo devuelven guardar_coche y listar_coches)"),
@@ -1182,7 +1182,7 @@ export function buildServer(env: Env): McpServer {
         },
         async ({ id, todos }) => logged(client, "recalcular_venta", async () => {
             if (todos) {
-                const n = await enqueue(client, await activeCarIds(client), "todos", crypto.randomUUID())
+                const { total: n } = await startRecalcAll(client)
                 return { result: { content: [{ type: "text", text: `${n} coche(s) en la cola (los que ya estaban no se repiten). Se recalculan de uno en uno, ~1 por minuto; el progreso se ve en la app.` }] }, resumen: `${n} en cola` }
             }
             if (!id) return { result: errorResult("Indica el id del coche o todos=true.") }

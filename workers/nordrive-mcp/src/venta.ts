@@ -311,6 +311,8 @@ export async function runQueueTick(client: SupabaseClient, env: Env): Promise<{ 
 /** 02:00 de Madrid: todos los coches activos a la cola (IA por lotes) y limpieza de la caché de búsquedas */
 export async function nightlyEnqueue(client: SupabaseClient): Promise<number> {
   await client.from("busquedas_cache").delete().lt("created_at", new Date(Date.now() - 2 * 86400_000).toISOString())
+  // El recálculo nocturno no empieza hasta el primer «Recalcular todos» (lo decide el usuario)
+  if ((await rawSaleSettings(client)).nocturno !== true) return 0
   // Los que se recalcularon en las últimas 20 h no hace falta repetirlos
   const { data } = await client.from(CARS_TABLE).select("id, fecha_recalculo").in("estado", [...RECALC_STATES])
   const cutoff = Date.now() - 20 * 3600_000
@@ -332,9 +334,25 @@ export async function setSalePrice(client: SupabaseClient, cocheId: string, acci
 }
 
 /** Guarda el descuento de negociación (0–30 %) */
+async function rawSaleSettings(client: SupabaseClient): Promise<Record<string, unknown>> {
+  const { data } = await client.from("company_settings").select("value").eq("key", SALE_SETTINGS_KEY).maybeSingle()
+  return data?.value && typeof data.value === "object" ? (data.value as Record<string, unknown>) : {}
+}
+
+/** «Recalcular todos» (app o MCP): todos los coches activos a la cola y, desde ese momento, también cada noche */
+export async function startRecalcAll(client: SupabaseClient): Promise<{ lote: string; total: number }> {
+  const raw = await rawSaleSettings(client)
+  if (raw.nocturno !== true) {
+    const { error } = await client.from("company_settings").upsert({ key: SALE_SETTINGS_KEY, value: { ...DEFAULT_OPTIONS, ...raw, nocturno: true } }, { onConflict: "key" })
+    if (error) console.error("venta_espana:", error.message)
+  }
+  const lote = crypto.randomUUID()
+  return { lote, total: await enqueue(client, await activeCarIds(client), "todos", lote) }
+}
+
 export async function saveSaleSettings(client: SupabaseClient, negociacion: number) {
   const current = await saleOptions(client)
-  const value = { ...current, negociacion: Math.min(0.3, Math.max(0, negociacion)) }
+  const value = { ...(await rawSaleSettings(client)), ...current, negociacion: Math.min(0.3, Math.max(0, negociacion)) }
   const { error } = await client.from("company_settings").upsert({ key: SALE_SETTINGS_KEY, value }, { onConflict: "key" })
   if (error) throw new Error(error.message)
   return value

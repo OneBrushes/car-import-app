@@ -14,7 +14,7 @@ import { reviewCars, runDailyBatch, saveReviews, saveSummary, reviewableCars, SU
 import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewedToday, type CarRow } from "../../../lib/listing-check"
 import type { Env } from "./env"
 import { webApi } from "./web"
-import { activeCarIds, enqueue, nightlyEnqueue, recalcNow, runQueueTick, saveSaleSettings, setSalePrice } from "./venta"
+import { nightlyEnqueue, startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, setSalePrice } from "./venta"
 import { PUSH_TABLE, deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
 
 const SCOPE = "coches"
@@ -216,8 +216,7 @@ async function ventaApi(request: Request, env: Env, path: string): Promise<Respo
                 return json({ ...out, car }, out.ok ? 200 : 409)
             }
             case "/api/venta/todos": {
-                const lote = crypto.randomUUID()
-                const total = await enqueue(client, await activeCarIds(client), "todos", lote)
+                const { lote, total } = await startRecalcAll(client)
                 await logCall(client, { herramienta: "recalcular_todos (app)", ok: true, resumen: `${total} coche(s) en cola` })
                 return json({ lote, total })
             }

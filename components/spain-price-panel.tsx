@@ -135,7 +135,7 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
         <div className="space-y-3 border-t px-4 py-3 text-sm">
           <p className="text-muted-foreground">
             Busca anuncios parecidos en Wallapop y AutoScout24.es (mismo modelo, combustible, carrocería y acabado; año, km y potencia parecidos),
-            calcula el precio entre el p25 y la mediana ajustado por km y le resta la negociación. Se recalcula solo con cada coche nuevo y cada noche.
+            calcula el precio entre el p25 y la mediana ajustado por km y le resta la negociación. Se recalcula solo con cada coche nuevo y, a partir del primer «Recalcular todos», también cada noche.
             Si pones un precio a mano, no se cambia: te aparece la propuesta para que decidas.
           </p>
           {progress && progress.total > 0 && (
