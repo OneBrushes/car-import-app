@@ -14,11 +14,16 @@ describe("descartar coches en bloque", () => {
   it("beneficio < 1.000", () => {
     expect(discardCandidates(cars, { maxBeneficio: 1000 })).toHaveLength(3)
   })
-  it("capital inicial mayor que X (aunque no tenga beneficio calculado)", () => {
-    expect(discardCandidates(cars, { minCapital: 50000 })).toHaveLength(2)
+  it("rentabilidad: 1.000 € con 5.000 € puestos (20 %) se queda; 1.000 € con 30.000 € (3,3 %) fuera", () => {
+    const pair = [car("nuevo", 1000, 5000), car("nuevo", 1000, 30000)]
+    expect(discardCandidates(pair, { minRentabilidad: 10 })).toEqual([pair[1]])
+  })
+  it("rentabilidad < 5 %: los activos con beneficio calculado (sin beneficio no cuenta)", () => {
+    // -500/20000, 0/15000, 800/40000 = 2 %, 3000/60000 = 5 % (no es menor)
+    expect(discardCandidates(cars, { minRentabilidad: 5 })).toHaveLength(3)
   })
   it("los dos criterios a la vez: los que cumplen alguno", () => {
-    expect(discardCandidates(cars, { maxBeneficio: 0, minCapital: 50000 })).toHaveLength(4)
+    expect(discardCandidates(cars, { maxBeneficio: 0, minRentabilidad: 3 })).toHaveLength(3)
   })
   it("sin criterios no descarta nada", () => {
     expect(discardCandidates(cars, {})).toHaveLength(0)

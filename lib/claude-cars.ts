@@ -473,17 +473,27 @@ export const BULK_DISCARD_STATES = ["candidato", "nuevo", "interesante", "contac
 export interface DiscardCriteria {
     /** Descartar si el beneficio es igual o menor que esto (null = no usar este criterio) */
     maxBeneficio?: number | null
-    /** Descartar si el capital inicial (coste total en España) es mayor que esto (null = no usar este criterio) */
-    minCapital?: number | null
+    /**
+     * Descartar si la rentabilidad (beneficio ÷ coste total en España, en %) es menor que esto (null = no usar este criterio).
+     * Ej.: 1.000 € de beneficio con 5.000 € puestos = 20 % (se queda); con 30.000 € puestos = 3,3 % (fuera, si el mínimo es 10 %)
+     */
+    minRentabilidad?: number | null
+}
+
+/** Rentabilidad: lo que ganas por cada 100 € que pones (beneficio ÷ coste total en España) */
+export function rentabilidad(car: Pick<ClaudeCar, "beneficio" | "coste_total_espana">): number | null {
+    if (car.beneficio == null || !car.coste_total_espana || car.coste_total_espana <= 0) return null
+    return (car.beneficio / car.coste_total_espana) * 100
 }
 
 /** Coches activos que cumplen ALGUNO de los criterios puestos (el beneficio solo cuenta si está calculado) */
 export function discardCandidates<T extends Pick<ClaudeCar, "estado" | "beneficio" | "coste_total_espana">>(cars: T[], c: DiscardCriteria): T[] {
     const useBenefit = c.maxBeneficio != null && Number.isFinite(c.maxBeneficio)
-    const useCapital = c.minCapital != null && Number.isFinite(c.minCapital)
-    if (!useBenefit && !useCapital) return []
-    return cars.filter(car => (BULK_DISCARD_STATES as readonly string[]).includes(car.estado) && (
-        (useBenefit && car.beneficio != null && car.beneficio <= c.maxBeneficio!) ||
-        (useCapital && car.coste_total_espana != null && car.coste_total_espana > c.minCapital!)
-    ))
+    const useRent = c.minRentabilidad != null && Number.isFinite(c.minRentabilidad)
+    if (!useBenefit && !useRent) return []
+    return cars.filter(car => {
+        if (!(BULK_DISCARD_STATES as readonly string[]).includes(car.estado)) return false
+        const r = rentabilidad(car)
+        return (useBenefit && car.beneficio != null && car.beneficio <= c.maxBeneficio!) || (useRent && r != null && r < c.minRentabilidad!)
+    })
 }

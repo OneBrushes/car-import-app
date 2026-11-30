@@ -1,13 +1,13 @@
 "use client"
 
 // Botón «Descartar coches» de Guardados por Claude: resumen de beneficios bajos y descarte en bloque por beneficio máximo
-// y/o capital inicial (coste total en España). Solo coches activos; los reservados y comprados no se tocan.
+// y/o rentabilidad mínima (beneficio ÷ coste total en España). Solo coches activos; los reservados y comprados no se tocan.
 import { useMemo, useState } from "react"
 import { Loader2, XCircle } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { formatEUR } from "@/lib/import-costs"
-import { BULK_DISCARD_STATES, discardCandidates, type ClaudeCar } from "@/lib/claude-cars"
+import { BULK_DISCARD_STATES, discardCandidates, rentabilidad, type ClaudeCar } from "@/lib/claude-cars"
 
 const parseNum = (v: string) => {
   const n = Number(v.replace(/\./g, "").replace(",", "."))
@@ -19,8 +19,8 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
   const [open, setOpen] = useState(false)
   const [useBenefit, setUseBenefit] = useState(true)
   const [maxBeneficio, setMaxBeneficio] = useState("0")
-  const [useCapital, setUseCapital] = useState(false)
-  const [minCapital, setMinCapital] = useState("30000")
+  const [useRent, setUseRent] = useState(false)
+  const [minRent, setMinRent] = useState("10")
   const [busy, setBusy] = useState(false)
 
   const active = useMemo(() => cars.filter(c => (BULK_DISCARD_STATES as readonly string[]).includes(c.estado)), [cars])
@@ -29,12 +29,14 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
     neg: count(c => c.beneficio != null && c.beneficio <= 0),
     lt1000: count(c => c.beneficio != null && c.beneficio < 1000),
     lt2000: count(c => c.beneficio != null && c.beneficio < 2000),
+    rent5: count(c => (rentabilidad(c) ?? Infinity) < 5),
+    rent10: count(c => (rentabilidad(c) ?? Infinity) < 10),
   }), [active]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const list = useMemo(() => discardCandidates(active, {
     maxBeneficio: useBenefit ? parseNum(maxBeneficio) : null,
-    minCapital: useCapital ? parseNum(minCapital) : null,
-  }).sort((a, b) => (a.beneficio ?? 0) - (b.beneficio ?? 0)), [active, useBenefit, maxBeneficio, useCapital, minCapital])
+    minRentabilidad: useRent ? parseNum(minRent) : null,
+  }).sort((a, b) => (rentabilidad(a) ?? 0) - (rentabilidad(b) ?? 0)), [active, useBenefit, maxBeneficio, useRent, minRent])
 
   const run = async () => {
     setBusy(true)
@@ -44,8 +46,8 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
   }
 
   const input = "h-8 w-28 rounded-md border bg-background px-2 text-right text-sm tabular outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
-  const chip = (label: string, n: number, value: string) => (
-    <button type="button" onClick={() => { setUseBenefit(true); setMaxBeneficio(value) }}
+  const chip = (label: string, n: number, value: string, rent = false) => (
+    <button type="button" onClick={() => rent ? (setUseRent(true), setMinRent(value)) : (setUseBenefit(true), setMaxBeneficio(value))}
       className="flex-1 rounded-lg border px-3 py-2 text-left transition-colors hover:bg-accent">
       <span className="block text-xs text-muted-foreground">{label}</span>
       <span className="tabular text-lg font-semibold">{n}</span>
@@ -64,10 +66,12 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
             De tus {active.length} coches activos (candidato, nuevo, interesante o contactado). Los reservados y comprados no se tocan.
           </DialogDescription>
 
-          <div className="flex gap-2">
+          <div className="grid grid-cols-3 gap-2">
             {chip("Beneficio ≤ 0 €", stats.neg, "0")}
             {chip("Menos de 1.000 €", stats.lt1000, "999")}
             {chip("Menos de 2.000 €", stats.lt2000, "1999")}
+            {chip("Rentabilidad < 5 %", stats.rent5, "5", true)}
+            {chip("Rentabilidad < 10 %", stats.rent10, "10", true)}
           </div>
 
           <div className="space-y-2 rounded-lg border p-3 text-sm">
@@ -80,12 +84,15 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
             </label>
             <label className="flex items-center justify-between gap-3">
               <span className="flex items-center gap-2">
-                <input type="checkbox" checked={useCapital} onChange={e => setUseCapital(e.target.checked)} className="h-4 w-4" />
-                Capital inicial mayor que
+                <input type="checkbox" checked={useRent} onChange={e => setUseRent(e.target.checked)} className="h-4 w-4" />
+                Rentabilidad menor que
               </span>
-              <span className="flex items-center gap-1"><input className={input} type="number" step={1000} value={minCapital} disabled={!useCapital} onChange={e => setMinCapital(e.target.value)} /> €</span>
+              <span className="flex items-center gap-1"><input className={input} type="number" step={1} value={minRent} disabled={!useRent} onChange={e => setMinRent(e.target.value)} /> %</span>
             </label>
-            <p className="text-xs text-muted-foreground">Capital inicial = coste total en España (compra + impuesto + transporte + gastos). Si marcas los dos, se descartan los que cumplan cualquiera.</p>
+            <p className="text-xs text-muted-foreground">
+              Rentabilidad = beneficio ÷ lo que pones (coste total en España). Ej.: ganar 1.000 € con un coche de 5.000 € es un 20 % (bien);
+              ganar 1.000 € con uno de 30.000 € es un 3,3 % (fuera si pides un 10 %). Si marcas los dos criterios, se descartan los que cumplan cualquiera.
+            </p>
           </div>
 
           <div className="max-h-56 divide-y overflow-y-auto rounded-lg border text-sm">
@@ -95,8 +102,10 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
               <div key={c.id} className="flex items-center justify-between gap-3 px-3 py-1.5">
                 <span className="min-w-0 truncate">{name(c)}{c.anio ? ` (${c.anio})` : ""}</span>
                 <span className="tabular shrink-0 text-right text-xs">
-                  <span className={c.beneficio != null && c.beneficio <= 0 ? "font-semibold text-destructive" : "font-semibold"}>{c.beneficio != null ? formatEUR(c.beneficio) : "—"}</span>
-                  <span className="block text-muted-foreground">capital {formatEUR(c.coste_total_espana ?? 0)}</span>
+                  <span className={c.beneficio != null && c.beneficio <= 0 ? "font-semibold text-destructive" : "font-semibold"}>
+                    {c.beneficio != null ? formatEUR(c.beneficio) : "—"}{rentabilidad(c) != null && ` · ${rentabilidad(c)!.toLocaleString("es-ES", { maximumFractionDigits: 1 })} %`}
+                  </span>
+                  <span className="block text-muted-foreground">pones {formatEUR(c.coste_total_espana ?? 0)}</span>
                 </span>
               </div>
             ))}
