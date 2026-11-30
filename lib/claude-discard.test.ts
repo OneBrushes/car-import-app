@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { discardCandidates } from "./claude-cars"
 
-const car = (estado: string, beneficio: number | null, coste_total_espana: number) => ({ estado, beneficio, coste_total_espana }) as never
+const car = (estado: string, beneficio: number | null, coste_total_espana: number, facilidad_venta: number | null = null) => ({ estado, beneficio, coste_total_espana, facilidad_venta }) as never
 
 describe("descartar coches en bloque", () => {
   const cars = [
@@ -24,6 +24,11 @@ describe("descartar coches en bloque", () => {
   })
   it("los dos criterios a la vez: los que cumplen alguno", () => {
     expect(discardCandidates(cars, { maxBeneficio: 0, minRentabilidad: 3 })).toHaveLength(3)
+  })
+  it("difíciles de vender: solo las facilidades elegidas (4 y 5), nunca los reservados", () => {
+    const list = [car("nuevo", 3000, 20000, 5), car("nuevo", 3000, 20000, 4), car("nuevo", 3000, 20000, 3), car("nuevo", 3000, 20000, null), car("reservado", 3000, 20000, 5)]
+    expect(discardCandidates(list, { facilidades: [5] })).toHaveLength(1)
+    expect(discardCandidates(list, { facilidades: [4, 5] })).toHaveLength(2)
   })
   it("sin criterios no descarta nada", () => {
     expect(discardCandidates(cars, {})).toHaveLength(0)

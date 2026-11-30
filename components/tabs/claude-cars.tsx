@@ -4,12 +4,12 @@
 // Solo la ve la cuenta dueña (is_claude_owner() en Supabase); la base de datos tampoco deja leerlos a nadie más.
 import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
-  AlertTriangle, ArrowRightLeft, ArrowUpDown, SlidersHorizontal, TrendingDown, Bookmark, Bot, ClipboardPaste, ChevronDown, ChevronUp, Clock, ExternalLink, History, ImageDown, Images, Loader2, MessageSquare, RefreshCw, ShieldCheck, Star, Undo2, XCircle,
+  AlertTriangle, ArrowRightLeft, ArrowUpDown, SlidersHorizontal, TrendingDown, Bookmark, Bot, ClipboardPaste, ChevronDown, ChevronUp, Clock, ExternalLink, History, ImageDown, Images, Loader2, MessageSquare, RefreshCw, ShieldCheck, Star, Trash2, Undo2, XCircle,
 } from "lucide-react"
 import { PhotoViewer } from "@/components/photo-viewer"
 import { ClaudeReviewPanel } from "@/components/claude-review-panel"
 import { ClaudeSearchPanel } from "@/components/claude-search-panel"
-import { SalePriceReview, SalePriceValue, SpainComparables } from "@/components/spain-comparables"
+import { SalePriceReview, SalePriceValue, SpainComparables, ventaApi } from "@/components/spain-comparables"
 import { SpainPricePanel } from "@/components/spain-price-panel"
 import { ClaudeDiscardDialog } from "@/components/claude-discard-dialog"
 import { BOOKMARKLET, photosFromPasted } from "@/components/import-from-url"
@@ -303,6 +303,34 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
     }
   }
 
+  // Borrar del todo los descartados o los vendidos / retirados (fila, fotos, contactos, comparables…). No se puede deshacer
+  const discardedCount = useMemo(() => cars.filter(c => c.estado === "descartado").length, [cars])
+  const soldCount = useMemo(() => cars.filter(c => c.estado === "retirado").length, [cars])
+  const [deleting, setDeleting] = useState<string | null>(null)
+  const deleteDiscarded = async (estado: "descartado" | "retirado" = "descartado") => {
+    const n = estado === "retirado" ? soldCount : discardedCount
+    const que = estado === "retirado" ? "vendidos / retirados" : "descartados"
+    if (!n) return
+    const typed = window.prompt(`Se BORRARÁN PARA SIEMPRE los ${n} coche(s) ${que}, con sus fotos, mensajes y comparables. No se puede deshacer.\n\nSi quieres seguir, escribe BORRAR:`)
+    if (typed?.trim().toUpperCase() !== "BORRAR") { if (typed != null) toast.info("No se ha borrado nada (no has escrito BORRAR)"); return }
+    let total = 0
+    try {
+      // El servidor los borra por tandas: se repite hasta que no quedan
+      for (let i = 0; i < 60; i++) {
+        setDeleting(`${total}/${n}`)
+        const r = await ventaApi<{ borrados: number; quedan: number; omitidos: number }>("/api/coches/borrar-descartados", { estado })
+        total += r.borrados
+        if (!r.quedan || !r.borrados) break
+      }
+      toast.success(`${total} coche(s) ${que} borrados del todo`)
+    } catch (e: any) {
+      toast.error(`Se han borrado ${total}; el resto falló: ${e?.message ?? e}`)
+    } finally {
+      setDeleting(null)
+      load()
+    }
+  }
+
   /** Pasa a «Descartado» los coches elegidos en el panel «Descartar coches» (se puede deshacer desde el aviso) */
   const discardCars = async (list: ClaudeCar[]): Promise<boolean> => {
     if (!list.length) return false
@@ -375,6 +403,14 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
         </div>
         <div className="flex flex-wrap gap-2">
           <ClaudeDiscardDialog cars={cars} onDiscard={discardCars} />
+          <Button variant="outline" size="sm" onClick={() => deleteDiscarded("descartado")} disabled={!!deleting || !discardedCount}
+            className="text-destructive hover:text-destructive" title="Borrar para siempre los coches descartados (con sus fotos)">
+            {deleting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />} {deleting ? `Borrando ${deleting}…` : "Eliminar descartados"} {!deleting && <span className="tabular opacity-60">{discardedCount}</span>}
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => deleteDiscarded("retirado")} disabled={!!deleting || !soldCount}
+            className="text-destructive hover:text-destructive" title="Borrar para siempre los coches vendidos / retirados (con sus fotos)">
+            <Trash2 className="h-4 w-4" /> Eliminar vendidos <span className="tabular opacity-60">{soldCount}</span>
+          </Button>
           <Button variant="outline" size="sm" onClick={() => setShowLogs(v => !v)}>
             <History className="h-4 w-4" /> Registro
           </Button>

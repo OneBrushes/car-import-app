@@ -27,7 +27,8 @@ if (-not (Test-Path (Join-Path $PSScriptRoot ".env"))) {
 }
 
 # cmd /c para guardar también la salida de npx en el log del día (el script escribe además su propio log)
-$cmd = "cd /d `"$repo`" && `"$npx`" tsx tools\revision-mobile\revisar.ts >> `"$logs\tarea.log`" 2>&1"
+# Después (pase lo que pase con mobile.de, por eso "&" y no "&&"): comprime las fotos nuevas de Supabase (scripts/comprimir-fotos.ts)
+$cmd = "cd /d `"$repo`" && `"$npx`" tsx tools\revision-mobile\revisar.ts >> `"$logs\tarea.log`" 2>&1 & `"$npx`" tsx scripts\comprimir-fotos.ts >> `"$logs\comprimir.log`" 2>&1"
 $accion = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c $cmd" -WorkingDirectory $repo
 
 $diario = New-ScheduledTaskTrigger -Daily -At $Hora

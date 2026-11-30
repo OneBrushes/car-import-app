@@ -57,3 +57,6 @@ tools/revision-mobile/estado.json
 
 # Informes locales (pruebas de precios)
 informes/
+
+# Estado del compresor de fotos (scripts/comprimir-fotos.ts)
+scripts/.comprimidas.json

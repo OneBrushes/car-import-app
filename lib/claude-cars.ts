@@ -478,6 +478,8 @@ export interface DiscardCriteria {
      * Ej.: 1.000 € de beneficio con 5.000 € puestos = 20 % (se queda); con 30.000 € puestos = 3,3 % (fuera, si el mínimo es 10 %)
      */
     minRentabilidad?: number | null
+    /** Descartar si la facilidad de venta es alguna de estas (4 = bastante difícil, 5 = difícil). Vacío = no usar */
+    facilidades?: number[] | null
 }
 
 /** Rentabilidad: lo que ganas por cada 100 € que pones (beneficio ÷ coste total en España) */
@@ -487,13 +489,15 @@ export function rentabilidad(car: Pick<ClaudeCar, "beneficio" | "coste_total_esp
 }
 
 /** Coches activos que cumplen ALGUNO de los criterios puestos (el beneficio solo cuenta si está calculado) */
-export function discardCandidates<T extends Pick<ClaudeCar, "estado" | "beneficio" | "coste_total_espana">>(cars: T[], c: DiscardCriteria): T[] {
+export function discardCandidates<T extends Pick<ClaudeCar, "estado" | "beneficio" | "coste_total_espana" | "facilidad_venta">>(cars: T[], c: DiscardCriteria): T[] {
     const useBenefit = c.maxBeneficio != null && Number.isFinite(c.maxBeneficio)
     const useRent = c.minRentabilidad != null && Number.isFinite(c.minRentabilidad)
-    if (!useBenefit && !useRent) return []
+    const ease = new Set(c.facilidades ?? [])
+    if (!useBenefit && !useRent && !ease.size) return []
     return cars.filter(car => {
         if (!(BULK_DISCARD_STATES as readonly string[]).includes(car.estado)) return false
         const r = rentabilidad(car)
         return (useBenefit && car.beneficio != null && car.beneficio <= c.maxBeneficio!) || (useRent && r != null && r < c.minRentabilidad!)
+            || (car.facilidad_venta != null && ease.has(Math.round(car.facilidad_venta)))
     })
 }

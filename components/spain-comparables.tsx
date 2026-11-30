@@ -17,7 +17,8 @@ const MCP_WORKER_URL = process.env.NEXT_PUBLIC_MCP_WORKER || "https://nordrive-m
 export async function ventaApi<T = any>(path: string, body: Record<string, unknown> = {}): Promise<T> {
   const { data: { session } } = await supabase.auth.getSession()
   if (!session) throw new Error("Tu sesión ha caducado")
-  const res = await fetch(`${MCP_WORKER_URL}/api/venta/${path}`, {
+  // path relativo a /api/venta/, o absoluto si empieza por «/» (p. ej. /api/coches/borrar-descartados)
+  const res = await fetch(`${MCP_WORKER_URL}${path.startsWith("/") ? path : `/api/venta/${path}`}`, {
     method: "POST",
     headers: { Authorization: `Bearer ${session.access_token}`, "Content-Type": "application/json" },
     body: JSON.stringify(body),

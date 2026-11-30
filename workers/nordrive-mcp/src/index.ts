@@ -14,6 +14,7 @@ import { notifyAlerts, reviewCars, runDailyBatch, saveReviews, saveSummary, revi
 import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewedToday, type CarRow } from "../../../lib/listing-check"
 import type { Env } from "./env"
 import { webApi } from "./web"
+import { cleanDiscardedPhotos, deleteDiscarded } from "./limpieza"
 import { retryErrors, startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, setSalePrice } from "./venta"
 import { PUSH_TABLE, deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
 
@@ -61,10 +62,26 @@ export default {
         const now = new Date(controller.scheduledTime)
         ctx.waitUntil((async () => {
             if (madridHour(now) === 6 && await dailyReviewTick(env, now)) return
+            // 03:00–03:59 de Madrid: fotos de los descartados hace más de 2 días (todas menos la principal)
+            if (madridHour(now) === 3 && await discardCleanupTick(env)) return
             await saleQueueTick(env, now)
         })())
     },
 } satisfies ExportedHandler<Env>
+
+/** Una tanda de limpieza de fotos de descartados. true = ha limpiado algo (esta ejecución ya no hace nada más) */
+async function discardCleanupTick(env: Env): Promise<boolean> {
+    const client = db(env)
+    try {
+        const r = await cleanDiscardedPhotos(client, env)
+        if (!r || !r.limpiados) return false
+        await logCall(client, { herramienta: "limpieza_descartados", ok: true, resumen: `${r.limpiados} coche(s) descartados o vendidos: ${r.fotos} foto(s) borradas (se deja la principal)` })
+        return true
+    } catch (e) {
+        await logCall(client, { herramienta: "limpieza_descartados", ok: false, error: e instanceof Error ? e.message : String(e) })
+        return false
+    }
+}
 
 /** Una tanda de la revisión diaria. true = ha revisado algo (esta ejecución ya no hace nada más) */
 async function dailyReviewTick(env: Env, now: Date): Promise<boolean> {
@@ -103,7 +120,7 @@ async function defaultHandler(request: Request, env: Env, ctx?: ExecutionContext
     if (url.pathname.startsWith("/api/anuncios/")) return localReviewApi(request, env, url.pathname)
     if (url.pathname.startsWith("/api/push/")) return pushApi(request, env, url.pathname)
     if (url.pathname.startsWith("/api/web/")) return webApi(request, env, url.pathname)
-    if (url.pathname.startsWith("/api/venta/")) return ventaApi(request, env, url.pathname, ctx)
+    if (url.pathname.startsWith("/api/venta/") || url.pathname === "/api/coches/borrar-descartados") return ventaApi(request, env, url.pathname, ctx)
     if (url.pathname !== "/authorize") return text("No encontrado", 404)
 
     const oauth = env.OAUTH_PROVIDER
@@ -236,6 +253,13 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
                 const { count } = await client.from("recalculos_cola").select("id", { count: "exact", head: true }).eq("estado", "pendiente")
                 if (coche && !coche.esperandoIa) await logCall(client, { herramienta: "recalcular_venta (app)", ok: coche.ok, resumen: coche.resumen, error: coche.ok ? undefined : coche.resumen })
                 return json({ procesado: coche?.resumen ?? null, quedan: count ?? 0 })
+            }
+            case "/api/coches/borrar-descartados": {
+                // Por tandas (límite de peticiones): la app repite hasta que quedan 0
+                const estado = (body as { estado?: string }).estado === "retirado" ? "retirado" : "descartado"
+                const r = await finish(deleteDiscarded(client, env, estado))
+                await logCall(client, { herramienta: estado === "retirado" ? "borrar_vendidos (app)" : "borrar_descartados (app)", ok: true, resumen: `${r.borrados} borrados · quedan ${r.quedan}` })
+                return json(r)
             }
             case "/api/venta/reintentar": {
                 const n = await retryErrors(client, body.lote ?? null)

@@ -7,7 +7,7 @@ import { Loader2, XCircle } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { formatEUR } from "@/lib/import-costs"
-import { BULK_DISCARD_STATES, discardCandidates, rentabilidad, type ClaudeCar } from "@/lib/claude-cars"
+import { BULK_DISCARD_STATES, SALE_EASE_LABELS, discardCandidates, rentabilidad, type ClaudeCar, type SaleEase } from "@/lib/claude-cars"
 
 const parseNum = (v: string) => {
   const n = Number(v.replace(/\./g, "").replace(",", "."))
@@ -21,6 +21,9 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
   const [maxBeneficio, setMaxBeneficio] = useState("0")
   const [useRent, setUseRent] = useState(false)
   const [minRent, setMinRent] = useState("10")
+  // Facilidad de venta a descartar (4 = bastante difícil, 5 = difícil); vacío = no usar
+  const [eases, setEases] = useState<number[]>([])
+  const toggleEase = (n: number) => setEases(prev => (prev.includes(n) ? prev.filter(x => x !== n) : [...prev, n].sort()))
   const [busy, setBusy] = useState(false)
 
   const active = useMemo(() => cars.filter(c => (BULK_DISCARD_STATES as readonly string[]).includes(c.estado)), [cars])
@@ -31,12 +34,14 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
     lt2000: count(c => c.beneficio != null && c.beneficio < 2000),
     rent5: count(c => (rentabilidad(c) ?? Infinity) < 5),
     rent10: count(c => (rentabilidad(c) ?? Infinity) < 10),
+    ease: [1, 2, 3, 4, 5].map(n => count(c => c.facilidad_venta != null && Math.round(c.facilidad_venta) === n)),
   }), [active]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const list = useMemo(() => discardCandidates(active, {
     maxBeneficio: useBenefit ? parseNum(maxBeneficio) : null,
     minRentabilidad: useRent ? parseNum(minRent) : null,
-  }).sort((a, b) => (rentabilidad(a) ?? 0) - (rentabilidad(b) ?? 0)), [active, useBenefit, maxBeneficio, useRent, minRent])
+    facilidades: eases,
+  }).sort((a, b) => (rentabilidad(a) ?? 0) - (rentabilidad(b) ?? 0)), [active, useBenefit, maxBeneficio, useRent, minRent, eases])
 
   const run = async () => {
     setBusy(true)
@@ -89,9 +94,20 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
               </span>
               <span className="flex items-center gap-1"><input className={input} type="number" step={1} value={minRent} disabled={!useRent} onChange={e => setMinRent(e.target.value)} /> %</span>
             </label>
+            <div className="space-y-1.5 border-t pt-2">
+              <span>Difíciles de vender (facilidad de venta)</span>
+              <div className="flex flex-wrap gap-1.5">
+                {([5, 4, 3] as SaleEase[]).map(n => (
+                  <button key={n} type="button" onClick={() => toggleEase(n)}
+                    className={`rounded-full border px-2.5 py-1 text-xs transition-colors ${eases.includes(n) ? "border-destructive bg-destructive text-white" : "hover:bg-accent"}`}>
+                    {SALE_EASE_LABELS[n]} ({n}/5) <span className="tabular opacity-70">{stats.ease[n - 1]}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
             <p className="text-xs text-muted-foreground">
               Rentabilidad = beneficio ÷ lo que pones (coste total en España). Ej.: ganar 1.000 € con un coche de 5.000 € es un 20 % (bien);
-              ganar 1.000 € con uno de 30.000 € es un 3,3 % (fuera si pides un 10 %). Si marcas los dos criterios, se descartan los que cumplan cualquiera.
+              ganar 1.000 € con uno de 30.000 € es un 3,3 % (fuera si pides un 10 %). Si marcas varios criterios, se descartan los que cumplan cualquiera.
             </p>
           </div>
 
@@ -100,7 +116,10 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
               <p className="p-3 text-center text-muted-foreground">Ningún coche cumple estos criterios.</p>
             ) : list.map(c => (
               <div key={c.id} className="flex items-center justify-between gap-3 px-3 py-1.5">
-                <span className="min-w-0 truncate">{name(c)}{c.anio ? ` (${c.anio})` : ""}</span>
+                <span className="min-w-0 truncate">
+                  {name(c)}{c.anio ? ` (${c.anio})` : ""}
+                  {c.facilidad_venta != null && c.facilidad_venta >= 4 && <span className="ml-1.5 rounded bg-destructive/10 px-1 text-[10px] font-semibold text-destructive">difícil {Math.round(c.facilidad_venta)}/5</span>}
+                </span>
                 <span className="tabular shrink-0 text-right text-xs">
                   <span className={c.beneficio != null && c.beneficio <= 0 ? "font-semibold text-destructive" : "font-semibold"}>
                     {c.beneficio != null ? formatEUR(c.beneficio) : "—"}{rentabilidad(c) != null && ` · ${rentabilidad(c)!.toLocaleString("es-ES", { maximumFractionDigits: 1 })} %`}
