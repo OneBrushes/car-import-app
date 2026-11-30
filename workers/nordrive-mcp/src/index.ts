@@ -268,7 +268,7 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
                 // Eliminar descartados / vendidos por tandas (límite de peticiones): la app repite hasta que quedan 0
                 const b = body as { estado?: string; modo?: string }
                 const estado = b.estado === "retirado" ? "retirado" : "descartado"
-                const modo = b.modo === "eliminar" || b.modo === "comprimir" ? b.modo : "fotos"
+                const modo = b.modo === "eliminar" || b.modo === "comprimir" || b.modo === "primera" ? b.modo : "fotos"
                 const r = await finish(cleanupBatch(client, env, estado, modo))
                 await logCall(client, {
                     herramienta: `limpiar_${estado === "retirado" ? "vendidos" : "descartados"} (${modo})`, ok: true,

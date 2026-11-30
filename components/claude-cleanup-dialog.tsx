@@ -2,6 +2,7 @@
 
 // Botones «Eliminar descartados» / «Eliminar vendidos»: tres modos y, al acabar, cuánto se ha ahorrado (base de datos y fotos).
 //   fotos     → borra todas las fotos y deja solo los datos básicos del coche
+//   primera   → deja solo la foto principal (reducida a 900 px en este navegador) y los datos básicos
 //   comprimir → deja los datos básicos y reduce las fotos (las reduce este navegador: el servidor no puede) a 900 px
 //   eliminar  → borra el coche por completo
 // El servidor trabaja por tandas (workers/nordrive-mcp/src/limpieza.ts); aquí se repite hasta que no queda ninguno.
@@ -14,7 +15,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { ventaApi } from "@/components/spain-comparables"
 
 const MCP_WORKER_URL = process.env.NEXT_PUBLIC_MCP_WORKER || "https://nordrive-mcp.infonordrive.workers.dev"
-type Modo = "fotos" | "comprimir" | "eliminar"
+type Modo = "fotos" | "comprimir" | "primera" | "eliminar"
 
 interface Batch {
   procesados: number
@@ -49,6 +50,7 @@ async function shrink(url: string): Promise<Blob | null> {
 }
 
 const OPTIONS: { modo: Modo; titulo: string; texto: string }[] = [
+  { modo: "primera", titulo: "Dejar solo la foto principal (comprimida) y compactar la información", texto: "Borra todas las fotos menos la principal, que se reduce a 900 px, y deja solo los datos básicos. La tarjeta sigue enseñando el coche y ocupa lo mínimo." },
   { modo: "fotos", titulo: "Borrar solo las fotos y comprimir la información", texto: "El coche sigue en la lista con sus datos básicos (marca, modelo, año, km, precios, notas y mensajes), sin fotos. Se borran los cálculos guardados, los comparables y el historial." },
   { modo: "comprimir", titulo: "Comprimir todo, también las fotos", texto: "Igual que la anterior, pero las fotos se quedan, reducidas al mínimo (900 px). Tarda un poco: las reduce este navegador." },
   { modo: "eliminar", titulo: "Eliminar todo", texto: "Borra los coches por completo, con fotos, mensajes y todo. No se puede deshacer." },
@@ -57,7 +59,7 @@ const OPTIONS: { modo: Modo; titulo: string; texto: string }[] = [
 export function ClaudeCleanupDialog({ estado, count, onDone }: { estado: "descartado" | "retirado"; count: number; onDone: () => void }) {
   const que = estado === "retirado" ? "vendidos" : "descartados"
   const [open, setOpen] = useState(false)
-  const [modo, setModo] = useState<Modo>("fotos")
+  const [modo, setModo] = useState<Modo>("primera")
   const [confirm, setConfirm] = useState("")
   const [busy, setBusy] = useState<string | null>(null)
   const [result, setResult] = useState<{ coches: number; db: [number, number] | null; fotos: [number, number] } | null>(null)
@@ -151,7 +153,7 @@ export function ClaudeCleanupDialog({ estado, count, onDone }: { estado: "descar
                 <Button size="sm" variant={modo === "eliminar" ? "destructive" : "default"} onClick={run}
                   disabled={!!busy || (modo === "eliminar" && confirm.trim().toUpperCase() !== "BORRAR")}>
                   {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
-                  {modo === "eliminar" ? "Eliminar todo" : modo === "comprimir" ? "Comprimir" : "Borrar fotos y comprimir"}
+                  {modo === "eliminar" ? "Eliminar todo" : modo === "comprimir" ? "Comprimir" : modo === "primera" ? "Dejar solo la principal" : "Borrar fotos y comprimir"}
                 </Button>
               </div>
             </>
