@@ -37,8 +37,16 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
   const loadProgress = useCallback(async () => {
     const pending = await supabase.from("recalculos_cola").select("id", { count: "exact", head: true }).in("estado", ["pendiente", "procesando", "esperando_ia"])
     setQueued(pending.count ?? 0)
-    if (!lote) { setProgress(null); return }
-    const { data } = await supabase.from("recalculos_cola").select("estado").eq("lote", lote)
+    // El «Recalcular todos» en marcha se busca en la cola (no solo en este navegador): así cualquier dispositivo con la app
+    // abierta lo ve y lo sigue procesando, aunque se lanzara desde otro
+    const { data: act } = await supabase.from("recalculos_cola").select("lote").not("lote", "is", null).in("estado", ["pendiente", "procesando"]).order("id", { ascending: false }).limit(1)
+    const current = act?.[0]?.lote ?? lote
+    if (current && current !== lote) {
+      setLote(current)
+      try { localStorage.setItem(LOTE_KEY, current) } catch {}
+    }
+    if (!current) { setProgress(null); return }
+    const { data } = await supabase.from("recalculos_cola").select("estado").eq("lote", current)
     const rows = data ?? []
     setProgress({
       total: rows.length,
@@ -71,8 +79,10 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
   // (uno detrás de otro; el cron de cada minuto sigue a la vez): unos 3 coches por minuto en vez de 1
   const drivingRef = useRef(false)
   const running = !!(progress && progress.total > 0 && progress.hechos + progress.errores < progress.total)
+  // También se procesan los coches sueltos que haya en la cola (aunque no sean de un «Recalcular todos»)
+  const shouldDrive = running || queued > 0
   useEffect(() => {
-    if (!running || drivingRef.current) return
+    if (!shouldDrive || drivingRef.current) return
     drivingRef.current = true
     let stop = false
     ;(async () => {
@@ -80,9 +90,17 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
         // 3 coches a la vez (cada uno es una ejecución del servidor con su propio límite de peticiones)
         await Promise.all([0, 1, 2].map(async lane => {
           await new Promise(res => setTimeout(res, lane * 1500))
+          // Un error suelto (red, móvil en segundo plano…) no para la fila: espera y sigue; solo para tras 5 seguidos
+          let fallos = 0
           for (let i = 0; i < 500 && !stop; i++) {
             const r = await ventaApi<{ procesado: string | null; quedan: number }>("siguiente").catch(() => null)
-            if (!r || (!r.procesado && !r.quedan)) break
+            if (!r) {
+              if (++fallos >= 5) break
+              await new Promise(res => setTimeout(res, 5000 * fallos))
+              continue
+            }
+            fallos = 0
+            if (!r.procesado && !r.quedan) break
             if (!r.procesado) await new Promise(res => setTimeout(res, 5000))
             loadProgress()
           }
@@ -92,7 +110,7 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
       }
     })()
     return () => { stop = true }
-  }, [running, loadProgress])
+  }, [shouldDrive, loadProgress])
 
   // Coches activos (los que entran en «Recalcular todos») y cuántos aún no tienen precio con comparables
   const active = cars.filter(c => ["candidato", "nuevo", "interesante", "contactado"].includes(c.estado))

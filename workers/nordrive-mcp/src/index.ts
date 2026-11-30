@@ -30,7 +30,7 @@ function getProvider(env: Env): OAuthProvider<Env> {
     provider = new OAuthProvider<Env>({
         apiRoute: "/mcp",
         apiHandler: { fetch: (request, handlerEnv) => handleMcp(request, handlerEnv as Env) },
-        defaultHandler: { fetch: (request, handlerEnv) => defaultHandler(request, handlerEnv as Env) },
+        defaultHandler: { fetch: (request, handlerEnv, handlerCtx) => defaultHandler(request, handlerEnv as Env, handlerCtx as ExecutionContext) },
         authorizeEndpoint: "/authorize",
         tokenEndpoint: "/oauth/token",
         clientRegistrationEndpoint: "/oauth/register",
@@ -95,7 +95,7 @@ async function dailyReviewTick(env: Env, now: Date): Promise<boolean> {
 
 // --- Pantalla de autorización ---------------------------------------------------------------------------------------
 
-async function defaultHandler(request: Request, env: Env): Promise<Response> {
+async function defaultHandler(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url)
     if (url.pathname === "/" && request.method === "GET") return text("NorDrive MCP · el servidor está en /mcp")
     if (url.pathname === "/api/fotos") return photosApi(request, env)
@@ -103,7 +103,7 @@ async function defaultHandler(request: Request, env: Env): Promise<Response> {
     if (url.pathname.startsWith("/api/anuncios/")) return localReviewApi(request, env, url.pathname)
     if (url.pathname.startsWith("/api/push/")) return pushApi(request, env, url.pathname)
     if (url.pathname.startsWith("/api/web/")) return webApi(request, env, url.pathname)
-    if (url.pathname.startsWith("/api/venta/")) return ventaApi(request, env, url.pathname)
+    if (url.pathname.startsWith("/api/venta/")) return ventaApi(request, env, url.pathname, ctx)
     if (url.pathname !== "/authorize") return text("No encontrado", 404)
 
     const oauth = env.OAUTH_PROVIDER
@@ -197,7 +197,9 @@ async function photosApi(request: Request, env: Env): Promise<Response> {
 //   POST /api/venta/ajustes { negociacion }      → descuento de negociación (0–0,30)
 // Todas con "Authorization: Bearer <sesión de Supabase>" de la cuenta dueña.
 
-async function ventaApi(request: Request, env: Env, path: string): Promise<Response> {
+async function ventaApi(request: Request, env: Env, path: string, ctx?: ExecutionContext): Promise<Response> {
+    /** Si la app se cierra o se recarga a mitad, el coche se termina igual (si no, Cloudflare lo cancela y queda colgado) */
+    const finish = <T,>(p: Promise<T>): Promise<T> => { ctx?.waitUntil(p.catch(() => { })); return p }
     const origin = request.headers.get("Origin") ?? ""
     const cors: Record<string, string> = {
         "Access-Control-Allow-Origin": APP_ORIGINS.includes(origin) ? origin : APP_ORIGINS[0],
@@ -217,7 +219,7 @@ async function ventaApi(request: Request, env: Env, path: string): Promise<Respo
         switch (path) {
             case "/api/venta/recalcular": {
                 if (!validId(body.id)) return json({ error: "Falta el id del coche" }, 400)
-                const out = await recalcNow(client, env, body.id, "boton")
+                const out = await finish(recalcNow(client, env, body.id, "boton"))
                 await logCall(client, { herramienta: "recalcular_venta (app)", ok: out.ok, coche_id: body.id, resumen: out.resumen, error: out.ok ? undefined : out.resumen })
                 const { data: car } = await client.from(CARS_TABLE).select("*").eq("id", body.id).maybeSingle()
                 return json({ ...out, car }, out.ok ? 200 : 409)
@@ -230,7 +232,7 @@ async function ventaApi(request: Request, env: Env, path: string): Promise<Respo
             }
             case "/api/venta/siguiente": {
                 // La app abierta va procesando la cola además del cron (un coche por llamada, ~20 s)
-                const { coche } = await runQueueTick(client, env)
+                const { coche } = await finish(runQueueTick(client, env))
                 const { count } = await client.from("recalculos_cola").select("id", { count: "exact", head: true }).eq("estado", "pendiente")
                 if (coche && !coche.esperandoIa) await logCall(client, { herramienta: "recalcular_venta (app)", ok: coche.ok, resumen: coche.resumen, error: coche.ok ? undefined : coche.resumen })
                 return json({ procesado: coche?.resumen ?? null, quedan: count ?? 0 })
