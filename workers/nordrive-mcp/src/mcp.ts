@@ -43,6 +43,7 @@ import { CARS_TABLE, CONTACTS_TABLE, costSettings, db, logCall, ownerId } from "
 import { publicPrefix, pruneCarFolder, refreshFromListing, samePhoto, storePhotos, type StoredPhotos } from "./photos"
 import type { Env } from "./env"
 import { recalcNow, startRecalcAll } from "./venta"
+import { SUMMARY_HEADER, beforeRecalc, filterRecalcChanges, keepSalePrice, shortCarLine, summaryLine, type HistoryRow } from "../../../lib/claude-car-summary"
 import { BODY_LABELS, BODY_TYPES } from "../../../lib/spain-prices/classify"
 
 // --- Esquemas ---------------------------------------------------------------------------------------------------------
@@ -102,6 +103,13 @@ const optionalCarFields = Object.fromEntries(
 
 const urlSchema = z.string().trim().min(8).max(2000).describe("URL del anuncio (mobile.de, AutoScout24…). Si ya existe, se actualiza ese coche")
 const stateSchema = z.enum(CLAUDE_CAR_STATES)
+const responseSchema = z.enum(["corta", "completa"]).default("corta")
+    .describe("corta = una línea con id, coche, coste, venta (con su fuente) y beneficio (por defecto); completa = el coche entero")
+const forceSchema = z.boolean().optional()
+    .describe("true = cambiar el precio de venta aunque venga del recálculo con comparables (confianza media o alta) o lo pusiera el usuario a mano")
+/** Columnas del formato «resumen» de listar_coches (sin fotos, desglose ni notas) */
+const SUMMARY_COLUMNS = "id, marca, modelo, version, anio, km, precio_alemania, precio_venta_estimado_espana, beneficio, n_comparables, " +
+    "confianza_precio, precio_venta_fuente, estado, fecha_recalculo, coste_total_espana"
 
 /** Columnas que afectan al cálculo: si cambia alguna, se recalcula */
 const CALC_KEYS: (keyof ClaudeCarFields)[] = [
@@ -323,12 +331,14 @@ export function buildServer(env: Env): McpServer {
                 "en España y el beneficio con su fórmula e intenta sacar todas las fotos del anuncio. mobile.de bloquea esa lectura automática: " +
                 "en anuncios de mobile.de pasa tú en 'fotos' todas las URLs de las fotos de la galería (img.classistatic.de/…), en orden. " +
                 "Si la URL ya está guardada, actualiza ese coche " +
-                "(solo los campos que mandes) en vez de duplicarlo. Devuelve el coche guardado con sus cálculos y su historial de contactos.",
-            inputSchema: { url: urlSchema, ...optionalCarFields },
+                "(solo los campos que mandes) en vez de duplicarlo. Por defecto devuelve una línea (respuesta: \"corta\"); con respuesta: \"completa\", " +
+                "el coche entero con sus cálculos y contactos. Si el coche ya tiene un precio de venta del recálculo con comparables (confianza media o alta) " +
+                "o puesto a mano por el usuario, NO se cambia con el precio_venta_estimado_espana que mandes, salvo con forzar: true.",
+            inputSchema: { url: urlSchema, ...optionalCarFields, respuesta: responseSchema, forzar: forceSchema },
         },
         async (args) => logged(client, "guardar_coche", async () => {
             const url = normalizeListingUrl(args.url)
-            const { foto_url, fotos, foto_posicion_y, ...rest } = args
+            const { foto_url, fotos, foto_posicion_y, respuesta, forzar, ...rest } = args
             const incoming = defined({ ...rest, url }) as ClaudeCarFields
             if (incoming.precio_venta_estimado_espana !== undefined) incoming.precio_venta_fuente = "claude"
             const [owner, settings, existing] = await Promise.all([
@@ -337,6 +347,12 @@ export function buildServer(env: Env): McpServer {
                 client.from(CARS_TABLE).select("*").eq("url", url).maybeSingle(),
             ])
             if (existing.error) throw new Error(existing.error.message)
+            // No pisar el precio de venta bueno de la app (comparables con confianza media/alta, o puesto a mano) salvo forzar
+            const priceNotes: string[] = []
+            if (incoming.precio_venta_estimado_espana !== undefined) {
+                const keep = keepSalePrice(existing.data as ClaudeCar | null, forzar)
+                if (keep) { delete incoming.precio_venta_estimado_espana; delete incoming.precio_venta_fuente; priceNotes.push(keep) }
+            }
 
             // Valor de Hacienda: el de Claude si lo da; si no, la app lo busca en las tablas del BOE
             if (incoming.valor_hacienda !== undefined) Object.assign(incoming, { valor_hacienda_origen: "claude", valor_hacienda_version: null, verificar_version: false })
@@ -385,9 +401,11 @@ export function buildServer(env: Env): McpServer {
                 body: [`Coste en España ${eur(car.coste_total_espana)} · beneficio ${eur(car.beneficio)}`, car.valor_hacienda_origen === "pendiente" ? "⚠️ Hacienda pendiente" : null].filter(Boolean).join("\n"),
                 url: "/?tab=claude", tag: `coche-${car.id}`,
             })
-            notes = [...haciendaNotes, ...notes]
+            notes = [...priceNotes, ...haciendaNotes, ...notes]
             return {
-                result: carResult(car, withWarnings(`${action} en 'Guardados por Claude'.`, notes)),
+                result: respuesta === "completa"
+                    ? carResult(car, withWarnings(`${action} en 'Guardados por Claude'.`, notes))
+                    : { content: [{ type: "text" as const, text: shortCarLine(`${action}:`, car, notes) }] },
                 carId: car.id,
                 resumen: `${action}: ${carName(car)}${car.fotos?.length ? ` · ${car.fotos.length} foto(s)` : ""}${notes.length ? ` · ${notes.length} aviso(s)` : ""}`,
             }
@@ -399,24 +417,54 @@ export function buildServer(env: Env): McpServer {
         {
             title: "Listar coches",
             description:
-                "Lista los coches de 'Guardados por Claude', del más reciente al más antiguo, con su coste total en España, su beneficio y su " +
-                "historial de contactos (ultimo_contacto y contactos). Filtros opcionales: estado (p. ej. 'retirado' = vendidos / anuncio retirado), marca y beneficio mínimo en euros.",
+                "Lista los coches de 'Guardados por Claude', del más reciente al más antiguo. Por defecto (formato \"resumen\") una línea por coche, " +
+                "hasta 300: id | coche | año | km | precio en Alemania | venta en España actual | venta antes del recálculo con comparables | beneficio | " +
+                "beneficio antes | nº comparables | confianza | fuente del precio (claude / comparables / manual) | estado | fecha del recálculo. " +
+                "Con formato \"completo\", la ficha entera con desglose, fotos y contactos (máx. 50). Filtros opcionales: estado, marca, beneficio " +
+                "mínimo y cambios_recalculo (solo los coches cuyo precio de venta cambió al menos ese % con el recálculo, de mayor a menor cambio).",
             inputSchema: {
                 estado: stateSchema.optional().describe("Solo coches en este estado"),
                 marca: z.string().trim().min(1).max(60).optional().describe("Solo esta marca (no distingue mayúsculas)"),
                 margen_minimo: z.number().optional().describe("Beneficio mínimo en euros"),
-                limite: z.number().int().min(1).max(200).optional().describe("Máximo de coches a devolver (por defecto 50)"),
+                formato: z.enum(["resumen", "completo"]).default("resumen").describe("resumen = una línea por coche (por defecto); completo = ficha entera"),
+                cambios_recalculo: z.union([z.boolean(), z.number().min(0).max(100)]).optional()
+                    .describe("Solo coches cuyo precio de venta cambió con el recálculo al menos este % (true = 10 %), ordenados por el cambio de mayor a menor"),
+                limite: z.number().int().min(1).max(300).optional().describe("Máximo de coches (por defecto 300 en resumen y 50 en completo)"),
             },
             annotations: { readOnlyHint: true },
         },
-        async ({ estado, marca, margen_minimo, limite }) => logged(client, "listar_coches", async () => {
-            let query = client.from(CARS_TABLE).select("*").order("created_at", { ascending: false }).limit(limite ?? 50)
+        async ({ estado, marca, margen_minimo, formato, cambios_recalculo, limite }) => logged(client, "listar_coches", async () => {
+            const resumenFmt = formato !== "completo"
+            const max = Math.min(limite ?? (resumenFmt ? 300 : 50), resumenFmt ? 300 : 50)
+            const minPct = cambios_recalculo === true ? 10 : typeof cambios_recalculo === "number" ? cambios_recalculo : null
+            // Con cambios_recalculo se miran todos (hasta 1000) y luego se recorta tras ordenar por el cambio
+            let query = client.from(CARS_TABLE).select(resumenFmt ? SUMMARY_COLUMNS : "*").order("created_at", { ascending: false }).limit(minPct != null ? 1000 : max)
             if (estado) query = query.eq("estado", estado)
             if (marca) query = query.ilike("marca", marca.replace(/[%_]/g, "\\$&"))
             if (margen_minimo != null) query = query.gte("beneficio", margen_minimo)
             const { data, error } = await query
             if (error) throw new Error(error.message)
-            const cars = await attachContacts(client, (data ?? []) as ClaudeCar[])
+
+            if (resumenFmt || minPct != null) {
+                // Precio y beneficio de antes del recálculo con comparables (historial)
+                const hist = await client.from("precio_venta_historial")
+                    .select("coche_id, created_at, precio_anterior, beneficio_anterior, fuente_anterior, fuente_nueva, aplicado").limit(20000)
+                const before = beforeRecalc((hist.data ?? []) as HistoryRow[])
+                let rows = (data ?? []) as unknown as ClaudeCar[]
+                if (minPct != null) rows = filterRecalcChanges(rows, before, minPct).slice(0, max)
+                if (resumenFmt) {
+                    const head = minPct != null
+                        ? `${rows.length} coche(s) cuyo precio de venta cambió ≥ ${minPct} % con el recálculo (de mayor a menor cambio).`
+                        : `${rows.length} coche(s).`
+                    const text = rows.length ? [SUMMARY_HEADER, ...rows.map(c => summaryLine(c, before.get(c.id)))].join("\n") : "No hay coches con esos filtros."
+                    return {
+                        result: { content: [{ type: "text", text: `${head}\n${text}` }] },
+                        resumen: `${rows.length} coche(s) en resumen${estado ? ` · ${estado}` : ""}${minPct != null ? ` · cambio ≥ ${minPct} %` : ""}`,
+                    }
+                }
+                data.splice(0, data.length, ...(rows as never[]))
+            }
+            const cars = await attachContacts(client, (data ?? []) as unknown as ClaudeCar[])
             const text = cars.length
                 ? cars.map(c => `• [${c.id}] ${summary(c).replace(/\n/g, " · ")}\n  ${c.url}`).join("\n")
                 : "No hay coches con esos filtros."
@@ -434,15 +482,19 @@ export function buildServer(env: Env): McpServer {
             description:
                 "Cambia cualquier campo o el estado (candidato, nuevo, interesante, contactado, descartado, reservado, comprado, retirado = vendido / anuncio retirado) de un coche de 'Guardados por Claude', por su id. " +
                 "Para reservar (señal pagada) o comprar un coche usa pasar_a_comprados, que además lo pone en la pestaña Comprados. " +
-                "Si cambian datos que afectan al precio, la app recalcula el coste y el beneficio. Devuelve el coche actualizado con su historial de contactos.",
+                "Si cambian datos que afectan al precio, la app recalcula el coste y el beneficio. Por defecto devuelve una línea (respuesta: \"corta\"); " +
+                "con respuesta: \"completa\", el coche entero con su historial de contactos. Si el coche tiene un precio de venta del recálculo con " +
+                "comparables (confianza media o alta) o puesto a mano por el usuario, NO se cambia con el precio_venta_estimado_espana que mandes, salvo con forzar: true.",
             inputSchema: {
                 id: z.string().uuid().describe("id del coche (lo devuelven guardar_coche y listar_coches)"),
                 url: urlSchema.optional(),
                 estado: stateSchema.optional().describe("Nuevo estado"),
                 ...optionalCarFields,
+                respuesta: responseSchema,
+                forzar: forceSchema,
             },
         },
-        async ({ id, foto_url, fotos, foto_posicion_y, ...changes }) => logged(client, "actualizar_coche", async () => {
+        async ({ id, foto_url, fotos, foto_posicion_y, respuesta, forzar, ...changes }) => logged(client, "actualizar_coche", async () => {
             const patch = defined({ ...changes, url: changes.url ? normalizeListingUrl(changes.url) : undefined }) as Partial<ClaudeCar>
             if (patch.precio_venta_estimado_espana !== undefined) patch.precio_venta_fuente = "claude"
             const photoChange = foto_url !== undefined || fotos !== undefined || foto_posicion_y !== undefined
@@ -453,6 +505,15 @@ export function buildServer(env: Env): McpServer {
             if (!current.data) return { result: errorResult(`No existe ningún coche de Claude con id ${id}.`), carId: id }
 
             let notes: string[] = []
+            // No pisar el precio de venta bueno de la app (comparables con confianza media/alta, o puesto a mano) salvo forzar
+            const priceNotes: string[] = []
+            if (patch.precio_venta_estimado_espana !== undefined) {
+                const keep = keepSalePrice(current.data as ClaudeCar, forzar)
+                if (keep) { delete patch.precio_venta_estimado_espana; delete patch.precio_venta_fuente; priceNotes.push(keep) }
+                if (keep && Object.keys(patch).length === 0 && !photoChange) {
+                    return { result: { content: [{ type: "text" as const, text: shortCarLine("Sin cambios:", current.data as ClaudeCar, priceNotes) }] }, carId: id, resumen: "precio de venta protegido" }
+                }
+            }
             // Valor de Hacienda: el que pase Claude; si cambia el coche y el valor era de las tablas, se vuelve a buscar
             if (patch.valor_hacienda !== undefined) Object.assign(patch, { valor_hacienda_origen: "claude", valor_hacienda_version: null, verificar_version: false })
             else if (IDENTITY_KEYS.some(key => key in patch)) {
@@ -482,7 +543,13 @@ export function buildServer(env: Env): McpServer {
             if (saved.error) throw new Error(saved.error.message)
             const [car] = await attachContacts(client, [saved.data as ClaudeCar])
             const changed = [...Object.keys(patch), ...PHOTO_KEYS.filter(k => ({ foto_url, fotos, foto_posicion_y })[k] !== undefined)]
-            return { result: carResult(car, withWarnings("Actualizado.", notes)), carId: id, resumen: `${carName(car)}: ${changed.join(", ")}` }
+            notes = [...priceNotes, ...notes]
+            return {
+                result: respuesta === "completa"
+                    ? carResult(car, withWarnings("Actualizado.", notes))
+                    : { content: [{ type: "text" as const, text: shortCarLine("Actualizado:", car, notes) }] },
+                carId: id, resumen: `${carName(car)}: ${changed.join(", ")}${priceNotes.length ? " (precio de venta protegido)" : ""}`,
+            }
         }),
     )
 
