@@ -133,8 +133,10 @@ export function SalePriceReview({ car, onPatch }: { car: ClaudeCar; onPatch: (ch
       <p className="flex gap-1.5 text-warning">
         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
         <span>
-          Tu precio a mano es <b>{formatEUR(car.precio_venta_estimado_espana ?? 0)}</b>; los comparables proponen <b>{formatEUR(car.precio_venta_propuesto)}</b>
-          {car.beneficio_propuesto != null && <> (beneficio {formatEUR(car.beneficio_propuesto)})</>}.
+          {car.precio_venta_fuente === "manual" ? "Tu precio a mano es " : "El precio actual es "}<b>{formatEUR(car.precio_venta_estimado_espana ?? 0)}</b>;
+          {" "}los comparables proponen <b>{formatEUR(car.precio_venta_propuesto)}</b>
+          {car.beneficio_propuesto != null && <> (beneficio {formatEUR(car.beneficio_propuesto)})</>}
+          {car.precio_venta_fuente !== "manual" && car.n_comparables != null && car.n_comparables < 3 && <>, pero con solo {car.n_comparables} comparable(s): compruébalos antes de aplicarlo</>}.
         </span>
       </p>
       <div className="flex gap-1.5">

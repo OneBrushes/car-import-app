@@ -97,3 +97,15 @@ export function keepSalePrice(existing: Pick<SummaryCar, "precio_venta_fuente" |
   }
   return null
 }
+
+// --- Duplicados ------------------------------------------------------------------------------------------------------------
+
+type DupCar = Pick<ClaudeCar, "marca" | "modelo" | "anio" | "km" | "precio_alemania">
+const normName = (s: string | null | undefined) => (s ?? "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "")
+
+/** Mismo coche guardado dos veces (p. ej. en mobile.de y en AutoScout24): misma marca y modelo, mismo año, km ±1.000 y precio ±100 € */
+export function isLikelyDuplicate(a: DupCar, b: DupCar): boolean {
+  if (!a.anio || a.anio !== b.anio || a.km == null || b.km == null || a.precio_alemania == null || b.precio_alemania == null) return false
+  if (normName(a.marca) !== normName(b.marca) || normName(a.modelo) !== normName(b.modelo)) return false
+  return Math.abs(a.km - b.km) <= 1000 && Math.abs(a.precio_alemania - b.precio_alemania) <= 100
+}

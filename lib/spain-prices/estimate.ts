@@ -113,6 +113,15 @@ function trimMatches(t: Target, c: Comparable, mode: "exact" | "unknown" | "any"
   return sameTrim(t.acabado, c.acabado) || (mode === "unknown" && c.acabado == null)
 }
 
+/** A partir de aquí la tolerancia de km es relativa (un coche de 228.000 km no vale lo mismo que uno de 180.000) */
+export const HIGH_KM = 150000
+export const HIGH_KM_TOLERANCE = 0.2
+
+/** Tolerancia de km: la del nivel (±35.000 / ±50.000) y, con más de 150.000 km, ±20 % de los km del coche en todos los niveles */
+export function kmTolerance(targetKm: number | null | undefined, levelKm: number): number {
+  return targetKm != null && targetKm > HIGH_KM ? Math.round(targetKm * HIGH_KM_TOLERANCE) : levelKm
+}
+
 export function estimate(target: Target, comparables: Comparable[], opts: EstimateOptions = DEFAULT_OPTIONS): EstimateResult {
   const decisions = new Map<string, Decision>()
   const reject = (c: Comparable, motivo: string) => decisions.set(key(c), { usado: false, motivo, peso: 0 })
@@ -140,7 +149,9 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
     if (!trimMatches(target, c, trim)) return `otro acabado (${c.acabado ?? "sin indicar"})`
     if (target.cv && c.cv && Math.abs(c.cv - target.cv) > cvTol) return `otra potencia (${c.cv} CV)`
     if (target.anio && c.anio && Math.abs(c.anio - target.anio) > years) return `otro año (${c.anio})`
-    if (target.km != null && c.km != null && Math.abs(c.km - target.km) > kms) return `km muy distintos (${c.km.toLocaleString("es-ES")})`
+    const kmTol = kmTolerance(target.km, kms)
+    if (target.km != null && c.km == null && target.km > HIGH_KM) return "no dice los km (coche con muchos km: hacen falta)"
+    if (target.km != null && c.km != null && Math.abs(c.km - target.km) > kmTol) return `km muy distintos (${c.km.toLocaleString("es-ES")})`
     return null
   }
   const levels: [1 | 2 | 3 | 4, number, number, "exact" | "unknown" | "any", number][] = [

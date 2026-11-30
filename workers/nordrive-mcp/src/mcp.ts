@@ -43,7 +43,7 @@ import { CARS_TABLE, CONTACTS_TABLE, costSettings, db, logCall, ownerId } from "
 import { publicPrefix, pruneCarFolder, refreshFromListing, samePhoto, storePhotos, type StoredPhotos } from "./photos"
 import type { Env } from "./env"
 import { recalcNow, startRecalcAll } from "./venta"
-import { SUMMARY_HEADER, beforeRecalc, filterRecalcChanges, keepSalePrice, shortCarLine, summaryLine, type HistoryRow } from "../../../lib/claude-car-summary"
+import { SUMMARY_HEADER, beforeRecalc, filterRecalcChanges, isLikelyDuplicate, keepSalePrice, shortCarLine, summaryLine, type HistoryRow } from "../../../lib/claude-car-summary"
 import { BODY_LABELS, BODY_TYPES } from "../../../lib/spain-prices/classify"
 
 // --- Esquemas ---------------------------------------------------------------------------------------------------------
@@ -233,6 +233,17 @@ async function saveTolerant<T extends { error: { message: string } | null }>(row
     return run(Object.fromEntries(Object.entries(row).filter(([k]) => !NEWER_COLUMNS.includes(k))))
 }
 
+/** Coches ya guardados que parecen el mismo: misma marca y modelo, mismo año, km ±1.000 y precio ±100 € (lib/claude-car-summary) */
+async function duplicateNotes(client: SupabaseClient, car: ClaudeCarFields): Promise<string[]> {
+    if (!car.anio || car.km == null || car.precio_alemania == null || !car.modelo) return []
+    const { data } = await client.from(CARS_TABLE).select("id, url, marca, modelo, version, anio, km, precio_alemania, estado")
+        .eq("anio", car.anio).gte("km", car.km - 1000).lte("km", car.km + 1000)
+        .gte("precio_alemania", car.precio_alemania - 100).lte("precio_alemania", car.precio_alemania + 100)
+        .neq("url", car.url).limit(5)
+    return (data ?? []).filter(d => isLikelyDuplicate(car, d)).map(d =>
+        `⚠️ POSIBLE DUPLICADO: ya está guardado ${d.id} (${carName(d as ClaudeCar)}, ${(d.km as number).toLocaleString("es-ES")} km, ${eur(d.precio_alemania as number)}, estado ${d.estado}) · ${d.url}. Si es el mismo coche, borra uno de los dos con borrar_coche.`)
+}
+
 const withWarnings = (prefix: string, avisos: string[]) => (avisos.length ? `${prefix}\n⚠️ ${avisos.join("\n⚠️ ")}` : prefix)
 
 type ToolOutput = { content: { type: "text"; text: string }[]; isError?: boolean }
@@ -353,6 +364,8 @@ export function buildServer(env: Env): McpServer {
                 const keep = keepSalePrice(existing.data as ClaudeCar | null, forzar)
                 if (keep) { delete incoming.precio_venta_estimado_espana; delete incoming.precio_venta_fuente; priceNotes.push(keep) }
             }
+            // ¿Ya está guardado con otra URL (p. ej. el mismo coche en mobile.de y en AutoScout24)? Se guarda igual, pero se avisa
+            if (!existing.data) priceNotes.push(...await duplicateNotes(client, incoming))
 
             // Valor de Hacienda: el de Claude si lo da; si no, la app lo busca en las tablas del BOE
             if (incoming.valor_hacienda !== undefined) Object.assign(incoming, { valor_hacienda_origen: "claude", valor_hacienda_version: null, verificar_version: false })

@@ -96,3 +96,21 @@ describe("normalizeSaleOptions", () => {
     expect(normalizeSaleOptions(null, DEFAULT_OPTIONS)).toEqual(DEFAULT_OPTIONS)
   })
 })
+
+describe("pocos comparables y muchos km", () => {
+  it("con menos de 3 comparables no cambia el precio: queda como propuesta para revisar", () => {
+    const plan = planSalePrice(car, pipeline(27700, { n: 2, confianza: "baja" }), DEFAULT_IMPORT_COST_SETTINGS, "boton")
+    expect(plan.aplicado).toBe(false)
+    expect(plan.carPatch.precio_venta_estimado_espana).toBeUndefined()
+    expect(plan.carPatch).toMatchObject({ precio_venta_propuesto: 27700, revisar_precio: true })
+    expect(plan.resumen).toMatch(/solo 2 comparable/)
+  })
+  it("con 3 o más sí lo aplica", () => {
+    expect(planSalePrice(car, pipeline(20300, { n: 3 }), DEFAULT_IMPORT_COST_SETTINGS, "boton").aplicado).toBe(true)
+  })
+  it("con más de 150.000 km la tolerancia es ±20 % de los km", async () => {
+    const { kmTolerance } = await import("./estimate")
+    expect(kmTolerance(228000, 50000)).toBe(45600)
+    expect(kmTolerance(104000, 35000)).toBe(35000)
+  })
+})

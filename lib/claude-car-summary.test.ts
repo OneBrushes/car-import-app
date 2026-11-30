@@ -47,3 +47,18 @@ describe("no pisar el precio bueno de la app", () => {
     expect(keepSalePrice(car("a", 21400, { precio_venta_fuente: "manual" }))).toMatch(/a mano/)
   })
 })
+
+describe("duplicados", async () => {
+  const { isLikelyDuplicate } = await import("./claude-car-summary")
+  const a = { marca: "Mercedes-Benz", modelo: "Clase C", anio: 2019, km: 104100, precio_alemania: 16000 }
+  it("mismo modelo, año, km ±1.000 y precio ±100 € → duplicado", () => {
+    expect(isLikelyDuplicate(a, { ...a, marca: "MERCEDES-BENZ", km: 104900, precio_alemania: 15950 })).toBe(true)
+  })
+  it("si cambia algo de más, no", () => {
+    expect(isLikelyDuplicate(a, { ...a, km: 106000 })).toBe(false)
+    expect(isLikelyDuplicate(a, { ...a, precio_alemania: 16500 })).toBe(false)
+    expect(isLikelyDuplicate(a, { ...a, anio: 2020 })).toBe(false)
+    expect(isLikelyDuplicate(a, { ...a, modelo: "Clase E" })).toBe(false)
+    expect(isLikelyDuplicate(a, { ...a, km: null })).toBe(false)
+  })
+})

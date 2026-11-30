@@ -11,6 +11,9 @@ import type { PipelineResult } from "./pipeline"
 export type SalePriceSource = "claude" | "comparables" | "manual"
 export type RecalcOrigin = "boton" | "mcp" | "nuevo" | "todos" | "noche"
 
+/** Con menos comparables que esto, el precio de los comparables no sustituye al actual: queda como propuesta (revisar_precio) */
+export const MIN_COMPARABLES_TO_APPLY = 3
+
 export const RECALC_PRIORITY: Record<RecalcOrigin, number> = { boton: 3, mcp: 3, nuevo: 2, todos: 1, noche: 0 }
 
 /** Estados en los que se recalcula («Recalcular todos» y cada noche) */
@@ -77,6 +80,12 @@ export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: Impor
   if (res.precio == null) {
     carPatch = { ...stats, precio_venta_propuesto: null, beneficio_propuesto: null, revisar_precio: false }
     resumen = `${name}: sin comparables suficientes (${res.n}); el precio de venta no cambia (${eur(before)})`
+  } else if (res.n < MIN_COMPARABLES_TO_APPLY) {
+    // Con 1 o 2 comparables el precio no es fiable: no se sustituye, queda como propuesta para revisar
+    beneficioNuevo = computeClaudeCar({ ...car, precio_venta_estimado_espana: res.precio }, settings, now).beneficio
+    const changed = before == null || Math.abs(res.precio - before) >= 100
+    carPatch = { ...stats, precio_venta_propuesto: res.precio, beneficio_propuesto: beneficioNuevo, revisar_precio: changed }
+    resumen = `${name}: solo ${res.n} comparable(s), no se cambia el precio (${eur(before)}); propuesta ${eur(res.precio)}${changed ? " · para revisar" : ""}`
   } else if (fuenteAntes === "manual") {
     beneficioNuevo = computeClaudeCar({ ...car, precio_venta_estimado_espana: res.precio }, settings, now).beneficio
     const changed = before == null || Math.abs(res.precio - before) >= 100
