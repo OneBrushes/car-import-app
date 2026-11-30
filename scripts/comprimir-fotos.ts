@@ -3,8 +3,9 @@
 //   npx tsx scripts/comprimir-fotos.ts --simular      → solo calcula cuánto se ahorraría (no sube nada)
 //   npx tsx scripts/comprimir-fotos.ts --max 50       → como mucho 50 fotos (pruebas)
 //   npx tsx scripts/comprimir-fotos.ts --bucket blog  → solo ese bucket
-// Cada foto: lado mayor ≤ 1.600 px y WebP calidad 78. Se sube en la MISMA ruta (las URLs no cambian; el navegador ve
-// image/webp). Solo se sustituye si ocupa al menos un 15 % menos. Las ya hechas se apuntan en scripts/.comprimidas.json
+//   npx tsx scripts/comprimir-fotos.ts --recientes 48 → solo las fotos de los coches tocados en las últimas 48 h (tarea de cada hora)
+// Cada foto: coches 1.024 px y WebP calidad 68; blog 1.600 px y calidad 78. Se sube en la MISMA ruta (las URLs no cambian; el navegador ve
+// image/webp). Solo se sustituye si ocupa al menos un 10 % menos. Las ya hechas se apuntan en scripts/.comprimidas.json
 // (no se suben a git) para no repetirlas: la tarea diaria del PC solo trabaja con las nuevas.
 // Necesita NEXT_PUBLIC_SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY en .env.local.
 import { existsSync, readFileSync, writeFileSync } from "node:fs"
@@ -23,10 +24,22 @@ for (const f of [".env.local", ".env"]) {
 const arg = (n: string) => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : undefined }
 const SIMULAR = process.argv.includes("--simular")
 const MAX = Number(arg("--max") ?? Infinity)
-const BUCKETS = arg("--bucket") ? [arg("--bucket")!] : ["coches-claude", "blog"]
-const MAX_SIDE = 1600
-const QUALITY = 78
-const MIN_SAVING = 0.15
+/** --recientes 48 → solo las carpetas de los coches guardados o actualizados en las últimas 48 h (la tarea de cada hora) */
+const RECIENTES = arg("--recientes") ? Number(arg("--recientes")) : null
+const BUCKETS = arg("--bucket") ? [arg("--bucket")!] : RECIENTES ? ["coches-claude"] : ["coches-claude", "blog"]
+/**
+ * Ajustes por bucket. Las fotos de los coches se ven en tarjetas y en la galería: 1.280 px y calidad 70 bastan.
+ * Las del blog salen a todo el ancho en la web: 1.600 px y calidad 78. «v» cambia cuando cambian los ajustes
+ * (así se vuelven a comprimir las que se hicieron con los anteriores).
+ */
+const PARAMS: Record<string, { side: number; quality: number; v: number }> = {
+  "coches-claude": { side: 1024, quality: 68, v: 2 },
+  blog: { side: 1600, quality: 78, v: 1 },
+}
+const paramsFor = (bucket: string) => PARAMS[bucket] ?? PARAMS.blog
+/** Clave en el estado (la versión 1 no lleva sufijo: así valen las que ya se hicieron) */
+const stateKey = (bucket: string, path: string) => { const v = paramsFor(bucket).v; return v === 1 ? `${bucket}/${path}` : `${bucket}/${path}@v${v}` }
+const MIN_SAVING = 0.1
 const PARALLEL = 4
 const STATE = resolve("scripts/.comprimidas.json")
 
@@ -55,23 +68,31 @@ async function listAll(bucket: string, prefix = "", depth = 0): Promise<Obj[]> {
 async function main() {
   const t0 = Date.now()
   let all: Obj[] = []
-  for (const b of BUCKETS) all.push(...await listAll(b))
-  // Solo imágenes rasterizadas (no SVG ni GIF animados) que no estén ya comprimidas con este mismo tamaño
-  const todo = all.filter(o => /^image\/(jpeg|png|webp)$/.test(o.type) && state[`${o.bucket}/${o.path}`] !== o.size).slice(0, MAX)
+  if (RECIENTES) {
+    // Solo las carpetas de los coches tocados hace poco (rápido: no recorre todo el almacenamiento)
+    const since = new Date(Date.now() - RECIENTES * 3600_000).toISOString()
+    const { data } = await db.from("coches_claude").select("id").gte("updated_at", since).limit(2000)
+    for (const c of data ?? []) all.push(...await listAll("coches-claude", c.id, 1))
+  } else {
+    for (const b of BUCKETS) all.push(...await listAll(b))
+  }
+  // Solo imágenes rasterizadas (no SVG ni GIF animados) que no estén ya comprimidas con estos ajustes y este mismo tamaño
+  const todo = all.filter(o => /^image\/(jpeg|png|webp)$/.test(o.type) && state[stateKey(o.bucket, o.path)] !== o.size).slice(0, MAX)
   console.log(`${all.length} archivos en ${BUCKETS.join(", ")} (${mb(all.reduce((n, o) => n + o.size, 0))}); ${todo.length} por comprimir${SIMULAR ? " · SIMULACIÓN" : ""}`)
 
   let antes = 0, despues = 0, cambiadas = 0, sinCambio = 0, errores = 0, i = 0
   const worker = async () => {
     while (i < todo.length) {
       const o = todo[i++]
-      const key = `${o.bucket}/${o.path}`
+      const key = stateKey(o.bucket, o.path)
+      const { side, quality } = paramsFor(o.bucket)
       try {
         const { data, error } = await db.storage.from(o.bucket).download(o.path)
         if (error || !data) throw new Error(error?.message ?? "sin datos")
         const input = Buffer.from(await data.arrayBuffer())
         const output = await sharp(input, { failOn: "none" }).rotate()
-          .resize({ width: MAX_SIDE, height: MAX_SIDE, fit: "inside", withoutEnlargement: true })
-          .webp({ quality: QUALITY, effort: 5 }).toBuffer()
+          .resize({ width: side, height: side, fit: "inside", withoutEnlargement: true })
+          .webp({ quality, effort: 5 }).toBuffer()
         if (output.length > input.length * (1 - MIN_SAVING)) {
           sinCambio++
           state[key] = o.size // ya está bien: no se vuelve a mirar

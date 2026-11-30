@@ -13,6 +13,7 @@ param([switch]$Quitar, [string]$Hora = "08:00")
 $nombre = "NorDrive - revision mobile.de"
 if ($Quitar) {
     Unregister-ScheduledTask -TaskName $nombre -Confirm:$false -ErrorAction SilentlyContinue
+    Unregister-ScheduledTask -TaskName "NorDrive - comprimir fotos nuevas" -Confirm:$false -ErrorAction SilentlyContinue
     Write-Host "Tarea quitada."
     return
 }
@@ -56,6 +57,16 @@ try {
     $sinArranque = $true
 }
 
+# Segunda tarea: cada hora (mientras el PC esté encendido), comprime las fotos nuevas de los coches guardados o
+# actualizados en las últimas 48 h (scripts/comprimir-fotos.ts --recientes 48). No despierta el PC: si estaba apagado,
+# la pasada completa de las 08:00 recoge lo que falte.
+$nombreFotos = "NorDrive - comprimir fotos nuevas"
+$cmdFotos = "cd /d `"$repo`" && `"$npx`" tsx scripts\comprimir-fotos.ts --recientes 48 >> `"$logs\comprimir.log`" 2>&1"
+$accionFotos = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c $cmdFotos" -WorkingDirectory $repo
+$cadaHora = New-ScheduledTaskTrigger -Once -At ((Get-Date).Date.AddHours((Get-Date).Hour + 1)) -RepetitionInterval (New-TimeSpan -Hours 1) -RepetitionDuration (New-TimeSpan -Days 3650)
+$ajustesFotos = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName $nombreFotos -Action $accionFotos -Trigger $cadaHora -Settings $ajustesFotos -Principal $principal -Force -ErrorAction Stop | Out-Null
+
 # Permitir que las tareas despierten el PC ("Permitir temporizadores de reactivación" en el plan de energía actual)
 $sub = "238c9fa8-0aad-41ed-83f4-97be242c8f20"   # Suspender
 $rtc = "bd3b718a-0680-4d9d-8ab2-e1d2b4ac806d"   # Permitir temporizadores de reactivación
@@ -63,6 +74,7 @@ powercfg /SETACVALUEINDEX SCHEME_CURRENT $sub $rtc 1 | Out-Null
 powercfg /SETDCVALUEINDEX SCHEME_CURRENT $sub $rtc 1 | Out-Null
 powercfg /SETACTIVE SCHEME_CURRENT | Out-Null
 
+Write-Host "Tarea '$nombreFotos' instalada: cada hora comprime las fotos nuevas de los coches"
 Write-Host "Tarea '$nombre' instalada:"
 Write-Host "  · cada día a las $Hora (despierta el PC si está en SUSPENSIÓN)"
 if ($sinArranque) { Write-Host "  · al iniciar sesión (sin 'al iniciar el sistema': hace falta ejecutar como administrador)" }
