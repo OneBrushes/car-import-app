@@ -14,7 +14,7 @@ import { notifyAlerts, reviewCars, runDailyBatch, saveReviews, saveSummary, revi
 import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewedToday, type CarRow } from "../../../lib/listing-check"
 import type { Env } from "./env"
 import { webApi } from "./web"
-import { cleanDiscardedPhotos, deleteDiscarded } from "./limpieza"
+import { cleanDiscardedPhotos, cleanupBatch, replacePhoto } from "./limpieza"
 import { retryErrors, startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, setSalePrice } from "./venta"
 import { PUSH_TABLE, deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
 
@@ -120,7 +120,7 @@ async function defaultHandler(request: Request, env: Env, ctx?: ExecutionContext
     if (url.pathname.startsWith("/api/anuncios/")) return localReviewApi(request, env, url.pathname)
     if (url.pathname.startsWith("/api/push/")) return pushApi(request, env, url.pathname)
     if (url.pathname.startsWith("/api/web/")) return webApi(request, env, url.pathname)
-    if (url.pathname.startsWith("/api/venta/") || url.pathname === "/api/coches/borrar-descartados") return ventaApi(request, env, url.pathname, ctx)
+    if (url.pathname.startsWith("/api/venta/") || url.pathname.startsWith("/api/coches/")) return ventaApi(request, env, url.pathname, ctx)
     if (url.pathname !== "/authorize") return text("No encontrado", 404)
 
     const oauth = env.OAUTH_PROVIDER
@@ -230,6 +230,16 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
     const client = db(env)
     const owner = await ownerFromRequest(request, env, client)
     if ("error" in owner) return json({ error: owner.error }, owner.status)
+    if (path === "/api/coches/foto") {
+        // POST /api/coches/foto?id=<coche>&path=<coche>/<archivo>  (cuerpo: la foto ya reducida en WebP)
+        const u = new URL(request.url)
+        try {
+            const bytes = await replacePhoto(client, u.searchParams.get("id") ?? "", u.searchParams.get("path") ?? "", await request.arrayBuffer(), request.headers.get("Content-Type") ?? undefined)
+            return json({ ok: true, bytes })
+        } catch (e) {
+            return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+        }
+    }
     const body = (await request.json().catch(() => ({}))) as { id?: string; lote?: string; accion?: string; precio?: number; negociacion?: number }
     const validId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id)
     try {
@@ -254,11 +264,16 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
                 if (coche && !coche.esperandoIa) await logCall(client, { herramienta: "recalcular_venta (app)", ok: coche.ok, resumen: coche.resumen, error: coche.ok ? undefined : coche.resumen })
                 return json({ procesado: coche?.resumen ?? null, quedan: count ?? 0 })
             }
-            case "/api/coches/borrar-descartados": {
-                // Por tandas (límite de peticiones): la app repite hasta que quedan 0
-                const estado = (body as { estado?: string }).estado === "retirado" ? "retirado" : "descartado"
-                const r = await finish(deleteDiscarded(client, env, estado))
-                await logCall(client, { herramienta: estado === "retirado" ? "borrar_vendidos (app)" : "borrar_descartados (app)", ok: true, resumen: `${r.borrados} borrados · quedan ${r.quedan}` })
+            case "/api/coches/limpiar": {
+                // Eliminar descartados / vendidos por tandas (límite de peticiones): la app repite hasta que quedan 0
+                const b = body as { estado?: string; modo?: string }
+                const estado = b.estado === "retirado" ? "retirado" : "descartado"
+                const modo = b.modo === "eliminar" || b.modo === "comprimir" ? b.modo : "fotos"
+                const r = await finish(cleanupBatch(client, env, estado, modo))
+                await logCall(client, {
+                    herramienta: `limpiar_${estado === "retirado" ? "vendidos" : "descartados"} (${modo})`, ok: true,
+                    resumen: `${r.procesados} coche(s) · quedan ${r.quedan} · fotos ${Math.round(r.fotos_antes / 1024)} → ${Math.round(r.fotos_despues / 1024)} KB · base de datos ${r.db_antes ?? "?"} → ${r.db_despues ?? "?"} bytes`,
+                })
                 return json(r)
             }
             case "/api/venta/reintentar": {

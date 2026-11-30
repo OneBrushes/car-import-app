@@ -1,24 +1,63 @@
 // Limpieza de coches descartados y vendidos / retirados (para que la base de datos y el almacenamiento ocupen menos):
-//  · A los 2 días de descartar un coche (descartado_en) o de pasar a «Vendido / retirado» (retirado_en) se borran sus fotos
-//    del bucket «coches-claude», menos la principal (para que la tarjeta siga mostrando el coche). Cada noche a las 03:00
-//    de Madrid, por tandas (límite de 50 peticiones por ejecución).
-//  · Botones «Eliminar descartados» y «Eliminar vendidos» de la app: los borran por completo (fila, fotos, contactos…).
+//  · Automática: a los 2 días de descartar un coche (descartado_en) o de pasar a «Vendido / retirado» (retirado_en) se borran
+//    sus fotos del bucket «coches-claude», menos la principal. Cada noche de 03:00 a 03:59 de Madrid, por tandas.
+//  · Botones «Eliminar descartados» / «Eliminar vendidos» de la app, con tres modos (por tandas; la app repite hasta acabar):
+//      fotos     → borra TODAS las fotos y compacta la información (deja solo los datos básicos del coche)
+//      comprimir → compacta la información y devuelve las fotos para que la app las reduzca (el Worker no puede recomprimir
+//                  imágenes) y las vuelva a subir con /api/coches/foto
+//      eliminar  → borra el coche por completo (fila, fotos, comparables, historial, mensajes…)
+//    Cada tanda mide la base de datos (espacio_coches, supabase/2026-12_espacio.sql) y las fotos antes y después.
 // Nunca se tocan las fotos de un coche que se movió a «mis coches» (imported_cars las sigue usando) ni los que estén en Comprados.
 import type { SupabaseClient } from "@supabase/supabase-js"
 import { CARS_TABLE } from "./db"
 import type { Env } from "./env"
-import { pruneCarFolder } from "./photos"
+import { PHOTOS_BUCKET, publicPrefix } from "./photos"
 
 export const DISCARD_PHOTO_DAYS = 2
 /** Coches por ejecución: ~3 peticiones cada uno (listar, borrar, guardar) */
 const CLEAN_BATCH = 10
-const DELETE_BATCH = 12
+const BATCH = 8
 
-const missingColumn = (msg: string) => /descartado_en|fotos_limpiadas_en|does not exist|schema cache/i.test(msg)
+const missingColumn = (msg: string) => /descartado_en|fotos_limpiadas_en|compactado_en|does not exist|schema cache/i.test(msg)
 
 /** Estados que se limpian y la columna con la fecha en que el coche entró en ese estado */
 export const CLEANABLE = { descartado: "descartado_en", retirado: "retirado_en" } as const
 export type CleanableState = keyof typeof CLEANABLE
+export type CleanupMode = "fotos" | "comprimir" | "eliminar"
+
+/** Tablas con filas de cada coche que no hacen falta en un coche descartado o vendido (se borran al compactar) */
+const HEAVY_TABLES = ["comparables_espana", "precio_venta_historial", "revisiones_anuncios", "recalculos_cola"]
+
+/** Columnas que se vacían al compactar: cálculos, textos largos y datos del recálculo (quedan marca, modelo, precios, km, notas…) */
+const COMPACT_PATCH = {
+  desglose: {}, resumen_comparables: null, avisos_recalculo: null, aviso_impuesto: null, viaje_detalle: null,
+  facilidad_venta_motivo: null, comparables_p25: null, comparables_mediana: null, comparables_p75: null,
+  precio_venta_propuesto: null, beneficio_propuesto: null, revisar_precio: false,
+}
+
+/** Archivos de la carpeta de un coche con su tamaño */
+async function folder(client: SupabaseClient, carId: string): Promise<{ name: string; size: number }[]> {
+  const { data } = await client.storage.from(PHOTOS_BUCKET).list(carId, { limit: 1000 })
+  return (data ?? []).filter(f => f.id).map(f => ({ name: `${carId}/${f.name}`, size: Number(f.metadata?.size ?? 0) }))
+}
+
+/** Borra de la carpeta todo lo que no esté en keep. Devuelve los bytes antes y después */
+async function pruneFolder(client: SupabaseClient, supabaseUrl: string, carId: string, keep: string[]): Promise<{ antes: number; despues: number }> {
+  const prefix = publicPrefix(supabaseUrl)
+  const keepPaths = new Set(keep.filter(u => u.startsWith(prefix)).map(u => u.slice(prefix.length)))
+  const files = await folder(client, carId)
+  const remove = files.filter(f => !keepPaths.has(f.name))
+  if (remove.length) await client.storage.from(PHOTOS_BUCKET).remove(remove.map(f => f.name))
+  const antes = files.reduce((n, f) => n + f.size, 0)
+  return { antes, despues: antes - remove.reduce((n, f) => n + f.size, 0) }
+}
+
+/** Bytes en la base de datos de estos coches y lo que cuelga de ellos (null = falta supabase/2026-12_espacio.sql) */
+async function dbBytes(client: SupabaseClient, ids: string[]): Promise<number | null> {
+  if (!ids.length) return 0
+  const { data, error } = await client.rpc("espacio_coches", { ids })
+  return error ? null : Number(data ?? 0)
+}
 
 /** Fotos de los descartados y vendidos / retirados hace más de 2 días: se deja solo la principal */
 export async function cleanDiscardedPhotos(client: SupabaseClient, env: Env, now = new Date()): Promise<{ limpiados: number; fotos: number } | null> {
@@ -37,35 +76,98 @@ export async function cleanDiscardedPhotos(client: SupabaseClient, env: Env, now
   }
   let fotos = 0
   for (const car of cars) {
-    const all = (car.fotos as string[] | null) ?? []
-    const main = (car.foto_url as string | null) ?? all[0] ?? null
+    const all = car.fotos ?? []
+    const main = car.foto_url ?? all[0] ?? null
     const keep = main ? [main] : []
-    await pruneCarFolder(client, env.SUPABASE_URL, car.id, keep)
+    await pruneFolder(client, env.SUPABASE_URL, car.id, keep)
     fotos += Math.max(0, all.length - keep.length)
     await client.from(CARS_TABLE).update({ fotos: keep, foto_url: main, fotos_limpiadas_en: now.toISOString() }).eq("id", car.id)
   }
   return { limpiados: cars.length, fotos }
 }
 
-/** Borra por completo una tanda de descartados o de vendidos / retirados (fotos incluidas). Devuelve borrados y los que quedan */
-export async function deleteDiscarded(client: SupabaseClient, env: Env, estado: CleanableState = "descartado"): Promise<{ borrados: number; quedan: number; omitidos: number }> {
-  const { data, error } = await client.from(CARS_TABLE).select("id, movido_a").eq("estado", estado).limit(DELETE_BATCH + 20)
-  if (error) throw new Error(error.message)
-  const cars = data ?? []
-  // Los que estén enlazados en Comprados no se borran (no debería haber ninguno descartado, pero por si acaso)
-  const { data: linked } = cars.length
-    ? await client.from("inventory_cars").select("coche_claude_id").in("coche_claude_id", cars.map(c => c.id))
+export interface CleanupResult {
+  procesados: number
+  quedan: number
+  /** Bytes en la base de datos antes y después (null si falta el SQL para medirlo) */
+  db_antes: number | null
+  db_despues: number | null
+  /** Bytes de fotos antes y después (en «comprimir», después = antes: la app sube las reducidas y suma la diferencia) */
+  fotos_antes: number
+  fotos_despues: number
+  /** Solo «comprimir»: fotos que la app tiene que reducir y volver a subir */
+  para_comprimir?: { id: string; path: string; url: string; size: number }[]
+}
+
+/** Una tanda de «Eliminar descartados / vendidos» en el modo elegido */
+export async function cleanupBatch(client: SupabaseClient, env: Env, estado: CleanableState, modo: CleanupMode): Promise<CleanupResult> {
+  // Pendientes: para eliminar, todos; para compactar, los que aún no lo están
+  let q = client.from(CARS_TABLE).select("id, movido_a, fotos, foto_url").eq("estado", estado)
+  if (modo !== "eliminar") q = q.is("compactado_en", null)
+  const { data, error } = await q.limit(BATCH + 20)
+  if (error) throw new Error(missingColumn(error.message) ? "Falta ejecutar supabase/2026-12_espacio.sql en Supabase" : error.message)
+  // Los enlazados en Comprados no se tocan
+  const all = data ?? []
+  const { data: linked } = all.length
+    ? await client.from("inventory_cars").select("coche_claude_id").in("coche_claude_id", all.map(c => c.id))
     : { data: [] as { coche_claude_id: string }[] }
   const skip = new Set((linked ?? []).map(l => l.coche_claude_id as string))
-  const batch = cars.filter(c => !skip.has(c.id)).slice(0, DELETE_BATCH)
-  for (const car of batch) {
-    // Si se movió a «mis coches», sus fotos siguen en uso allí
-    if (!car.movido_a) await pruneCarFolder(client, env.SUPABASE_URL, car.id, []).catch(e => console.error("fotos:", e))
+  const cars = all.filter(c => !skip.has(c.id)).slice(0, BATCH)
+  const ids = cars.map(c => c.id)
+  const db_antes = await dbBytes(client, ids)
+
+  let fotos_antes = 0, fotos_despues = 0
+  const para_comprimir: CleanupResult["para_comprimir"] = []
+  const prefix = publicPrefix(env.SUPABASE_URL)
+  for (const car of cars) {
+    if (car.movido_a) continue // sus fotos las usa «mis coches»
+    if (modo === "comprimir") {
+      const files = await folder(client, car.id)
+      fotos_antes += files.reduce((n, f) => n + f.size, 0)
+      fotos_despues += files.reduce((n, f) => n + f.size, 0)
+      for (const f of files) para_comprimir.push({ id: car.id, path: f.name, url: prefix + f.name, size: f.size })
+    } else {
+      const r = await pruneFolder(client, env.SUPABASE_URL, car.id, [])
+      fotos_antes += r.antes
+      fotos_despues += r.despues
+    }
   }
-  if (batch.length) {
-    const del = await client.from(CARS_TABLE).delete().in("id", batch.map(c => c.id))
-    if (del.error) throw new Error(del.error.message)
+
+  if (ids.length) {
+    if (modo === "eliminar") {
+      const del = await client.from(CARS_TABLE).delete().in("id", ids)
+      if (del.error) throw new Error(del.error.message)
+    } else {
+      for (const t of HEAVY_TABLES) {
+        const { error: e } = await client.from(t).delete().in("coche_id", ids)
+        if (e && !/does not exist|schema cache/i.test(e.message)) throw new Error(`${t}: ${e.message}`)
+      }
+      const patch: Record<string, unknown> = { ...COMPACT_PATCH, compactado_en: new Date().toISOString(), fotos_limpiadas_en: new Date().toISOString() }
+      if (modo === "fotos") Object.assign(patch, { fotos: [], foto_url: null })
+      const upd = await client.from(CARS_TABLE).update(patch).in("id", ids)
+      if (upd.error) throw new Error(upd.error.message)
+    }
   }
-  const { count } = await client.from(CARS_TABLE).select("id", { count: "exact", head: true }).eq("estado", estado)
-  return { borrados: batch.length, quedan: Math.max(0, (count ?? 0) - skip.size), omitidos: skip.size }
+  const db_despues = modo === "eliminar" ? (db_antes == null ? null : 0) : await dbBytes(client, ids)
+
+  let cq = client.from(CARS_TABLE).select("id", { count: "exact", head: true }).eq("estado", estado)
+  if (modo !== "eliminar") cq = cq.is("compactado_en", null)
+  const { count } = await cq
+  return {
+    procesados: ids.length, quedan: Math.max(0, (count ?? 0) - skip.size),
+    db_antes, db_despues, fotos_antes, fotos_despues,
+    ...(modo === "comprimir" ? { para_comprimir } : {}),
+  }
+}
+
+/** «comprimir»: la app sube una foto ya reducida en la misma ruta (solo coches descartados o vendidos) */
+export async function replacePhoto(client: SupabaseClient, carId: string, path: string, body: ArrayBuffer, contentType = "image/webp"): Promise<number> {
+  const type = contentType === "image/jpeg" ? "image/jpeg" : "image/webp"
+  if (!new RegExp(`^${carId}/[A-Za-z0-9._-]+$`).test(path)) throw new Error("Ruta de foto no válida")
+  if (body.byteLength < 500 || body.byteLength > 3 * 1024 * 1024) throw new Error("Tamaño de foto no válido")
+  const { data: car } = await client.from(CARS_TABLE).select("estado, movido_a").eq("id", carId).maybeSingle()
+  if (!car || !(car.estado in CLEANABLE) || car.movido_a) throw new Error("Solo se pueden comprimir fotos de coches descartados o vendidos")
+  const { error } = await client.storage.from(PHOTOS_BUCKET).upload(path, body, { upsert: true, contentType: type, cacheControl: "31536000" })
+  if (error) throw new Error(error.message)
+  return body.byteLength
 }

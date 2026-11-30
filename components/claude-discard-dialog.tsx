@@ -25,6 +25,9 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
   const [eases, setEases] = useState<number[]>([])
   const toggleEase = (n: number) => setEases(prev => (prev.includes(n) ? prev.filter(x => x !== n) : [...prev, n].sort()))
   const [busy, setBusy] = useState(false)
+  // Coches que NO quieres descartar aunque cumplan los criterios (casilla desmarcada)
+  const [excluded, setExcluded] = useState<Set<string>>(new Set())
+  const toggle = (id: string) => setExcluded(prev => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n })
 
   const active = useMemo(() => cars.filter(c => (BULK_DISCARD_STATES as readonly string[]).includes(c.estado)), [cars])
   const count = (f: (c: ClaudeCar) => boolean) => active.filter(f).length
@@ -43,11 +46,12 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
     facilidades: eases,
   }).sort((a, b) => (rentabilidad(a) ?? 0) - (rentabilidad(b) ?? 0)), [active, useBenefit, maxBeneficio, useRent, minRent, eases])
 
+  const selected = list.filter(c => !excluded.has(c.id))
   const run = async () => {
     setBusy(true)
-    const ok = await onDiscard(list)
+    const ok = await onDiscard(selected)
     setBusy(false)
-    if (ok) setOpen(false)
+    if (ok) { setOpen(false); setExcluded(new Set()) }
   }
 
   const input = "h-8 w-28 rounded-md border bg-background px-2 text-right text-sm tabular outline-none focus-visible:ring-2 focus-visible:ring-ring/50 disabled:opacity-50"
@@ -107,7 +111,7 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
             </div>
             <p className="text-xs text-muted-foreground">
               Rentabilidad = beneficio ÷ lo que pones (coste total en España). Ej.: ganar 1.000 € con un coche de 5.000 € es un 20 % (bien);
-              ganar 1.000 € con uno de 30.000 € es un 3,3 % (fuera si pides un 10 %). Si marcas varios criterios, se descartan los que cumplan cualquiera.
+              ganar 1.000 € con uno de 30.000 € es un 3,3 % (fuera si pides un 10 %). Si marcas varios criterios, se descartan los que cumplan cualquiera. En la lista puedes desmarcar los que no quieras descartar.
             </p>
           </div>
 
@@ -115,8 +119,9 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
             {list.length === 0 ? (
               <p className="p-3 text-center text-muted-foreground">Ningún coche cumple estos criterios.</p>
             ) : list.map(c => (
-              <div key={c.id} className="flex items-center justify-between gap-3 px-3 py-1.5">
-                <span className="min-w-0 truncate">
+              <label key={c.id} className={`flex cursor-pointer items-center justify-between gap-3 px-3 py-1.5 hover:bg-accent/50 ${excluded.has(c.id) ? "opacity-50" : ""}`}>
+                <input type="checkbox" checked={!excluded.has(c.id)} onChange={() => toggle(c.id)} className="h-4 w-4 shrink-0" title="Desmárcalo para no descartarlo" />
+                <span className="min-w-0 flex-1 truncate">
                   {name(c)}{c.anio ? ` (${c.anio})` : ""}
                   {c.facilidad_venta != null && c.facilidad_venta >= 4 && <span className="ml-1.5 rounded bg-destructive/10 px-1 text-[10px] font-semibold text-destructive">difícil {Math.round(c.facilidad_venta)}/5</span>}
                 </span>
@@ -126,14 +131,19 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
                   </span>
                   <span className="block text-muted-foreground">pones {formatEUR(c.coste_total_espana ?? 0)}</span>
                 </span>
-              </div>
+              </label>
             ))}
           </div>
 
           <div className="flex justify-end gap-2">
             <Button variant="outline" size="sm" onClick={() => setOpen(false)}>Cancelar</Button>
-            <Button size="sm" variant="destructive" onClick={run} disabled={busy || !list.length}>
-              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <XCircle className="h-4 w-4" />} Descartar {list.length} coche(s)
+            {excluded.size > 0 && list.some(c => excluded.has(c.id)) && (
+              <button type="button" className="mr-auto text-xs text-muted-foreground underline-offset-2 hover:underline" onClick={() => setExcluded(new Set())}>
+                {list.filter(c => excluded.has(c.id)).length} fuera · volver a marcar todos
+              </button>
+            )}
+            <Button size="sm" variant="destructive" onClick={run} disabled={busy || !selected.length}>
+              {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <XCircle className="h-4 w-4" />} Descartar {selected.length} coche(s)
             </Button>
           </div>
         </DialogContent>
