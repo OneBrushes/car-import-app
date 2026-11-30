@@ -88,6 +88,15 @@ export async function cleanDiscardedPhotos(client: SupabaseClient, env: Env, now
   return { limpiados: cars.length, fotos }
 }
 
+/** ¿Le falta trabajo a este coche en este modo? (los movidos a «mis coches» conservan sus fotos: solo cuenta compactar) */
+export function isPending(modo: CleanupMode, c: { fotos: string[] | null; compactado_en: string | null; movido_a: string | null }): boolean {
+  const fotos = c.movido_a ? 0 : (c.fotos ?? []).length
+  if (modo === "eliminar") return true
+  if (modo === "primera") return !c.compactado_en || fotos > 1
+  if (modo === "fotos") return !c.compactado_en || fotos > 0
+  return !c.compactado_en
+}
+
 export interface CleanupResult {
   procesados: number
   quedan: number
@@ -103,13 +112,13 @@ export interface CleanupResult {
 
 /** Una tanda de «Eliminar descartados / vendidos» en el modo elegido */
 export async function cleanupBatch(client: SupabaseClient, env: Env, estado: CleanableState, modo: CleanupMode): Promise<CleanupResult> {
-  // Pendientes: para eliminar, todos; para compactar, los que aún no lo están
-  let q = client.from(CARS_TABLE).select("id, movido_a, fotos, foto_url").eq("estado", estado)
-  if (modo !== "eliminar") q = q.is("compactado_en", null)
-  const { data, error } = await q.limit(BATCH + 20)
+  // Pendientes según el modo (aunque ya se compactaran antes con otro modo):
+  //   eliminar → todos · primera → sin compactar o con más de una foto · fotos → sin compactar o con alguna foto · comprimir → sin compactar
+  const { data, error } = await client.from(CARS_TABLE).select("id, movido_a, fotos, foto_url, compactado_en").eq("estado", estado).limit(2000)
   if (error) throw new Error(missingColumn(error.message) ? "Falta ejecutar supabase/2026-12_espacio.sql en Supabase" : error.message)
+  const pending = (data ?? []).filter(c => isPending(modo, c))
   // Los enlazados en Comprados no se tocan
-  const all = data ?? []
+  const all = pending.slice(0, BATCH + 20)
   const { data: linked } = all.length
     ? await client.from("inventory_cars").select("coche_claude_id").in("coche_claude_id", all.map(c => c.id))
     : { data: [] as { coche_claude_id: string }[] }
@@ -174,11 +183,11 @@ export async function cleanupBatch(client: SupabaseClient, env: Env, estado: Cle
   }
   const db_despues = modo === "eliminar" ? (db_antes == null ? null : 0) : await dbBytes(client, ids)
 
-  let cq = client.from(CARS_TABLE).select("id", { count: "exact", head: true }).eq("estado", estado)
-  if (modo !== "eliminar") cq = cq.is("compactado_en", null)
-  const { count } = await cq
+  // Quedan: los pendientes que no se han tocado en esta tanda (sin contar los enlazados en Comprados)
+  const done = new Set(ids)
+  const count = pending.filter(c => !done.has(c.id) && !skip.has(c.id)).length
   return {
-    procesados: ids.length, quedan: Math.max(0, (count ?? 0) - skip.size),
+    procesados: ids.length, quedan: count,
     db_antes, db_despues, fotos_antes, fotos_despues,
     ...(modo === "comprimir" || modo === "primera" ? { para_comprimir } : {}),
   }
