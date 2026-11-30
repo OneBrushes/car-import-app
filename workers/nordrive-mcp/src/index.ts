@@ -14,7 +14,7 @@ import { notifyAlerts, reviewCars, runDailyBatch, saveReviews, saveSummary, revi
 import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewedToday, type CarRow } from "../../../lib/listing-check"
 import type { Env } from "./env"
 import { webApi } from "./web"
-import { startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, setSalePrice } from "./venta"
+import { retryErrors, startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, setSalePrice } from "./venta"
 import { PUSH_TABLE, deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
 
 const SCOPE = "coches"
@@ -234,6 +234,11 @@ async function ventaApi(request: Request, env: Env, path: string): Promise<Respo
                 const { count } = await client.from("recalculos_cola").select("id", { count: "exact", head: true }).eq("estado", "pendiente")
                 if (coche && !coche.esperandoIa) await logCall(client, { herramienta: "recalcular_venta (app)", ok: coche.ok, resumen: coche.resumen, error: coche.ok ? undefined : coche.resumen })
                 return json({ procesado: coche?.resumen ?? null, quedan: count ?? 0 })
+            }
+            case "/api/venta/reintentar": {
+                const n = await retryErrors(client, body.lote ?? null)
+                await logCall(client, { herramienta: "recalcular_reintentar (app)", ok: true, resumen: `${n} coche(s) con error vuelven a la cola` })
+                return json({ reintentados: n })
             }
             case "/api/venta/cancelar": {
                 if (!body.lote) return json({ error: "Falta el lote" }, 400)

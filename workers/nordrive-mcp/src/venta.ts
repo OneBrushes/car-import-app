@@ -23,7 +23,10 @@ export const QUEUE_TABLE = "recalculos_cola"
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
 const CACHE_HOURS = 24
 /** Consultas a la IA por coche y ejecución (cada una puede gastar 2 de las 50 peticiones si reintenta) */
-const MAX_AI_CALLS = 12
+const MAX_AI_CALLS = 10
+/** Un recálculo dura menos de 1 min: si lleva más de 3 «procesando», es que Cloudflare cortó la ejecución */
+const STALE_MINUTES = 3
+const MAX_INTENTOS = 3
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
 type AiAnswer = { answer: Partial<Classification> | null; model: "haiku" | "sonnet" }
@@ -51,8 +54,9 @@ async function saleOptions(client: SupabaseClient): Promise<EstimateOptions> {
   return normalizeSaleOptions(data?.value, DEFAULT_OPTIONS)
 }
 
+/** En el Worker, sin reintentos: cada reintento es otra de las 50 peticiones por ejecución (si falla, se sigue con reglas) */
 export function anthropicClient(env: Env) {
-  return env.ANTHROPIC_API_KEY ? makeAnthropic(env.ANTHROPIC_API_KEY) : null
+  return env.ANTHROPIC_API_KEY ? makeAnthropic(env.ANTHROPIC_API_KEY, 0) : null
 }
 
 async function saveUsage(client: SupabaseClient, usage: AiUsage[], cocheId: string | null, motivo: string) {
@@ -70,7 +74,7 @@ async function saveUsage(client: SupabaseClient, usage: AiUsage[], cocheId: stri
  */
 export async function recalcCar(
   client: SupabaseClient, env: Env, cocheId: string, origen: RecalcOrigin,
-  opts: { modoLote?: boolean; settings?: ImportCostSettings; saleOpts?: EstimateOptions } = {},
+  opts: { modoLote?: boolean; settings?: ImportCostSettings; saleOpts?: EstimateOptions; ahorro?: boolean } = {},
 ): Promise<ProcessOutcome> {
   const { data: car, error } = await client.from(CARS_TABLE).select("*").eq("id", cocheId).maybeSingle()
   if (error) throw new Error(error.message)
@@ -99,7 +103,8 @@ export async function recalcCar(
   }
 
   // IA: caché por anuncio; en modo lote, lo que falta se apunta para el lote de la noche
-  const ai = anthropicClient(env)
+  // Modo ahorro (reintento tras un corte): sin IA ni coches.net, solo reglas de texto; no puede pasarse del límite
+  const ai = opts.ahorro ? null : anthropicClient(env)
   const memo = new Map<string, AiAnswer>()
   const newCache: { clave: string; modelo: string; respuesta: unknown }[] = []
   const pending: { clave: string; prompt: string }[] = []
@@ -140,7 +145,7 @@ export async function recalcCar(
   }
   // coches.net solo con el botón de un coche (o si el usuario se lo pide a Claude para un coche): bloquea si se le pide mucho
   const bloqueoCn = `bloqueo:cochesnet:${new Date().toLocaleDateString("sv-SE", { timeZone: "Europe/Madrid" })}`
-  const cochesNet = origen === "boton" || origen === "mcp" ? {
+  const cochesNet = !opts.ahorro && (origen === "boton" || origen === "mcp") ? {
     blocked: async () => !!(await client.from("busquedas_cache").select("url").eq("url", bloqueoCn).maybeSingle()).data,
     markBlocked: async () => { await client.from("busquedas_cache").upsert({ url: bloqueoCn, status: 403, pagina: {}, created_at: new Date().toISOString() }) },
   } : undefined
@@ -210,7 +215,10 @@ async function finishItem(client: SupabaseClient, id: number, patch: Record<stri
 export async function processItem(client: SupabaseClient, env: Env, item: QueueRow, settings?: ImportCostSettings): Promise<ProcessOutcome> {
   try {
     const modoLote = item.origen === "noche" && item.fase !== "final" && !!env.ANTHROPIC_API_KEY
-    const out = await recalcCar(client, env, item.coche_id, item.origen, { modoLote, settings })
+    // A partir del 2.º intento (el anterior se cortó), en modo ahorro
+    const ahorro = item.intentos >= 2
+    const out = await recalcCar(client, env, item.coche_id, item.origen, { modoLote: modoLote && !ahorro, settings, ahorro })
+    if (ahorro && out.ok && !out.esperandoIa) out.resumen += " · modo ahorro (sin IA): vuelve a recalcularlo con el botón para afinar el acabado"
     if (out.esperandoIa) await client.from(QUEUE_TABLE).update({ estado: "esperando_ia", resultado: out.resumen }).eq("id", item.id)
     else await finishItem(client, item.id, { estado: out.ok ? "hecho" : "error", resultado: out.resumen, error: out.ok ? null : out.resumen })
     return out
@@ -311,7 +319,32 @@ export async function handleAiBatches(client: SupabaseClient, env: Env): Promise
 }
 
 /** Una ejecución del cron (cada minuto): lotes de IA y el siguiente coche de la cola */
+/**
+ * Coches que se quedaron «procesando» porque Cloudflare cortó la ejecución (límite de peticiones o de tiempo): vuelven a la
+ * cola (el siguiente intento ya va en modo ahorro) y, al 3.er corte, pasan a «error» con el motivo. Nunca se quedan colgados.
+ */
+export async function releaseStale(client: SupabaseClient): Promise<number> {
+  const limite = new Date(Date.now() - STALE_MINUTES * 60_000).toISOString()
+  const { data: fallidos } = await client.from(QUEUE_TABLE)
+    .update({ estado: "error", terminado_en: new Date().toISOString(), error: `Se ha cortado ${MAX_INTENTOS} veces (demasiadas peticiones para el servidor). Pulsa «Reintentar» o recalcúlalo con su botón.` })
+    .eq("estado", "procesando").lt("empezado_en", limite).gte("intentos", MAX_INTENTOS).select("id")
+  const { data: devueltos } = await client.from(QUEUE_TABLE)
+    .update({ estado: "pendiente", error: "La ejecución anterior se cortó; se reintenta en modo ahorro" })
+    .eq("estado", "procesando").lt("empezado_en", limite).lt("intentos", MAX_INTENTOS).select("id")
+  return (fallidos?.length ?? 0) + (devueltos?.length ?? 0)
+}
+
+/** Botón «Reintentar»: los que quedaron en error vuelven a la cola desde cero */
+export async function retryErrors(client: SupabaseClient, lote?: string | null): Promise<number> {
+  let q = client.from(QUEUE_TABLE).update({ estado: "pendiente", intentos: 0, error: null, terminado_en: null }).eq("estado", "error")
+  if (lote) q = q.eq("lote", lote)
+  const { data, error } = await q.select("id")
+  if (error) throw new Error(error.message)
+  return data?.length ?? 0
+}
+
 export async function runQueueTick(client: SupabaseClient, env: Env): Promise<{ lote: string | null; coche: ProcessOutcome | null }> {
+  await releaseStale(client).catch(e => console.error("releaseStale:", e))
   let lote: string | null = null
   try { lote = await handleAiBatches(client, env) } catch (e) { lote = `Error en el lote de IA: ${e instanceof Error ? e.message : e}` }
   const { data, error } = await client.rpc("tomar_recalculo")

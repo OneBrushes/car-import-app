@@ -103,6 +103,6 @@ export async function classifyWithAI(client: Anthropic, prompt: string): Promise
 }
 
 /** Cliente de la API (el Worker lo crea aquí para usar una sola copia del SDK) */
-export function makeAnthropic(apiKey: string): Anthropic {
-  return new Anthropic({ apiKey, maxRetries: 1, timeout: 60_000 })
+export function makeAnthropic(apiKey: string, maxRetries = 1): Anthropic {
+  return new Anthropic({ apiKey, maxRetries, timeout: 60_000 })
 }

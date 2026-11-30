@@ -115,6 +115,16 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
     }
   }
 
+  const retry = async () => {
+    try {
+      const { reintentados } = await ventaApi<{ reintentados: number }>("reintentar", { lote })
+      toast.success(`${reintentados} coche(s) vuelven a la cola`)
+      loadProgress()
+    } catch (e: any) {
+      toast.error("No se pudo reintentar: " + (e?.message ?? e))
+    }
+  }
+
   const cancel = async () => {
     if (!lote) return
     try {
@@ -147,7 +157,7 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
           <Scale className="h-5 w-5 shrink-0 text-primary" />
           <span className="font-medium">Precio de venta en España</span>
           <span className="hidden text-sm text-muted-foreground sm:inline">
-            · {recalculated} con comparables{toReview ? ` · ${toReview} para revisar` : ""}{queued ? ` · ${queued} en cola` : ""}
+            · {recalculated} con comparables{toReview ? ` · ${toReview} para revisar` : ""}{queued ? ` · ${queued} en cola` : ""}{progress?.errores && !running ? ` · ${progress.errores} con error` : ""}
           </span>
           {open ? <ChevronUp className="h-4 w-4 shrink-0" /> : <ChevronDown className="h-4 w-4 shrink-0" />}
         </button>
@@ -183,6 +193,9 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
           {progress && progress.total > 0 && (
             <p className="text-muted-foreground">
               Último «Recalcular todos»: {progress.hechos} hechos{progress.errores ? `, ${progress.errores} con error` : ""}{progress.esperando ? `, ${progress.esperando} esperando a la IA` : ""} de {progress.total}.
+              {progress.errores > 0 && !running && (
+                <Button size="sm" variant="outline" className="ml-2 h-7" onClick={retry}><RefreshCw className="h-3.5 w-3.5" /> Reintentar {progress.errores} con error</Button>
+              )}
             </p>
           )}
           <div className="flex flex-wrap items-end gap-4">
