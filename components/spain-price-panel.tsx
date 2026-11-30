@@ -2,7 +2,7 @@
 
 // Panel «Precio de venta en España» de la pestaña Guardados por Claude: «Recalcular todos» con su progreso,
 // descuento de negociación y gasto de IA del mes. Los recálculos los hace el Worker (cola + cron cada minuto).
-import { useCallback, useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { ChevronDown, ChevronUp, Loader2, RefreshCw, Scale, X } from "lucide-react"
 import { toast } from "sonner"
 import { supabase } from "@/lib/supabase"
@@ -67,8 +67,31 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
   }, [])
   useEffect(() => { if (open) loadSpend() }, [open, loadSpend])
 
+  // Mientras haya un «Recalcular todos» en marcha y la app esté abierta, se van pidiendo coches al servidor
+  // (uno detrás de otro; el cron de cada minuto sigue a la vez): unos 3 coches por minuto en vez de 1
+  const drivingRef = useRef(false)
+  const running = !!(progress && progress.total > 0 && progress.hechos + progress.errores < progress.total)
+  useEffect(() => {
+    if (!running || drivingRef.current) return
+    drivingRef.current = true
+    let stop = false
+    ;(async () => {
+      try {
+        for (let i = 0; i < 500 && !stop; i++) {
+          const r = await ventaApi<{ procesado: string | null; quedan: number }>("siguiente").catch(() => null)
+          if (!r || (!r.procesado && !r.quedan)) break
+          if (!r.procesado) await new Promise(res => setTimeout(res, 5000))
+          loadProgress()
+        }
+      } finally {
+        drivingRef.current = false
+      }
+    })()
+    return () => { stop = true }
+  }, [running, loadProgress])
+
   const startAll = async () => {
-    if (!window.confirm(`Se recalculará el precio de venta de los coches activos con anuncios de Wallapop y AutoScout24.es (uno por minuto, más o menos). Los precios puestos a mano no se tocan. ¿Empezar?`)) return
+    if (!window.confirm(`Se recalculará el precio de venta de los coches activos con anuncios de Wallapop y AutoScout24.es (unos 3 por minuto con la app abierta; si la cierras, sigue el servidor a 1 por minuto). Los precios puestos a mano no se tocan. ¿Empezar?`)) return
     setStarting(true)
     try {
       const { lote: id, total } = await ventaApi<{ lote: string; total: number }>("todos")
@@ -104,7 +127,6 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
     }
   }
 
-  const running = progress && progress.total > 0 && progress.hechos + progress.errores < progress.total
   const pct = progress?.total ? Math.round(((progress.hechos + progress.errores) / progress.total) * 100) : 0
   const totalUsd = spend?.reduce((n, s) => n + s.usd, 0) ?? 0
 
@@ -135,7 +157,7 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
         <div className="space-y-3 border-t px-4 py-3 text-sm">
           <p className="text-muted-foreground">
             Busca anuncios parecidos en Wallapop y AutoScout24.es (mismo modelo, combustible, carrocería y acabado; año, km y potencia parecidos),
-            calcula el precio entre el p25 y la mediana ajustado por km y le resta la negociación. Se recalcula solo con cada coche nuevo y, a partir del primer «Recalcular todos», también cada noche.
+            calcula el precio entre el p25 y la mediana ajustado por km y le resta la negociación. Solo se recalcula cuando tú lo pides: con «Recalcular» en un coche o con «Recalcular todos».
             Si pones un precio a mano, no se cambia: te aparece la propuesta para que decidas.
           </p>
           {progress && progress.total > 0 && (

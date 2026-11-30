@@ -18,11 +18,11 @@ VAPID_PUBLIC_KEY = "BNNC4zvxH0BTeTZ0OanZJ3Fe5hyE44mVEPBwVda0-z4vdWrj0cOgn_EnFmWA
 binding = "OAUTH_KV"
 id = "94265d2988b34768a127eaa47ee3e9b4"
 
-# Revisión diaria de anuncios (src/revision.ts): cada 5 min de 04:00 a 05:59 UTC; el código solo actúa a las 6 de Madrid
-# (12 tandas de 15 coches = 180 coches al día como mucho, sin contar mobile.de)
+# Un solo cron, cada minuto:
+#  · de 06:00 a 06:59 de Madrid, revisión diaria de anuncios (src/revision.ts): 15 coches por minuto (hasta 900 al día, sin mobile.de)
+#  · el resto del tiempo (o cuando ya no queda nada por revisar), la cola del precio de venta en España (src/venta.ts)
 [triggers]
-# + cada minuto: cola de recálculos del precio de venta en España (src/venta.ts; a las 02:00 de Madrid mete los coches activos)
-crons = ["*/5 4,5 * * *", "* * * * *"]
+crons = ["* * * * *"]
 
 [observability]
 enabled = true

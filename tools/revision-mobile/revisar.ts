@@ -1,7 +1,7 @@
 /**
  * Revisión diaria de los anuncios de mobile.de desde el PC de casa (mobile.de bloquea al servidor de Cloudflare, pero no a
- * la conexión de casa). La lanza el Programador de tareas (instalar-tarea.ps1) a las 06:00, al iniciar sesión y al
- * arrancar el PC; solo se hace UNA vez al día.
+ * siempre a la conexión de casa). La lanza el Programador de tareas (instalar-tarea.ps1) a las 08:00, al iniciar sesión y al
+ * arrancar el PC; solo se hace UNA pasada al día y nunca se mira el mismo anuncio dos veces el mismo día.
  *
  *   npx tsx tools/revision-mobile/revisar.ts             → revisión normal
  *   npx tsx tools/revision-mobile/revisar.ts --forzar    → aunque ya se haya hecho hoy
@@ -13,21 +13,22 @@
  *   NORDRIVE_API_URL        por defecto https://nordrive-mcp.infonordrive.workers.dev
  *   PAIS_CASA               ES (si la IP sale por otro país, se asume VPN)
  *   SUSPENDER_AL_TERMINAR   1 = volver a suspender el PC al terminar (solo si nadie lo está usando: 5 min sin teclado ni ratón)
- *   NAVEGADOR               chromium (por defecto) o chrome
+ *   NAVEGADOR               si la petición normal da 403: chrome (por defecto), chromium o ninguno (no probar navegador)
  *   VISIBLE                 1 (por defecto) = ventana del navegador visible; 0 = sin ventana
  *
  * Pasos: ¿ya hecha hoy? → ¿hay internet y NO hay VPN? (reintenta cada 5 min hasta 1 h) → lista de coches de mobile.de
- * (/api/anuncios/mobile) → abre suchen.mobile.de con un perfil propio de Chromium → por cada anuncio, fetch dentro de la
- * página a /fahrzeuge/details.html?id=ID con 0,9–1,6 s de pausa → resultados a /api/anuncios/marcar en tandas de 10.
- * 403 o captcha → no se marca nada, espera 5 min y sigue más despacio; al 3.er bloqueo seguido, aborta y avisa.
- * Si la PRIMERA consulta da 403, no sigue (casi seguro VPN o bloqueo) y avisa.
+ * (/api/anuncios/mobile) → cada ficha con una petición normal (si la primera da 403, se prueba una vez con Chrome y un
+ * perfil propio) con 1–2 s de pausa → el <title>: «für XX.XXX €» = activo con ese precio; «nicht verfügbar» o 404 = retirado
+ * → resultados a /api/anuncios/marcar en tandas de 10.
+ * 403, 429 o captcha → se PARA en el acto (sin reintentar ni intentar saltarlo): lo ya comprobado se guarda, el resto queda
+ * pendiente y la app recibe el aviso «revisión de mobile.de bloqueada hoy». Ese día no se vuelve a intentar.
  */
 import fs from "node:fs"
 import path from "node:path"
 import { execFileSync, spawn } from "node:child_process"
 import { fileURLToPath } from "node:url"
 import { chromium, type BrowserContext, type Page } from "@playwright/test"
-import { classifyMobileQuick, madridDate, mobileBlockAction, mobilePauseMs, type MobileQuickFetch } from "../../lib/listing-check"
+import { classifyMobileQuick, madridDate, mobilePauseMs, type MobileQuickFetch } from "../../lib/listing-check"
 import { adaptadorVpn, cuentaVacia, RED_MAX_ESPERA_MS, RED_REINTENTO_MS, vpnSospechosa, yaRevisadoHoy, type Cuenta, type IpInfo } from "./comun"
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -54,7 +55,7 @@ const API = (process.env.NORDRIVE_API_URL || "https://nordrive-mcp.infonordrive.
 const TOKEN = process.env.LOCAL_REVIEW_TOKEN ?? ""
 const PAIS_CASA = process.env.PAIS_CASA || "ES"
 const SUSPENDER = process.env.SUSPENDER_AL_TERMINAR === "1"
-const NAVEGADOR = process.env.NAVEGADOR === "chrome" ? "chrome" : "chromium"
+const NAVEGADOR = process.env.NAVEGADOR === "chromium" ? "chromium" : process.env.NAVEGADOR === "ninguno" ? "ninguno" : "chrome"
 const VISIBLE = process.env.VISIBLE !== "0"
 
 const HOY = madridDate()
@@ -166,27 +167,90 @@ async function esperarRed(): Promise<string | null> {
     }
 }
 
-// --- mobile.de dentro de la página -----------------------------------------------------------------------------------------
+// --- Cómo se piden las fichas: petición normal y, si mobile.de la rechaza, Chrome --------------------------------------------
 
-async function pedirFicha(page: Page, idMobile: string): Promise<MobileQuickFetch> {
-    return page.evaluate(async (id: string) => {
-        const r = await fetch(`/fahrzeuge/details.html?id=${encodeURIComponent(id)}`, { credentials: "include", headers: { Accept: "text/html" } })
-        const t = await r.text()
-        const title = (/<title[^>]*>([^<]*)<\/title>/i.exec(t) || [])[1] || null
-        const head = t.slice(0, 300_000)
-        return {
-            status: r.status,
-            url: r.url,
-            title,
-            gone: /nicht mehr verf(ü|ue|&uuml;)gbar|Inserat (ist )?(nicht mehr|gelöscht)|no longer available/i.test(head),
-            blocked: /captcha|px-captcha|Zugriff verweigert|access denied|ungew(ö|oe)hnliche Aktivit|unusual traffic/i.test(head),
-        }
-    }, idMobile)
+const FICHA = (id: string) => `https://suchen.mobile.de/fahrzeuge/details.html?id=${encodeURIComponent(id)}`
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
+
+/** Lee lo que importa de la página: título (con el precio «für XX.XXX €»), si dice que ya no está y si es una página de bloqueo */
+function leerFicha(status: number, url: string | null, html: string): MobileQuickFetch {
+    const head = html.slice(0, 300_000)
+    const title = (/<title[^>]*>([^<]*)<\/title>/i.exec(html) || [])[1]?.trim() || null
+    return {
+        status, url, title,
+        gone: /nicht mehr verf(ü|ue|&uuml;)gbar|nicht verf(ü|ue|&uuml;)gbar|Inserat (ist )?(nicht mehr|gelöscht)|no longer available/i.test(head),
+        blocked: /captcha|px-captcha|Zugriff verweigert|access denied|ungew(ö|oe)hnliche Aktivit|unusual traffic/i.test(head)
+            // Una ficha de verdad siempre tiene título: un 200 sin título es la página de comprobación anti-bots
+            || (status === 200 && !title),
+    }
+}
+
+interface Lector { modo: string; ficha(idMobile: string): Promise<MobileQuickFetch>; cerrar(): Promise<void> }
+
+/** Una petición HTTP normal desde este PC, como la de cualquier navegador */
+function lectorNormal(): Lector {
+    return {
+        modo: "petición normal",
+        async ficha(id) {
+            const r = await fetch(FICHA(id), {
+                headers: { "User-Agent": UA, Accept: "text/html,application/xhtml+xml", "Accept-Language": "de-DE,de;q=0.9,es;q=0.8" },
+                redirect: "follow", signal: AbortSignal.timeout(30_000),
+            })
+            return leerFicha(r.status, r.url, await r.text())
+        },
+        async cerrar() { },
+    }
+}
+
+/** Google Chrome (Playwright) con un perfil propio de esta carpeta; si la portada ya da 403/429, no se sigue */
+async function lectorChrome(): Promise<Lector> {
+    const ctx: BrowserContext = await chromium.launchPersistentContext(PERFIL, {
+        headless: !VISIBLE,
+        channel: NAVEGADOR === "chromium" ? undefined : "chrome",
+        locale: "de-DE",
+        viewport: { width: 1280, height: 860 },
+        args: VISIBLE ? ["--start-minimized"] : [],
+    })
+    const page: Page = ctx.pages()[0] ?? (await ctx.newPage())
+    const portada = await page.goto("https://suchen.mobile.de/", { waitUntil: "domcontentloaded", timeout: 45_000 })
+    const st = portada?.status() ?? 0
+    if (st === 403 || st === 429) { await ctx.close().catch(() => { }); throw new Bloqueo(`con Chrome, la portada de mobile.de da HTTP ${st}`) }
+    // mobile.de puede pasar unos segundos comprobando el navegador y acabar en «Zugriff verweigert»: se espera y se mira
+    await sleep(10_000)
+    await page.waitForLoadState("domcontentloaded").catch(() => { })
+    const titulo = await page.title().catch(() => "")
+    if (/Zugriff verweigert|Access denied/i.test(titulo)) {
+        await ctx.close().catch(() => { })
+        throw new Bloqueo("con Chrome, mobile.de responde «Zugriff verweigert / Access denied» (protección anti-bots)")
+    }
+    return {
+        modo: NAVEGADOR === "chromium" ? "Chromium" : "Chrome",
+        async ficha(id) {
+            const r = await page.evaluate(async (u: string) => {
+                const res = await fetch(u, { credentials: "include", headers: { Accept: "text/html" } })
+                return { status: res.status, url: res.url, html: (await res.text()).slice(0, 300_000) }
+            }, FICHA(id))
+            return leerFicha(r.status, r.url, r.html)
+        },
+        async cerrar() { await ctx.close().catch(() => { }) },
+    }
 }
 
 // --- Revisión --------------------------------------------------------------------------------------------------------------
 
 type Pendiente = { id: string; estado: "activo" | "retirado"; precio: number | null; motivo: string; http_status: number }
+
+/** mobile.de ha bloqueado (403, 429, captcha): se para en el acto, sin reintentar ni intentar saltarlo */
+class Bloqueo extends Error { }
+
+/** Anuncios ya mirados hoy en este PC (nunca se repite un anuncio el mismo día) */
+function vistosHoy(): Set<string> {
+    const v = (leerEstado() as { vistos?: { fecha?: string; ids?: string[] } }).vistos
+    return new Set(v?.fecha === HOY ? v.ids ?? [] : [])
+}
+function guardarVistos(ids: Set<string>) {
+    fs.writeFileSync(ESTADO, JSON.stringify({ ...leerEstado(), vistos: { fecha: HOY, ids: [...ids] } }, null, 2))
+}
 
 async function main() {
     const inicio = new Date()
@@ -202,90 +266,71 @@ async function main() {
     const red = await esperarRed()
     if (red) {
         guardarEstado({ ultimo_intento: new Date().toISOString(), motivo: red })
-        await fin(inicio, cuentaVacia(), false, `no se revisa: ${red}`).catch(() => {})
+        await fin(inicio, cuentaVacia(), false, { motivo: `no se revisa: ${red}` }).catch(() => { })
         avisar("NorDrive · revisión mobile.de NO hecha", `${red}. Quita la VPN o revisa la conexión; se reintentará al iniciar sesión.`)
         process.exitCode = 2
         return
     }
 
-    // 2) Lista de coches
+    // 2) Lista de coches (sin los ya mirados hoy, ni en el servidor ni en este PC)
     const lista = await api<{ fecha: string; ya_revisado_hoy: boolean; coches: CocheMobile[] }>("/api/anuncios/mobile")
     if (!FORZAR && yaRevisadoHoy(HOY, leerEstado().ultima_completa, lista.ya_revisado_hoy)) {
         log("Ya se hizo hoy (tabla revisiones). Nada que hacer.")
         guardarEstado({ ultima_completa: HOY })
         return
     }
-    const pendientes = lista.coches.filter(c => c.idMobile && (FORZAR || !c.revisado_hoy)).slice(0, MAX)
+    const vistos = vistosHoy()
+    // --forzar (solo para pruebas) incluye los que ya se miraron hoy en otro sitio (Claude con Chrome); nunca los de este PC
+    const pendientes = lista.coches.filter(c => c.idMobile && (FORZAR || !c.revisado_hoy) && !vistos.has(c.id)).slice(0, MAX)
     const sinId = lista.coches.filter(c => !c.idMobile)
     if (sinId.length) log(`${sinId.length} coche(s) de mobile.de sin id en la URL (no se pueden revisar):`, sinId.map(c => c.url))
     log(`${lista.coches.length} coches de mobile.de; ${pendientes.length} por revisar hoy`)
     if (!pendientes.length) {
-        await fin(inicio, cuentaVacia(), true, null)
-        guardarEstado({ ultima_completa: HOY })
+        await fin(inicio, cuentaVacia(), true, {})
+        if (!SIMULAR) guardarEstado({ ultima_completa: HOY })
         return
     }
 
-    // 3) Navegador con perfil propio (cookies de mobile.de guardadas entre días)
-    let ctx: BrowserContext | null = null
+    // 3) Anuncio a anuncio, 1–2 s entre uno y otro. Resultados al servidor en tandas de 10.
     const cuenta: Cuenta = cuentaVacia()
-    let motivoFallo: string | null = null
-    try {
-        ctx = await chromium.launchPersistentContext(PERFIL, {
-            headless: !VISIBLE,
-            channel: NAVEGADOR === "chrome" ? "chrome" : undefined,
-            locale: "de-DE",
-            viewport: { width: 1280, height: 860 },
-            args: VISIBLE ? ["--start-minimized"] : [],
-        })
-        const page = ctx.pages()[0] ?? (await ctx.newPage())
-        const portada = await page.goto("https://suchen.mobile.de/", { waitUntil: "domcontentloaded", timeout: 45_000 })
-        const st = portada?.status() ?? 0
-        if (st === 403 || st === 429) throw new BloqueoInicial(`la portada de mobile.de da HTTP ${st}`)
-        await sleep(1500)
-
-        let ritmo = 1
-        let bloqueos = 0
-        let primera = true
-        const buffer: Pendiente[] = []
-        const enviar = async () => {
-            if (!buffer.length) return
-            const lote = buffer.splice(0, buffer.length)
-            if (SIMULAR) { log(`(simulación) no se envían ${lote.length} resultados`); return }
-            const r = await api<{ guardados: number; cambios: { nombre: string; cambios: string[] }[] }>("/api/anuncios/marcar", { resultados: lote })
-            for (const c of r.cambios) {
-                const txt = c.cambios.join("; ")
-                if (/SUBE|BAJA|VENDIDO|retirado/.test(txt)) log(`  ${c.nombre}: ${txt}`)
-                if (/SUBE|BAJA/.test(txt)) cuenta.cambios_precio++
-            }
+    const buffer: Pendiente[] = []
+    let lector: Lector = lectorNormal()
+    let bloqueo: string | null = null
+    let error: string | null = null
+    const enviar = async () => {
+        if (!buffer.length) return
+        const lote = buffer.splice(0, buffer.length)
+        if (SIMULAR) { log(`(simulación) no se envían ${lote.length} resultados`); return }
+        const r = await api<{ guardados: number; cambios: { nombre: string; cambios: string[] }[] }>("/api/anuncios/marcar", { resultados: lote })
+        for (const c of r.cambios) {
+            const txt = c.cambios.join("; ")
+            if (/SUBE|BAJA|VENDIDO|retirado/.test(txt)) log(`  ${c.nombre}: ${txt}`)
+            if (/SUBE|BAJA/.test(txt)) cuenta.cambios_precio++
         }
-
+    }
+    try {
         for (let i = 0; i < pendientes.length; i++) {
             const car = pendientes[i]
-            if (!primera) await sleep(mobilePauseMs(ritmo))
+            if (i > 0) await sleep(mobilePauseMs())
             let f: MobileQuickFetch
             try {
-                f = await pedirFicha(page, car.idMobile!)
+                f = await lector.ficha(car.idMobile!)
             } catch (e) {
                 cuenta.errores++
                 log(`✗ ${car.nombre}: error al pedir la ficha (${e instanceof Error ? e.message : e})`)
-                primera = false
                 continue
             }
-            const r = classifyMobileQuick(f)
-            if (r.bloqueado) {
-                if (primera) throw new BloqueoInicial(`la primera consulta da ${r.motivo}`)
-                bloqueos++
-                const a = mobileBlockAction(bloqueos)
-                if (a.accion === "abortar") throw new Error(`mobile.de bloquea (${r.motivo}) ${bloqueos} veces seguidas`)
-                log(`⚠ Bloqueo (${r.motivo}) en ${car.nombre}; espero ${a.esperaMs / 60_000} min y sigo más despacio (×${a.ritmo})`)
-                await enviar()
-                await sleep(a.esperaMs)
-                ritmo = a.ritmo
-                i-- // se reintenta el mismo anuncio
-                continue
+            let q = classifyMobileQuick(f)
+            // Primer anuncio rechazado con la petición normal: se prueba UNA vez con Chrome (si no se ha desactivado)
+            if (q.bloqueado && i === 0 && lector.modo === "petición normal" && NAVEGADOR !== "ninguno") {
+                log(`La petición normal da ${q.motivo}; pruebo con ${NAVEGADOR === "chromium" ? "Chromium" : "Chrome"}`)
+                lector = await lectorChrome()
+                await sleep(mobilePauseMs())
+                q = classifyMobileQuick(await lector.ficha(car.idMobile!))
             }
-            primera = false
-            bloqueos = 0
+            if (q.bloqueado) throw new Bloqueo(`${q.motivo} (${lector.modo}) en ${car.nombre}`)
+            const r = q
+            if (!SIMULAR) { vistos.add(car.id); guardarVistos(vistos) }
             if (r.resultado === "no_comprobado") {
                 cuenta.errores++
                 log(`? ${car.nombre}: ${r.motivo}`)
@@ -297,33 +342,37 @@ async function main() {
             const cambio = r.precio && car.precio && Math.abs(r.precio - car.precio) > 1 ? ` (antes ${car.precio} €)` : ""
             log(`${r.resultado === "activo" ? "✓" : "✗"} ${car.nombre}: ${r.resultado}${r.precio ? ` · ${r.precio} €${cambio}` : ""}${r.resultado === "retirado" ? ` · ${r.motivo}` : ""}`)
             buffer.push({ id: car.id, estado: r.resultado, precio: r.precio, motivo: r.motivo, http_status: r.http_status ?? 200 })
-            if (buffer.length >= TANDA) await enviar()
+            if (buffer.length >= 10) await enviar()
         }
-        await enviar()
     } catch (e) {
-        motivoFallo = e instanceof BloqueoInicial ? `posible VPN o bloqueo: ${e.message}` : (e instanceof Error ? e.message : String(e))
+        if (e instanceof Bloqueo) bloqueo = e.message
+        else error = (e instanceof Error ? e.message : String(e)).split(/\r?\n/)[0].slice(0, 200)
     } finally {
-        await ctx?.close().catch(() => {})
+        // Lo ya comprobado se guarda aunque se haya parado; lo demás queda pendiente
+        await enviar().catch(e => log(`No se pudieron enviar resultados: ${e instanceof Error ? e.message : e}`))
+        await lector.cerrar()
     }
 
-    const completa = !motivoFallo
-    log(`Fin: ${cuenta.revisados} revisados · ${cuenta.activos} activos · ${cuenta.retirados} retirados · ${cuenta.cambios_precio} cambios de precio · ${cuenta.errores} errores${motivoFallo ? ` · ABORTADA: ${motivoFallo}` : ""}`)
-    await fin(inicio, cuenta, completa, motivoFallo).catch(e => log(`No se pudo guardar el resumen: ${e instanceof Error ? e.message : e}`))
+    const completa = !bloqueo && !error
+    const motivo = bloqueo ? `mobile.de bloquea: ${bloqueo}` : error
+    const quedan = pendientes.length - cuenta.revisados - cuenta.errores
+    log(`Fin (${lector.modo}): ${cuenta.revisados} revisados · ${cuenta.activos} activos · ${cuenta.retirados} retirados · ${cuenta.cambios_precio} cambios de precio · ${cuenta.errores} errores${motivo ? ` · PARADA: ${motivo} · ${quedan} quedan pendientes` : ""}`)
+    await fin(inicio, cuenta, completa, motivo ? { motivo, bloqueado: !!bloqueo, modo: lector.modo, pendientes: quedan } : { modo: lector.modo })
+        .catch(e => log(`No se pudo guardar el resumen: ${e instanceof Error ? e.message : e}`))
     if (completa) {
         if (!SIMULAR) guardarEstado({ ultima_completa: HOY, ultimo_intento: new Date().toISOString(), motivo: undefined })
         if (cuenta.retirados || cuenta.cambios_precio) avisar("NorDrive · mobile.de revisado", `${cuenta.revisados} anuncios: ${cuenta.retirados} retirados, ${cuenta.cambios_precio} cambios de precio`)
     } else {
-        guardarEstado({ ultimo_intento: new Date().toISOString(), motivo: motivoFallo ?? undefined })
-        avisar("NorDrive · revisión mobile.de INCOMPLETA", `${motivoFallo}. Se reintentará al iniciar sesión.`)
+        // Bloqueo: no se reintenta hoy (la app ya tiene el aviso «revisión de mobile.de bloqueada hoy»)
+        if (!SIMULAR) guardarEstado({ ultima_completa: bloqueo ? HOY : undefined, ultimo_intento: new Date().toISOString(), motivo: motivo ?? undefined })
+        avisar(bloqueo ? "NorDrive · mobile.de bloqueada hoy" : "NorDrive · revisión mobile.de con error", `${motivo}. ${quedan} anuncio(s) quedan pendientes.`)
         process.exitCode = 3
     }
 }
 
-class BloqueoInicial extends Error {}
-
-async function fin(inicio: Date, c: Cuenta, completa: boolean, motivo: string | null) {
+async function fin(inicio: Date, c: Cuenta, completa: boolean, detalle: Record<string, unknown>) {
     if (SIMULAR) return
-    await api("/api/anuncios/fin", { inicio: inicio.toISOString(), ...c, completa, detalle: motivo ? { motivo } : {} })
+    await api("/api/anuncios/fin", { inicio: inicio.toISOString(), ...c, completa, detalle })
 }
 
 main()

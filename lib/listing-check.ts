@@ -227,6 +227,42 @@ export interface RevisionDay {
 }
 
 /** Suma las filas de revisiones por día y origen (el Worker apunta una fila por tanda; el PC, una por pasada) */
+/** Última revisión de cada origen (tarjeta «Última revisión» de la app): el último día con sus totales, la hora y si mobile.de bloqueó */
+export interface LastRun {
+    origen: RevisionOrigin
+    fecha: string
+    hora: string | null
+    revisados: number
+    activos: number
+    retirados: number
+    cambios_precio: number
+    errores: number
+    completa: boolean
+    bloqueado: boolean
+    motivo: string | null
+}
+export function lastRunByOrigin(rows: (RevisionRow & { fin?: string | null })[]): LastRun[] {
+    const out: LastRun[] = []
+    for (const origen of ["worker", "local", "manual"] as const) {
+        const mine = rows.filter(r => r.origen === origen)
+        if (!mine.length) continue
+        const fecha = mine.map(r => r.fecha).sort().at(-1)!
+        const day = mine.filter(r => r.fecha === fecha)
+        const hora = day.map(r => r.fin ?? r.inicio ?? null).filter((x): x is string => !!x).sort().at(-1) ?? null
+        const sum = (k: "revisados" | "activos" | "retirados" | "cambios_precio" | "errores") => day.reduce((n, r) => n + (r[k] ?? 0), 0)
+        const failed = day.filter(r => !r.completa)
+        const last = [...day].sort((a, b) => String(a.fin ?? a.inicio ?? "").localeCompare(String(b.fin ?? b.inicio ?? ""))).at(-1)!
+        out.push({
+            origen, fecha, hora,
+            revisados: sum("revisados"), activos: sum("activos"), retirados: sum("retirados"), cambios_precio: sum("cambios_precio"), errores: sum("errores"),
+            completa: day.some(r => r.completa),
+            bloqueado: day.some(r => r.detalle?.bloqueado === true),
+            motivo: !last.completa && typeof last.detalle?.motivo === "string" ? last.detalle.motivo : failed.length && typeof failed.at(-1)!.detalle?.motivo === "string" ? String(failed.at(-1)!.detalle!.motivo) : null,
+        })
+    }
+    return out
+}
+
 export function summarizeRevisionDays(rows: RevisionRow[]): RevisionDay[] {
     const days = new Map<string, RevisionDay>()
     for (const r of rows) {
@@ -315,8 +351,8 @@ export function mobileBlockAction(bloqueos: number): { accion: "esperar"; espera
     return { accion: "esperar", esperaMs: MOBILE_BLOCK_WAIT_MS * bloqueos, ritmo: 2 ** bloqueos }
 }
 
-/** Pausa entre anuncios: 0,9–1,6 s (× ritmo tras un bloqueo) */
-export const mobilePauseMs = (ritmo = 1, rnd = Math.random()) => Math.round((900 + rnd * 700) * ritmo)
+/** Pausa entre anuncios: 1–2 s */
+export const mobilePauseMs = (ritmo = 1, rnd = Math.random()) => Math.round((1000 + rnd * 1000) * ritmo)
 
 // --- Qué cambia en el coche con una revisión (cron y marcar_anuncio) ----------------------------------------------------
 
@@ -344,7 +380,12 @@ export interface AppliedReview {
     patch: Record<string, unknown>
     /** Fila para revisiones_anuncios */
     historial: Record<string, unknown>
+    /** Aviso al móvil: un coche «interesante» o «contactado» desaparece o baja de precio (null = nada que avisar) */
+    alerta?: { titulo: string; texto: string } | null
 }
+
+/** Estados en los que un cambio del anuncio merece un aviso al momento */
+export const ALERT_CAR_STATES = ["interesante", "contactado"] as const
 
 const carName = (c: Partial<ClaudeCar>) => [c.marca, c.modelo, c.anio ? `(${c.anio})` : null].filter(Boolean).join(" ") || "coche"
 const eur = (n: number | null | undefined) => (n == null ? "—" : `${Math.round(n).toLocaleString("es-ES")} €`)
@@ -395,8 +436,25 @@ export function planReview(car: CarRow, check: Pick<ListingCheck, "resultado" | 
         cambios.push("no comprobado: queda pendiente para Claude con Chrome")
     }
 
+    // Aviso al móvil si es un coche que estás siguiendo (interesante / contactado)
+    let alerta: AppliedReview["alerta"] = null
+    if ((ALERT_CAR_STATES as readonly string[]).includes(car.estado)) {
+        if (check.resultado === "retirado") {
+            const n = patch.anuncio_fallos_seguidos as number
+            alerta = {
+                titulo: n >= RETIRED_STRIKES ? `🏷️ Vendido / retirado: ${carName(car)}` : `⚠️ Ha desaparecido el anuncio: ${carName(car)}`,
+                texto: n >= RETIRED_STRIKES ? "Segunda revisión seguida sin el anuncio: pasa a «Vendido / retirado»." : `No aparece en la revisión de hoy (${n}/${RETIRED_STRIKES}). ${check.motivo}`,
+            }
+        } else if (check.resultado === "activo" && isPriceDrop(check.precio, precioGuardado)) {
+            alerta = {
+                titulo: `📉 Baja de precio: ${carName(car)}`,
+                texto: `${eur(precioGuardado)} → ${eur(check.precio)} · beneficio ${eur(car.beneficio)} → ${eur(patch.beneficio as number | null)}`,
+            }
+        }
+    }
+
     return {
-        id: car.id, nombre: carName(car), url: car.url,
+        id: car.id, nombre: carName(car), url: car.url, alerta,
         resultado: check.resultado, motivo: check.motivo, http_status: check.http_status,
         precio_detectado: check.precio, precio_anterior: check.precio && check.precio !== precioGuardado ? precioGuardado : null,
         cambios, patch,

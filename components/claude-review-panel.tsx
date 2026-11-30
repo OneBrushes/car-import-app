@@ -3,10 +3,10 @@
 // Panel "Revisión de hoy" de Guardados por Claude: qué ha encontrado la revisión de anuncios de esta mañana
 // (cron del Worker a las 6 de Madrid + lo que Claude marca con Chrome).
 import { useEffect, useMemo, useState } from "react"
-import { CalendarCheck, ChevronDown, ChevronUp, ExternalLink, Loader2 } from "lucide-react"
+import { AlertTriangle, CalendarCheck, ChevronDown, ChevronUp, ExternalLink, Laptop, Loader2, Server } from "lucide-react"
 import { supabase } from "@/lib/supabase"
 import { formatEUR } from "@/lib/import-costs"
-import { REVIEWED_CAR_STATES, madridDate } from "@/lib/listing-check"
+import { REVIEWED_CAR_STATES, lastRunByOrigin, madridDate, type LastRun } from "@/lib/listing-check"
 import type { ClaudeCar } from "@/lib/claude-cars"
 
 interface Review {
@@ -42,6 +42,17 @@ export function ClaudeReviewPanel({ cars }: { cars: ClaudeCar[] }) {
         })
         return () => { cancelled = true }
     }, [carsKey, today])
+
+    // Tarjeta «Última revisión»: la última pasada del servidor (AutoScout24) y la del PC (mobile.de)
+    const [runs, setRuns] = useState<LastRun[] | null>(null)
+    useEffect(() => {
+        let cancelled = false
+        const since = new Date(Date.now() - 10 * 86400_000).toISOString().slice(0, 10)
+        supabase.from("revisiones").select("fecha, origen, inicio, fin, revisados, activos, retirados, cambios_precio, errores, completa, detalle").gte("fecha", since).then(({ data }) => {
+            if (!cancelled) setRuns(lastRunByOrigin((data ?? []) as never))
+        })
+        return () => { cancelled = true }
+    }, [carsKey])
 
     const byId = useMemo(() => new Map(cars.map(c => [c.id, c])), [cars])
     const summary = useMemo(() => {
@@ -87,6 +98,12 @@ export function ClaudeReviewPanel({ cars }: { cars: ClaudeCar[] }) {
                 <span className="ml-auto text-muted-foreground">{open ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}</span>
             </button>
 
+            {runs && runs.some(r => r.origen !== "manual") && (
+                <div className="flex flex-wrap gap-2 border-t px-4 py-2.5">
+                    {runs.filter(r => r.origen !== "manual").map(r => <LastRunCard key={r.origen} run={r} today={today} />)}
+                </div>
+            )}
+
             {open && reviews != null && (
                 <div className="grid gap-4 border-t px-4 py-3 text-sm md:grid-cols-2">
                     <Section title="Retirados" empty="Ningún anuncio retirado hoy.">
@@ -115,6 +132,32 @@ export function ClaudeReviewPanel({ cars }: { cars: ClaudeCar[] }) {
                     </Section>
                 </div>
             )}
+        </div>
+    )
+}
+
+/** Última revisión de un origen: cuándo, cuántos y qué ha cambiado (o el aviso de bloqueo de mobile.de) */
+function LastRunCard({ run, today }: { run: LastRun; today: string }) {
+    const server = run.origen === "worker"
+    const when = run.fecha === today ? "hoy" : new Date(run.fecha + "T12:00:00").toLocaleDateString("es-ES", { day: "numeric", month: "short" })
+    const hora = run.hora ? new Date(run.hora).toLocaleTimeString("es-ES", { timeZone: "Europe/Madrid", hour: "2-digit", minute: "2-digit" }) : null
+    const cambios = run.retirados + run.cambios_precio
+    return (
+        <div className={`min-w-[15rem] flex-1 rounded-lg border px-3 py-2 text-xs ${run.bloqueado ? "border-warning/50 bg-warning/10" : ""}`}>
+            <p className="flex items-center gap-1.5 font-medium">
+                {server ? <Server className="h-3.5 w-3.5 text-muted-foreground" /> : <Laptop className="h-3.5 w-3.5 text-muted-foreground" />}
+                Última revisión · {server ? "servidor (AutoScout24)" : "PC (mobile.de)"}
+                <span className="ml-auto font-normal text-muted-foreground">{when}{hora ? ` · ${hora}` : ""}</span>
+            </p>
+            {run.bloqueado ? (
+                <p className="mt-1 flex gap-1 text-warning"><AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" /> Revisión de mobile.de bloqueada {run.fecha === today ? "hoy" : "ese día"}: los anuncios quedan pendientes. {run.revisados ? `(${run.revisados} revisados antes del bloqueo)` : ""}</p>
+            ) : (
+                <p className="tabular mt-1 text-muted-foreground">
+                    {run.revisados} revisados · {run.activos} activos · {run.retirados} retirados · {run.cambios_precio} cambios de precio{run.errores ? ` · ${run.errores} errores` : ""}
+                    {cambios === 0 && run.revisados > 0 ? " · sin cambios" : ""}
+                </p>
+            )}
+            {!run.bloqueado && !run.completa && run.motivo && <p className="mt-0.5 text-warning">{run.motivo}</p>}
         </div>
     )
 }

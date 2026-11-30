@@ -29,7 +29,7 @@ import {
     MANUAL_REVIEW_MAX, REVIEWED_CAR_STATES, compareReviewPriority, manualReviewText, planManualReviews, listingPortal, madridDate, planReview, reviewedToday, revisionDayText, summarizeRevisionDays,
     type CarRow, type RevisionRow,
 } from "../../../lib/listing-check"
-import { saveReviews, saveSummary } from "./revision"
+import { notifyAlerts, saveReviews, saveSummary } from "./revision"
 import { notifyOwner } from "./push"
 import {
     EXPENSE_CATEGORIES, PURCHASE_STAGE_BY_NAME, PURCHASE_STAGE_NAMES, purchaseText, stagePatch, type PurchaseCar,
@@ -42,7 +42,7 @@ import { reviewChangeLines } from "../../../lib/listing-check"
 import { CARS_TABLE, CONTACTS_TABLE, costSettings, db, logCall, ownerId } from "./db"
 import { publicPrefix, pruneCarFolder, refreshFromListing, samePhoto, storePhotos, type StoredPhotos } from "./photos"
 import type { Env } from "./env"
-import { enqueue, recalcNow, startRecalcAll } from "./venta"
+import { recalcNow, startRecalcAll } from "./venta"
 import { BODY_LABELS, BODY_TYPES } from "../../../lib/spain-prices/classify"
 
 // --- Esquemas ---------------------------------------------------------------------------------------------------------
@@ -70,7 +70,7 @@ const carFields = {
     co2: z.number().nonnegative().max(1000).describe("Emisiones de CO2 WLTP en g/km"),
     valor_hacienda: euros("Valor de tablas de Hacienda del modelo nuevo (Orden HAC/1501/2025). Si no lo das, la app lo busca sola en las tablas con marca, modelo, versión, año, CV y combustible (y avisa si hay que verificar la versión); también puedes consultarlo con buscar_valor_hacienda"),
     impuesto_matriculacion: euros("Impuesto de matriculación (IEDMT) que has calculado. Si lo das, es el que se aplica al coste; la app guarda también el suyo y avisa si difieren más de 100 €"),
-    precio_venta_estimado_espana: euros("Precio de venta estimado en España. La app lo recalcula sola con anuncios comparables de Wallapop y AutoScout24.es (recalcular_venta); el tuyo es la primera estimación"),
+    precio_venta_estimado_espana: euros("Precio de venta estimado en España (el usuario puede recalcularlo después con anuncios comparables de Wallapop y AutoScout24.es)"),
     carroceria: z.enum(BODY_TYPES).describe("Carrocería: berlina, familiar (Estate, Avant, Touring, Kombi), suv, suv_coupe (Q3 Sportback, X4, GLC Coupé…), coupe, cabrio, compacto (hatchback), monovolumen o pickup. Sirve para buscar comparables en España"),
     acabado: z.string().trim().min(1).max(60).describe("Acabado o paquete de equipamiento: AMG Line, S line, M Sport, R-Line, GT Line… («base» si no lleva). Sirve para buscar comparables en España"),
     transporte: euros("Transporte (si no lo das, se usa el de los ajustes de la app). Si das viaje_coste_ruta, el transporte pasa a ser viaje_coste_ruta + viaje_extras"),
@@ -310,7 +310,7 @@ export function buildServer(env: Env): McpServer {
                 "Al guardar un coche, valora siempre facilidad_venta (1 fácil … 5 difícil) con su motivo. " +
                 "Cuando el usuario cierre un trato (señal pagada) usa pasar_a_comprados con estado reservado; cuando pague el resto, actualizar_comprado con estado comprado. " +
                 "Los gastos del coche (vuelo, hotel, transporte…) se apuntan con anadir_gastos, aunque aún no esté pagado. " +
-                "Al guardar un coche indica carroceria y acabado: la app recalcula sola el precio de venta en España con anuncios comparables (recalcular_venta).",
+                "Al guardar un coche indica carroceria y acabado (sirven para buscar comparables en España). El precio de venta con comparables solo se recalcula cuando el usuario lo pide (botón de la app o recalcular_venta si te lo pide).",
         },
     )
 
@@ -380,11 +380,6 @@ export function buildServer(env: Env): McpServer {
 
             ;[car] = await attachContacts(client, [car])
             const action = existing.data ? "Actualizado (la URL ya estaba guardada)" : "Guardado"
-            // Coche nuevo: a la cola del precio de venta con comparables (lo coge el Worker en un minuto)
-            if (!existing.data) {
-                const queued = await enqueue(client, [car.id], "nuevo").catch(() => 0)
-                if (queued) notes.push("En un minuto la app recalculará el precio de venta con anuncios comparables de España (Wallapop y AutoScout24.es) y actualizará el beneficio; puedes verlo con listar_coches o forzarlo ya con recalcular_venta.")
-            }
             if (!existing.data) await notifyOwner(client, env, {
                 title: `🚗 Nuevo coche: ${carName(car)}`,
                 body: [`Coste en España ${eur(car.coste_total_espana)} · beneficio ${eur(car.beneficio)}`, car.valor_hacienda_origen === "pendiente" ? "⚠️ Hacienda pendiente" : null].filter(Boolean).join("\n"),
@@ -1158,6 +1153,7 @@ export function buildServer(env: Env): McpServer {
                 motivo: `comprobado por Claude con el navegador${nota ? `: ${nota}` : ""}`,
             }, settings, new Date(), "claude")
             await saveReviews(client, [review])
+            await notifyAlerts(client, env, [review])
             return {
                 result: { content: [{ type: "text", text: `${review.nombre}: ${estado}. ${review.cambios.join("; ")}.` }] },
                 carId: id,
@@ -1173,7 +1169,7 @@ export function buildServer(env: Env): McpServer {
             description:
                 "Recalcula el precio de venta en España con anuncios comparables de Wallapop y AutoScout24.es (mismo modelo, combustible, carrocería y acabado; " +
                 "año, km y potencia parecidos), descuenta la negociación y actualiza el beneficio. Con id: ese coche, tarda unos 20 s y devuelve el resumen. " +
-                "Con todos=true: mete en la cola todos los coches activos (se procesan de uno en uno, ~1 por minuto) y activa el recálculo de cada noche; úsalo solo si el usuario lo pide. " +
+                "Con todos=true: mete en la cola todos los coches activos (se procesan de uno en uno). El recálculo nunca es automático: usa esta herramienta SOLO si el usuario lo pide expresamente. " +
                 "Si el usuario puso el precio a mano, no se cambia: queda una propuesta para que la revise en la app.",
             inputSchema: {
                 id: z.string().uuid().optional().describe("id del coche (lo devuelven guardar_coche y listar_coches)"),

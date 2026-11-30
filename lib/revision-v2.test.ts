@@ -54,10 +54,9 @@ describe("mobile.de · título y clasificación (script del PC)", () => {
         expect(mobileBlockAction(3)).toEqual({ accion: "abortar" })
         expect(MOBILE_BLOCK_WAIT_MS).toBe(5 * 60_000)
     })
-    it("ritmo 0,9–1,6 s entre anuncios (×2 tras un bloqueo)", () => {
-        expect(mobilePauseMs(1, 0)).toBe(900)
-        expect(mobilePauseMs(1, 1)).toBe(1600)
-        expect(mobilePauseMs(2, 0)).toBe(1800)
+    it("ritmo 1–2 s entre anuncios", () => {
+        expect(mobilePauseMs(1, 0)).toBe(1000)
+        expect(mobilePauseMs(1, 1)).toBe(2000)
     })
 })
 
@@ -176,5 +175,38 @@ describe("guardar_coche · valor de Hacienda pendiente", () => {
     it("con impuesto de Claude o con valor de Hacienda ya no está pendiente", () => {
         expect(isHaciendaPending(car({ valor_hacienda_origen: "pendiente", impuesto_matriculacion: 1200 }))).toBe(false)
         expect(isHaciendaPending(car({ valor_hacienda_origen: "pendiente", valor_hacienda: 50000 }))).toBe(false)
+    })
+})
+
+describe("tarjeta «Última revisión» y avisos", async () => {
+    const { lastRunByOrigin, planReview } = await import("./listing-check")
+    const { DEFAULT_IMPORT_COST_SETTINGS } = await import("./import-costs")
+    it("suma las tandas del último día de cada origen y marca el bloqueo de mobile.de", () => {
+        const base = { activos: 0, retirados: 0, cambios_precio: 0, errores: 0 }
+        const runs = lastRunByOrigin([
+            { ...base, fecha: "2026-11-29", origen: "worker", revisados: 9, completa: true, inicio: "2026-11-29T05:00:00Z" },
+            { ...base, fecha: "2026-11-30", origen: "worker", revisados: 15, activos: 14, retirados: 1, completa: false, inicio: "2026-11-30T05:00:00Z" },
+            { ...base, fecha: "2026-11-30", origen: "worker", revisados: 5, activos: 5, cambios_precio: 2, completa: true, inicio: "2026-11-30T05:01:00Z", fin: "2026-11-30T05:01:50Z" },
+            { ...base, fecha: "2026-11-30", origen: "local", revisados: 0, completa: false, detalle: { motivo: "mobile.de bloquea: HTTP 403", bloqueado: true } },
+        ])
+        expect(runs.find(r => r.origen === "worker")).toMatchObject({ fecha: "2026-11-30", revisados: 20, retirados: 1, cambios_precio: 2, completa: true, bloqueado: false, hora: "2026-11-30T05:01:50Z" })
+        expect(runs.find(r => r.origen === "local")).toMatchObject({ bloqueado: true, motivo: "mobile.de bloquea: HTTP 403" })
+    })
+    const car = (estado: string, extra = {}) => ({
+        id: "x", url: "https://www.autoscout24.de/angebote/x", marca: "BMW", modelo: "320d", anio: 2019, km: 90000, estado,
+        precio_alemania: 20000, precio_venta_estimado_espana: 27000, beneficio: 2000, anuncio_fallos_seguidos: 0, ...extra,
+    }) as never
+    it("avisa si un coche interesante o contactado baja de precio o desaparece", () => {
+        const baja = planReview(car("interesante"), { resultado: "activo", precio: 19000, http_status: 200, motivo: "ok" }, DEFAULT_IMPORT_COST_SETTINGS)
+        expect(baja.alerta?.titulo).toMatch(/Baja de precio/)
+        const fuera = planReview(car("contactado"), { resultado: "retirado", precio: null, http_status: 404, motivo: "HTTP 404" }, DEFAULT_IMPORT_COST_SETTINGS)
+        expect(fuera.alerta?.titulo).toMatch(/desaparecido/)
+        const vendido = planReview(car("contactado", { anuncio_fallos_seguidos: 1 }), { resultado: "retirado", precio: null, http_status: 404, motivo: "HTTP 404" }, DEFAULT_IMPORT_COST_SETTINGS)
+        expect(vendido.alerta?.titulo).toMatch(/Vendido/)
+    })
+    it("no avisa de coches nuevos, ni de subidas, ni si no cambia nada", () => {
+        expect(planReview(car("nuevo"), { resultado: "activo", precio: 19000, http_status: 200, motivo: "ok" }, DEFAULT_IMPORT_COST_SETTINGS).alerta).toBeNull()
+        expect(planReview(car("interesante"), { resultado: "activo", precio: 21000, http_status: 200, motivo: "ok" }, DEFAULT_IMPORT_COST_SETTINGS).alerta).toBeNull()
+        expect(planReview(car("interesante"), { resultado: "activo", precio: 20000, http_status: 200, motivo: "ok" }, DEFAULT_IMPORT_COST_SETTINGS).alerta).toBeNull()
     })
 })

@@ -308,7 +308,10 @@ export async function runQueueTick(client: SupabaseClient, env: Env): Promise<{ 
   return { lote, coche: await processItem(client, env, item) }
 }
 
-/** 02:00 de Madrid: todos los coches activos a la cola (IA por lotes) y limpieza de la caché de búsquedas */
+/**
+ * Antiguo recálculo nocturno: DESACTIVADO (el usuario quiere que el recálculo sea siempre manual). No lo llama nadie;
+ * se deja por si un día se vuelve a querer.
+ */
 export async function nightlyEnqueue(client: SupabaseClient): Promise<number> {
   await client.from("busquedas_cache").delete().lt("created_at", new Date(Date.now() - 2 * 86400_000).toISOString())
   // El recálculo nocturno no empieza hasta el primer «Recalcular todos» (lo decide el usuario)
@@ -339,13 +342,8 @@ async function rawSaleSettings(client: SupabaseClient): Promise<Record<string, u
   return data?.value && typeof data.value === "object" ? (data.value as Record<string, unknown>) : {}
 }
 
-/** «Recalcular todos» (app o MCP): todos los coches activos a la cola y, desde ese momento, también cada noche */
+/** «Recalcular todos» (app o MCP, siempre a petición del usuario): todos los coches activos a la cola */
 export async function startRecalcAll(client: SupabaseClient): Promise<{ lote: string; total: number }> {
-  const raw = await rawSaleSettings(client)
-  if (raw.nocturno !== true) {
-    const { error } = await client.from("company_settings").upsert({ key: SALE_SETTINGS_KEY, value: { ...DEFAULT_OPTIONS, ...raw, nocturno: true } }, { onConflict: "key" })
-    if (error) console.error("venta_espana:", error.message)
-  }
   const lote = crypto.randomUUID()
   return { lote, total: await enqueue(client, await activeCarIds(client), "todos", lote) }
 }

@@ -1,8 +1,9 @@
 # Revisión de mobile.de desde el PC de casa
 
-> **Estado (23/11/2026): no instalar todavía.** En la prueba desde la conexión de casa (Telefónica, sin VPN),
-> mobile.de devolvió 403 ya en la portada, tanto con Chromium como con Google Chrome manejados por Playwright: bloquea
-> el navegador automatizado, no la IP. No se usan trucos para ocultar la automatización. Mientras tanto, los anuncios
+> **Estado (30/11/2026): no instalar todavía.** Probado otra vez desde casa con 10 anuncios: la petición normal da
+> **403**, y Google Chrome manejado por Playwright pasa unos segundos en la página de comprobación de mobile.de y acaba en
+> **«Zugriff verweigert / Access denied»** (su protección anti-bots). El script se para al primer bloqueo, como debe: no
+> se usan trucos para ocultar la automatización ni para saltar el bloqueo. Mientras tanto, los anuncios
 > de mobile.de se revisan con Claude en Chrome: `revisar_anuncios_pendientes` + `marcar_anuncio`. El script y los
 > endpoints quedan listos por si mobile.de deja de bloquear o hay acceso oficial (la Search-API de mobile.de para
 > concesionarios).
@@ -15,7 +16,7 @@ mobile.de de «Guardados por Claude» los revisa este script en tu PC con Window
 - si **cambia el precio** (baja o sube), la app recalcula el coste y el beneficio, y guarda el precio inicial en
   «precio original».
 
-El resto de portales (AutoScout24…) los sigue revisando el servidor entre las 06:00 y las 06:55.
+El resto de portales (AutoScout24…) los revisa el servidor cada día de 06:00 a 06:59 (15 coches por minuto).
 
 ## Instalación (una sola vez)
 
@@ -32,7 +33,7 @@ El resto de portales (AutoScout24…) los sigue revisando el servidor entre las 
    powershell -ExecutionPolicy Bypass -File tools\revision-mobile\instalar-tarea.ps1
    ```
    Esto crea la tarea «NorDrive - revision mobile.de» con tres disparadores:
-   - cada día a las **06:00**, con «Activar el equipo para ejecutar esta tarea»;
+   - cada día a las **08:00**, con «Activar el equipo para ejecutar esta tarea»;
    - **al iniciar sesión**;
    - **al iniciar el sistema**, 2 minutos después para esperar a la red.
 
@@ -41,7 +42,7 @@ El resto de portales (AutoScout24…) los sigue revisando el servidor entre las 
 
 ## Lo importante
 
-- **Deja el PC en SUSPENSIÓN, no apagado.** Desde la suspensión, Windows lo despierta a las 06:00. Si está apagado,
+- **Deja el PC en SUSPENSIÓN, no apagado.** Desde la suspensión, Windows lo despierta a las 08:00. Si está apagado,
   la revisión se hace en cuanto lo enciendas e inicies sesión.
 - **Sin VPN.** Con VPN, mobile.de bloquea. Antes de empezar, el script mira:
   - si hay un adaptador de VPN activo (NordVPN, WireGuard, OpenVPN…);
@@ -51,13 +52,17 @@ El resto de portales (AutoScout24…) los sigue revisando el servidor entre las 
   Windows y lo apunta en el log.
 - **Una sola revisión al día.** El script guarda la fecha de la última revisión completada, en `estado.json` y en la
   tabla `revisiones`. Si ya se hizo hoy, sale sin hacer nada. Así da igual cuántas veces salte la tarea.
-- **Si mobile.de bloquea a mitad de la revisión** (403 o captcha):
-  - no marca nada;
-  - espera 5 minutos y sigue más despacio;
-  - al tercer bloqueo seguido, para y avisa.
-
-  Si ya bloquea la **primera** consulta, no sigue: casi seguro hay una VPN.
-- **Ritmo:** de 0,9 a 1,6 segundos entre anuncios, unos 2,5 minutos para 90 coches.
+- **Cómo pide cada anuncio:** primero con una petición normal. Si la primera da 403, prueba **una sola vez** con tu
+  Google Chrome (perfil propio en `perfil`). Lee el título: «für XX.XXX €» = activo con ese precio; «nicht verfügbar»
+  o 404 = retirado.
+- **Si mobile.de bloquea** (403, 429, captcha o la página «Zugriff verweigert»), **para en el acto**, sin reintentar:
+  - lo ya comprobado se guarda; el resto queda pendiente;
+  - la app muestra «Revisión de mobile.de bloqueada hoy» en la tarjeta «Última revisión» y te llega un aviso al móvil;
+  - ese día no se vuelve a intentar.
+- **Nunca el mismo anuncio dos veces el mismo día** (ni los que ya miró Claude con Chrome).
+- **Ritmo:** de 1 a 2 segundos entre anuncios, unos 2,5 minutos para 90 coches.
+- **Registro:** cada pasada queda en `logs\AAAA-MM-DD.log` y en la tabla `revisiones` (revisados, activos, retirados,
+  cambios de precio y errores).
 - **Volver a suspender:** con `SUSPENDER_AL_TERMINAR=1` en `.env`, el PC se vuelve a suspender al terminar, pero solo
   si nadie lo está usando (más de 5 minutos sin tocar el teclado ni el ratón).
 

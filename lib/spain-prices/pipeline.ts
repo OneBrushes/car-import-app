@@ -49,6 +49,7 @@ export interface PipelineResult {
 
 const MAX_WALLAPOP_PAGES = 2
 const MAX_AS24_PAGES = 2
+const AI_PARALLEL = 5
 
 export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: EstimateOptions = DEFAULT_OPTIONS): Promise<PipelineResult> {
   const avisos: string[] = []
@@ -138,8 +139,8 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
   // 4) Clasificar cada anuncio: reglas; IA solo para los que podrían servir y no dicen el acabado
   const unique = [...new Map(listings.map(l => [`${l.fuente}:${l.anuncio_id}`, l])).values()]
   if (deps.prefetchAI && deps.classifyAI) await deps.prefetchAI(unique.map(l => `${l.fuente}:${l.anuncio_id}`))
-  const comparables: Comparable[] = []
-  for (const l of unique) {
+  // Hasta AI_PARALLEL consultas a la IA a la vez (las de los portales siguen de una en una, arriba)
+  const classifyOne = async (l: SpainListing): Promise<Comparable> => {
     const head = [l.titulo, l.version].filter(Boolean).join(" ")
     let c = classifyText(head)
     const full = classifyText(`${head} ${l.descripcion ?? ""}`)
@@ -163,8 +164,16 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
         else c = mergeClassification({ ...c, carroceria }, ai.answer, ai.model)
       }
     }
-    comparables.push({ ...l, carroceria: carroceria ?? c.carroceria, acabado: c.acabado, accidentado: c.accidentado, renting: c.renting, cv: l.cv ?? c.cv, clasificacion_fuente: c.fuente, otro_modelo, combustible, mhev })
+    return { ...l, carroceria: carroceria ?? c.carroceria, acabado: c.acabado, accidentado: c.accidentado, renting: c.renting, cv: l.cv ?? c.cv, clasificacion_fuente: c.fuente, otro_modelo, combustible, mhev }
   }
+  const comparables: Comparable[] = new Array(unique.length)
+  let next = 0
+  await Promise.all(Array.from({ length: Math.min(AI_PARALLEL, unique.length) }, async () => {
+    while (next < unique.length) {
+      const i = next++
+      comparables[i] = await classifyOne(unique[i])
+    }
+  }))
   if (aiFailed && deps.classifyAI) avisos.push("La IA no ha respondido: se ha clasificado solo con reglas de texto")
 
   const result = estimate(target, comparables, { ...opts, sinIA: aiFailed })

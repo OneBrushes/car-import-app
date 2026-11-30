@@ -10,11 +10,11 @@
 import { AuthorizationError, CimdFetchError, OAuthProvider, type ConsentDescription } from "@cloudflare/workers-oauth-provider"
 import { handleMcp, refreshCarPhotos } from "./mcp"
 import { CARS_TABLE, costSettings, db, logCall, ownerId } from "./db"
-import { reviewCars, runDailyBatch, saveReviews, saveSummary, reviewableCars, SUMMARY_TABLE } from "./revision"
+import { notifyAlerts, reviewCars, runDailyBatch, saveReviews, saveSummary, reviewableCars, SUMMARY_TABLE } from "./revision"
 import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewedToday, type CarRow } from "../../../lib/listing-check"
 import type { Env } from "./env"
 import { webApi } from "./web"
-import { nightlyEnqueue, startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, setSalePrice } from "./venta"
+import { startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, setSalePrice } from "./venta"
 import { PUSH_TABLE, deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
 
 const SCOPE = "coches"
@@ -55,16 +55,23 @@ export default {
         return getProvider(env).fetch(request, env, ctx)
     },
 
-    // Revisión diaria de anuncios: el cron salta cada 5 min de 04:00 a 05:59 UTC y solo trabaja a las 6 de Madrid
-    // (06:00–06:55, en invierno y en verano). Cada ejecución revisa la siguiente tanda de coches pendientes de hoy (sin mobile.de).
+    // Cron de cada minuto. De 06:00 a 06:59 de Madrid (invierno y verano): revisión diaria de anuncios, la siguiente tanda de
+    // coches pendientes de hoy (sin mobile.de). El resto del tiempo, o si ya está todo revisado: cola del precio de venta en España.
     async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
-        if (controller.cron === "* * * * *") { ctx.waitUntil(saleQueueTick(env, new Date(controller.scheduledTime))); return }
-        if (madridHour(new Date(controller.scheduledTime)) !== 6) return
+        const now = new Date(controller.scheduledTime)
         ctx.waitUntil((async () => {
+            if (madridHour(now) === 6 && await dailyReviewTick(env, now)) return
+            await saleQueueTick(env, now)
+        })())
+    },
+} satisfies ExportedHandler<Env>
+
+/** Una tanda de la revisión diaria. true = ha revisado algo (esta ejecución ya no hace nada más) */
+async function dailyReviewTick(env: Env, now: Date): Promise<boolean> {
             const client = db(env)
             try {
-                const { revisados, quedan, results } = await runDailyBatch(client, await costSettings(client))
-                if (!revisados) return
+                const { revisados, quedan, results } = await runDailyBatch(client, await costSettings(client), env)
+                if (!revisados) return false
                 const count = (r: string) => results.filter(x => x.resultado === r).length
                 const vendidos = results.filter(x => x.patch.estado === "retirado").length
                 const precios = results.filter(x => "precio_alemania" in x.patch).length
@@ -74,17 +81,17 @@ export default {
                 })
                 // Última tanda del día: un solo aviso al móvil con todo lo que ha cambiado (si ha cambiado algo)
                 if (quedan <= 0) {
-                    const fecha = madridDate(new Date(controller.scheduledTime))
+                    const fecha = madridDate(now)
                     const { data } = await client.from(SUMMARY_TABLE).select("fecha, revisados, cambios_precio, detalle").eq("fecha", fecha).eq("origen", "worker")
                     const notice = dailyReviewNotice(data ?? [], fecha)
                     if (notice) await notifyOwner(client, env, notice)
                 }
+                return true
             } catch (e) {
                 await logCall(client, { herramienta: "revision_diaria", ok: false, error: e instanceof Error ? e.message : String(e) })
+                return true
             }
-        })())
-    },
-} satisfies ExportedHandler<Env>
+}
 
 // --- Pantalla de autorización ---------------------------------------------------------------------------------------
 
@@ -220,6 +227,13 @@ async function ventaApi(request: Request, env: Env, path: string): Promise<Respo
                 await logCall(client, { herramienta: "recalcular_todos (app)", ok: true, resumen: `${total} coche(s) en cola` })
                 return json({ lote, total })
             }
+            case "/api/venta/siguiente": {
+                // La app abierta va procesando la cola además del cron (un coche por llamada, ~20 s)
+                const { coche } = await runQueueTick(client, env)
+                const { count } = await client.from("recalculos_cola").select("id", { count: "exact", head: true }).eq("estado", "pendiente")
+                if (coche && !coche.esperandoIa) await logCall(client, { herramienta: "recalcular_venta (app)", ok: coche.ok, resumen: coche.resumen, error: coche.ok ? undefined : coche.resumen })
+                return json({ procesado: coche?.resumen ?? null, quedan: count ?? 0 })
+            }
             case "/api/venta/cancelar": {
                 if (!body.lote) return json({ error: "Falta el lote" }, 400)
                 const { data } = await client.from("recalculos_cola").delete().eq("lote", body.lote).eq("estado", "pendiente").select("id")
@@ -242,14 +256,10 @@ async function ventaApi(request: Request, env: Env, path: string): Promise<Respo
     }
 }
 
-/** Cron de cada minuto: 02:00 de Madrid → coches activos a la cola; siempre → lotes de IA y el siguiente coche */
-async function saleQueueTick(env: Env, now: Date) {
+/** Cron de cada minuto: el siguiente coche de la cola (solo hay coches si los has mandado tú: botón o «Recalcular todos») */
+async function saleQueueTick(env: Env, _now: Date) {
     const client = db(env)
     try {
-        if (madridHour(now) === 2 && madridMinute(now) === 0) {
-            const n = await nightlyEnqueue(client)
-            await logCall(client, { herramienta: "recalculo_nocturno", ok: true, resumen: `${n} coche(s) en cola` })
-        }
         const { lote, coche } = await runQueueTick(client, env)
         if (lote) await logCall(client, { herramienta: "lote_ia", ok: !lote.startsWith("Error"), resumen: lote })
         if (coche && !coche.esperandoIa) await logCall(client, { herramienta: "recalcular_venta (cola)", ok: coche.ok, resumen: coche.resumen, error: coche.ok ? undefined : coche.resumen })
@@ -258,7 +268,6 @@ async function saleQueueTick(env: Env, now: Date) {
     }
 }
 
-const madridMinute = (d: Date) => Number(new Intl.DateTimeFormat("es-ES", { timeZone: "Europe/Madrid", minute: "2-digit" }).format(d))
 
 /** La sesión de Supabase de la app ("Authorization: Bearer …") tiene que ser la de la cuenta dueña (mcp_config) */
 async function ownerFromRequest(request: Request, env: Env, client: ReturnType<typeof db>): Promise<{ userId: string } | { error: string; status: number }> {
@@ -445,6 +454,7 @@ async function localReviewApi(request: Request, env: Env, path: string): Promise
                 motivo: `PC de casa (mobile.de)${r.motivo ? `: ${r.motivo}` : ""}`,
             }, settings, now, "local"))
             await saveReviews(client, reviews)
+            await notifyAlerts(client, env, reviews)
             return json({ guardados: reviews.length, desconocidos: items.filter(r => !byId.has(r.id)).map(r => r.id), cambios: reviews.map(r => ({ id: r.id, nombre: r.nombre, cambios: r.cambios })) })
         }
         if (path === "/api/anuncios/fin" && request.method === "POST") {
@@ -462,6 +472,14 @@ async function localReviewApi(request: Request, env: Env, path: string): Promise
                 resumen: `PC de casa: ${row.revisados} revisados · ${row.activos} activos · ${row.retirados} retirados · ${row.cambios_precio} cambios de precio · ${row.errores} errores${row.completa ? "" : " · INCOMPLETA"}`,
                 error: row.completa ? undefined : String(row.detalle.motivo ?? "revisión incompleta"),
             })
+            // mobile.de ha bloqueado: aviso en la app (tarjeta «Última revisión») y al móvil; los anuncios quedan pendientes
+            if (row.detalle.bloqueado === true) {
+                await notifyOwner(client, env, {
+                    title: "Revisión de mobile.de bloqueada hoy",
+                    body: `mobile.de ha bloqueado la revisión desde el PC (${String(row.detalle.motivo ?? "bloqueo")}). ${row.revisados} revisados; el resto quedan pendientes.`,
+                    url: "/?tab=claude", tag: "mobile-bloqueada",
+                })
+            }
             return json({ ok: true })
         }
         return text("No encontrado", 404)

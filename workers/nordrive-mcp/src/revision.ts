@@ -12,6 +12,8 @@ import {
 } from "../../../lib/listing-check"
 import type { ImportCostSettings } from "../../../lib/import-costs"
 import { CARS_TABLE } from "./db"
+import type { Env } from "./env"
+import { notifyOwner } from "./push"
 
 export const REVIEWS_TABLE = "revisiones_anuncios"
 /** Coches por ejecución: 1 petición al portal cada uno (+1 si redirige). Con 15 caben de sobra en las 50 peticiones del plan gratuito, incluso guardando coche a coche si falta el SQL de aplicar_revisiones_anuncios */
@@ -36,7 +38,8 @@ const BROWSER_HEADERS: Record<string, string> = {
 }
 
 export const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
-export const politePause = () => sleep(3000 + Math.random() * 2000)
+/** 1,5–2,5 s entre anuncios: 15 coches caben en ~45 s, antes de que salte el cron del minuto siguiente */
+export const politePause = () => sleep(1500 + Math.random() * 1000)
 
 /** Pide la ficha siguiendo las redirecciones a mano (para ver si manda al buscador) */
 export async function fetchListing(url: string): Promise<ListingFetch> {
@@ -96,6 +99,24 @@ export async function saveReviews(client: SupabaseClient, reviews: AppliedReview
     if (error) throw new Error(`Historial: ${error.message}`)
 }
 
+/**
+ * Avisos al móvil al momento: coches «interesante» o «contactado» cuyo anuncio desaparece o baja de precio.
+ * Uno por coche; si son más de 4 a la vez, un solo aviso con todos.
+ */
+export async function notifyAlerts(client: SupabaseClient, env: Env, reviews: Pick<AppliedReview, "id" | "alerta">[]) {
+    const alerts = reviews.filter(r => r.alerta)
+    if (!alerts.length) return
+    if (alerts.length > 4) {
+        await notifyOwner(client, env, {
+            title: `${alerts.length} coches que sigues han cambiado`,
+            body: alerts.slice(0, 6).map(a => a.alerta!.titulo).join("\n"),
+            url: "/?tab=claude", tag: "alertas-revision",
+        })
+        return
+    }
+    for (const a of alerts) await notifyOwner(client, env, { title: a.alerta!.titulo, body: a.alerta!.texto, url: "/?tab=claude", tag: `alerta-${a.id}` })
+}
+
 /** Cuenta lo que ha pasado en una tanda (para la tabla revisiones y los registros) */
 export function summarizeReviews(results: Pick<AppliedReview, "resultado" | "patch">[]) {
     return {
@@ -145,7 +166,7 @@ export type ReviewResult = AppliedReview & { diagnostico: Record<string, unknown
  */
 export async function reviewCars(
     client: SupabaseClient, cars: CarRow[], settings: ImportCostSettings,
-    opts: { simular: boolean; origen?: string; maxFetches?: number },
+    opts: { simular: boolean; origen?: string; maxFetches?: number; env?: Env },
 ): Promise<ReviewResult[]> {
     const results: ReviewResult[] = []
     let fetches = 0
@@ -164,17 +185,20 @@ export async function reviewCars(
             },
         })
     }
-    if (!opts.simular) await saveReviews(client, results)
+    if (!opts.simular) {
+        await saveReviews(client, results)
+        if (opts.env) await notifyAlerts(client, opts.env, results)
+    }
     return results
 }
 
 /** Una ejecución del cron: la siguiente tanda de hoy (sin mobile.de), por prioridad */
-export async function runDailyBatch(client: SupabaseClient, settings: ImportCostSettings, now = new Date()) {
+export async function runDailyBatch(client: SupabaseClient, settings: ImportCostSettings, env: Env, now = new Date()) {
     const all = await reviewableCars(client)
     const pending = nextWorkerBatch(all, Infinity, now)
     if (!pending.length) return { revisados: 0, quedan: 0, results: [] as ReviewResult[] }
     // Las pausas de 3–5 s no gastan CPU; 15 coches son ~1 min de reloj
-    const results = await reviewCars(client, pending.slice(0, RUN_BATCH), settings, { simular: false, origen: "cron", maxFetches: RUN_BATCH })
+    const results = await reviewCars(client, pending.slice(0, RUN_BATCH), settings, { simular: false, origen: "cron", maxFetches: RUN_BATCH, env })
     const quedan = pending.length - results.length
     const resumen = summarizeReviews(results)
     await saveSummary(client, {

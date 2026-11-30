@@ -2,13 +2,13 @@
 # Revisa una vez al día los anuncios de mobile.de desde la conexión de casa (tools/revision-mobile/revisar.ts).
 #
 #   powershell -ExecutionPolicy Bypass -File tools\revision-mobile\instalar-tarea.ps1
-#   powershell -ExecutionPolicy Bypass -File tools\revision-mobile\instalar-tarea.ps1 -Hora 06:00
+#   powershell -ExecutionPolicy Bypass -File tools\revision-mobile\instalar-tarea.ps1 -Hora 08:00
 #   powershell -ExecutionPolicy Bypass -File tools\revision-mobile\instalar-tarea.ps1 -Quitar
 #
-# Disparadores: cada día a las 06:00 (despierta el PC de la suspensión), al iniciar sesión y al iniciar el sistema
-# (2 min de retraso para esperar la red). Si se omitió la de las 06:00, se lanza en cuanto se pueda.
+# Disparadores: cada día a las 08:00 (despierta el PC de la suspensión), al iniciar sesión y al iniciar el sistema
+# (2 min de retraso para esperar la red). Si se omitió la de las 08:00, se lanza en cuanto se pueda.
 # El script sale sin hacer nada si la revisión de hoy ya está hecha: se hace UNA vez al día, sea cual sea el disparador.
-param([switch]$Quitar, [string]$Hora = "06:00")
+param([switch]$Quitar, [string]$Hora = "08:00")
 
 $nombre = "NorDrive - revision mobile.de"
 if ($Quitar) {
