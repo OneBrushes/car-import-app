@@ -230,3 +230,19 @@ describe("microhíbridos", () => {
     expect(r.decisiones.get("wallapop:1")?.motivo).toMatch(/mild hybrid/)
   })
 })
+
+describe("IA: solo Haiku", () => {
+  it("aunque Haiku dude (seguridad baja) no se llama a Sonnet", async () => {
+    const { classifyWithAI, HAIKU } = await import("./ai")
+    const calls: string[] = []
+    const answer = { carroceria: "familiar", acabado: "AMG Line", traccion: null, cambio: null, accidentado: false, seguridad: "baja" }
+    const fake = {
+      messages: { create: async (p: { model: string }) => { calls.push(p.model); return { content: [{ type: "text", text: JSON.stringify(answer) }], stop_reason: "end_turn", usage: { input_tokens: 100, output_tokens: 20 } } } },
+      beta: { messages: { create: async (p: { model: string }) => { calls.push(p.model); throw new Error("no debería llamarse") } } },
+    }
+    const r = await classifyWithAI(fake as never, "prompt")
+    expect(calls).toEqual([HAIKU])
+    expect(r.model).toBe("haiku")
+    expect(r.usage.every(u => u.model === HAIKU)).toBe(true)
+  })
+})

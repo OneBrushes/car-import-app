@@ -87,19 +87,8 @@ export async function classifyWithAI(client: Anthropic, prompt: string): Promise
   const usage: AiUsage[] = []
   const haiku = await client.messages.create(classifyParams(HAIKU, prompt))
   usage.push({ model: HAIKU, input_tokens: haiku.usage.input_tokens, output_tokens: haiku.usage.output_tokens, batch: false })
-  const first = parseAnswer(haiku)
-  if (first && first.seguridad !== "baja") return { answer: first, model: "haiku", usage }
-  // Si el anuncio no dice el acabado, ningún modelo lo va a adivinar: no se paga Sonnet para nada
-  if (first && /^(desconocid|no se sabe|unknown)/i.test(String(first.acabado ?? "desconocido"))) return { answer: first, model: "haiku", usage }
-  // Nivel 3: Sonnet, con el respaldo automático de la API por si rechazara la petición
-  const sonnet = await client.beta.messages.create({
-    ...classifyParams(SONNET, prompt),
-    betas: ["server-side-fallback-2026-07-01"],
-    fallbacks: "default",
-  } as Anthropic.Beta.MessageCreateParamsNonStreaming)
-  usage.push({ model: SONNET, input_tokens: sonnet.usage.input_tokens, output_tokens: sonnet.usage.output_tokens, batch: false })
-  const second = parseAnswer(sonnet as unknown as Anthropic.Message)
-  return { answer: second ?? first, model: second ? "sonnet" : "haiku", usage }
+  // Solo Haiku (el usuario no quiere Sonnet): aunque dude, se queda su respuesta; si no sabe el acabado, cuenta como «sin indicar»
+  return { answer: parseAnswer(haiku), model: "haiku", usage }
 }
 
 /** Cliente de la API (el Worker lo crea aquí para usar una sola copia del SDK) */

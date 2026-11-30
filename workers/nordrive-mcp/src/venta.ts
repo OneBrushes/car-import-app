@@ -278,11 +278,7 @@ export async function handleAiBatches(client: SupabaseClient, env: Env): Promise
       usage.push({ model: open.ronda === "sonnet" ? SONNET : HAIKU, input_tokens: msg.usage.input_tokens, output_tokens: msg.usage.output_tokens, batch: true })
       const answer = parseAnswer(msg)
       ok++
-      // Misma regla que en directo: a Sonnet solo si Haiku duda pero propone un acabado concreto
-      if (open.ronda === "haiku" && answer?.seguridad === "baja" && !/^(desconocid|no se sabe|unknown)/i.test(String(answer.acabado ?? "desconocido"))) {
-        toSonnet.push(clave)
-        continue
-      }
+      // Solo Haiku: nunca se pasa a Sonnet
       cache.push({ clave, modelo: open.ronda, respuesta: answer })
     }
     if (cache.length) await client.from("clasificaciones_cache").upsert(cache)
@@ -301,10 +297,10 @@ export async function handleAiBatches(client: SupabaseClient, env: Env): Promise
   if (firstPass) return null
   const { data: pend } = await client.from("ia_pendientes").select("clave, prompt, modelo").is("lote_id", null).limit(5000)
   if (pend?.length) {
-    const ronda = pend.some(p => p.modelo === "haiku") ? "haiku" : "sonnet"
-    const items = pend.filter(p => p.modelo === ronda)
+    const ronda = "haiku"
+    const items = pend
     const batch = await ai.messages.batches.create({
-      requests: items.map((p, i) => ({ custom_id: `c${i}`, params: classifyParams(ronda === "sonnet" ? SONNET : HAIKU, p.prompt) })),
+      requests: items.map((p, i) => ({ custom_id: `c${i}`, params: classifyParams(HAIKU, p.prompt) })),
     })
     await client.from("ia_lotes").insert({ id: batch.id, ronda, peticiones: items.length, claves: items.map(p => p.clave) })
     const keys = items.map(p => p.clave)
