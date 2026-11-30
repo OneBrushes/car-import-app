@@ -5,7 +5,7 @@ import { classifyPrompt } from "./ai"
 import { classifyFuel, classifyText, isMhev, listingFuel, mergeClassification, modelMatcher, type Classification, type BodyType } from "./classify"
 import { estimate, DEFAULT_OPTIONS, type Comparable, type EstimateOptions, type EstimateResult, type Target } from "./estimate"
 import {
-  WALLAPOP_HEADERS, as24ModelSlugs, as24Url, parseAs24, parseWallapop, wallapopKeywords, wallapopUrl, type CarQuery, type SpainListing,
+  WALLAPOP_HEADERS, as24ModelSlugs, as24Url, cochesNetPaths, cochesNetUrl, parseAs24, parseCochesNet, parseWallapop, wallapopKeywords, wallapopUrl, type CarQuery, type SpainListing,
 } from "./sources"
 
 export interface CarInput {
@@ -34,6 +34,10 @@ export interface PipelineDeps {
   }
   /** Carga de una vez las clasificaciones de IA ya guardadas de estos anuncios (una sola consulta) */
   prefetchAI?: (keys: string[]) => Promise<void>
+  /**
+   * coches.net: solo si se pasa (botón de un coche). Una página como mucho; si bloquea, markBlocked() y fuera el resto del día.
+   */
+  cochesNet?: { blocked: () => Promise<boolean>; markBlocked: () => Promise<void> }
 }
 
 /** Una página de resultados ya leída: lo que se guarda en la caché */
@@ -97,7 +101,7 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
   }
   if (!target.carroceria) avisos.push("No se ha podido saber la carrocería del coche: indícala a mano")
 
-  const q: CarQuery = { marca: car.marca ?? "", modelo: car.modelo ?? "", version: car.version, anio: car.anio, carroceria: target.carroceria, cv: target.cv }
+  const q: CarQuery = { marca: car.marca ?? "", modelo: car.modelo ?? "", version: car.version, anio: car.anio, carroceria: target.carroceria, cv: target.cv, km: car.km }
   const sameModel = modelMatcher(q.marca, q.modelo, q.version)
 
   // 2) Wallapop
@@ -135,6 +139,33 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
     break
   }
   if (!as24Found) avisos.push("AutoScout24: no se ha encontrado el modelo")
+
+  // 3 bis) coches.net: solo con el botón de un coche, una página (35 anuncios, año ±2). Si bloquea, se deja fuera hoy
+  if (deps.cochesNet) {
+    if (await deps.cochesNet.blocked()) avisos.push("coches.net bloqueó una consulta hoy: se deja fuera hasta mañana")
+    else {
+      let cnFound = false
+      for (const path of cochesNetPaths(q)) {
+        const res = await getPage(cochesNetUrl(path, q), { Accept: "text/html" }, text => {
+          const c = parseCochesNet(text)
+          return c && { listings: c.modeloReconocido ? c.listings : [], next: null, pages: c.modeloReconocido ? 1 : 0 }
+        })
+        if (res.status === 403 || res.status === 429 || (res.status === 200 && !res.page)) {
+          avisos.push("coches.net ha bloqueado la consulta: se deja fuera hasta mañana")
+          await deps.cochesNet.markBlocked()
+          break
+        }
+        if (res.status === 404) continue
+        if (res.status !== 200 || !res.page) { avisos.push(`coches.net respondió ${res.status || "sin conexión"}`); break }
+        if (!res.page.pages) continue // no ha reconocido el modelo de la URL: siguiente ruta
+        cnFound = true
+        listings.push(...res.page.listings)
+        log(`coches.net ${path}: ${res.page.listings.length}${res.cached ? " (caché)" : ""}`)
+        break
+      }
+      if (!cnFound && !avisos.some(a => a.startsWith("coches.net"))) avisos.push("coches.net: no se ha encontrado el modelo")
+    }
+  }
 
   // 4) Clasificar cada anuncio: reglas; IA solo para los que podrían servir y no dicen el acabado
   const unique = [...new Map(listings.map(l => [`${l.fuente}:${l.anuncio_id}`, l])).values()]

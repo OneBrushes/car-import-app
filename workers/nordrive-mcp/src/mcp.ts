@@ -1167,7 +1167,7 @@ export function buildServer(env: Env): McpServer {
         {
             title: "Recalcular precio de venta en España",
             description:
-                "Recalcula el precio de venta en España con anuncios comparables de Wallapop y AutoScout24.es (mismo modelo, combustible, carrocería y acabado; " +
+                "Recalcula el precio de venta en España con anuncios comparables de Wallapop y AutoScout24.es, y coches.net cuando es un solo coche (mismo modelo, combustible, carrocería y acabado; " +
                 "año, km y potencia parecidos), descuenta la negociación y actualiza el beneficio. Con id: ese coche, tarda unos 20 s y devuelve el resumen. " +
                 "Con todos=true: mete en la cola todos los coches activos (se procesan de uno en uno). El recálculo nunca es automático: usa esta herramienta SOLO si el usuario lo pide expresamente. " +
                 "Si el usuario puso el precio a mano, no se cambia: queda una propuesta para que la revise en la app.",

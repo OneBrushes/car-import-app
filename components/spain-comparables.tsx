@@ -254,7 +254,7 @@ function ComparableList({ rows, rejected }: { rows: ComparableRow[]; rejected?: 
             </a>
             <p className="tabular text-muted-foreground">
               {[r.anio, r.km != null ? `${r.km.toLocaleString("es-ES")} km` : null, r.cv ? `${r.cv} CV` : null, r.acabado ?? "acabado sin indicar",
-                r.dias_publicado != null ? `${r.dias_publicado} d` : null, r.fuente === "autoscout24" ? "AutoScout24" : "Wallapop"].filter(Boolean).join(" · ")}
+                r.dias_publicado != null ? `${r.dias_publicado} d` : null, r.fuente === "autoscout24" ? "AutoScout24" : r.fuente === "cochesnet" ? "coches.net" : "Wallapop"].filter(Boolean).join(" · ")}
               {r.peso != null && r.peso < 1 && r.peso > 0 && " · pesa la mitad"}
             </p>
             {rejected && r.motivo && <p className="text-destructive/80">{r.motivo}</p>}

@@ -34,6 +34,9 @@ export interface SalePricePlan {
 
 const eur = (n: number | null | undefined) => (n == null ? "—" : `${Math.round(n).toLocaleString("es-ES")} €`)
 
+/** Columnas enteras: algunos anuncios traen decimales raros (p. ej. «1.4» en la potencia) */
+const int = (n: number | null | undefined) => (n == null || !Number.isFinite(n) ? null : Math.round(n))
+
 /** Máximo de comparables guardados por coche (todos los usados + los descartados más parecidos) */
 const MAX_ROWS = 120
 
@@ -106,8 +109,8 @@ export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: Impor
     const d = res.decisiones.get(key(c))
     return {
       coche_id: car.id, fuente: c.fuente, anuncio_id: c.anuncio_id, url: c.url, titulo: c.titulo?.slice(0, 200) ?? null,
-      version: c.version?.slice(0, 200) ?? null, precio: c.precio, anio: c.anio, km: c.km, cv: c.cv,
-      carroceria: c.carroceria, acabado: c.acabado, combustible: c.combustible ?? null, dias_publicado: c.dias_publicado,
+      version: c.version?.slice(0, 200) ?? null, precio: c.precio, anio: int(c.anio), km: int(c.km), cv: int(c.cv),
+      carroceria: c.carroceria, acabado: c.acabado, combustible: c.combustible ?? null, dias_publicado: int(c.dias_publicado),
       clasificacion: c.clasificacion_fuente, usado: !!d?.usado, peso: d?.peso ?? null, motivo: d?.motivo ?? null,
     }
   })

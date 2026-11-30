@@ -1,9 +1,10 @@
-// Fuentes de anuncios en España: Wallapop (API de su web) y AutoScout24.es (JSON __NEXT_DATA__ de la página de resultados).
+// Fuentes de anuncios en España: Wallapop (API de su web), AutoScout24.es (JSON __NEXT_DATA__ de la página de resultados)
+// y coches.net (JSON de la página de resultados; solo con el botón de un coche, porque bloquea si se le pide mucho).
 // Aquí solo se construyen las URLs y se leen las respuestas (funciones puras, con tests). Las peticiones las hace quien
 // llama, con ritmo de ~1 por segundo y caché de 24 h.
 import type { BodyType } from "./classify"
 
-export type SourceName = "wallapop" | "autoscout24"
+export type SourceName = "wallapop" | "autoscout24" | "cochesnet"
 
 /** Anuncio español normalizado */
 export interface SpainListing {
@@ -33,7 +34,12 @@ export interface CarQuery {
   carroceria: BodyType | null
   /** Potencia del coche: AutoScout24 filtra por kW (±8 kW ≈ ±10 CV) */
   cv?: number | null
+  /** Kilómetros del coche (coches.net filtra por km) */
+  km?: number | null
 }
+
+/** Carrocería de coches.net (bodyTypeId). El 1 mezcla berlinas y compactos y el 6 SUV normales y coupé: ahí decide el texto */
+const CN_BODY: Record<number, BodyType> = { 2: "coupe", 3: "cabrio", 4: "familiar" }
 
 const slug = (s: string) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
 
@@ -165,4 +171,66 @@ export function parseAs24(html: string, bodyFilter: BodyType | null): { listings
     })
   }
   return { listings, pages: Number(pp.numberOfPages) || 1 }
+}
+
+// --- coches.net ---------------------------------------------------------------------------------------------------------
+// La página de resultados trae los anuncios en window.__staticRouterHydrationData (JSON dentro de JSON.parse("…")).
+// URL: /<marca>/<modelo>/segunda-mano/?MinYear=…&MaxYear=… (marca con guion como «mercedes-benz», resto con «_»: «alfa_romeo»,
+// «clase_c», «q3_sportback»). coches.net bloquea si se le piden muchas páginas: solo se usa con el botón de un coche (1 página).
+
+const cnSlug = (s: string) => s.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim().replace(/[^a-z0-9-]+/g, "_").replace(/^_+|_+$/g, "")
+
+/** Rutas de búsqueda candidatas (la primera que coches.net reconozca como modelo) */
+export function cochesNetPaths(q: CarQuery): string[] {
+  const make = cnSlug(/^mercedes$/i.test(q.marca) ? "Mercedes-Benz" : q.marca)
+  const out: string[] = []
+  const model = q.modelo.trim()
+  // SUV coupé: «Q3 Sportback», «GLC Coupé», «X4»… el modelo propio primero
+  if (q.carroceria === "suv_coupe" && !/sportback|coup/i.test(model)) out.push(`${make}/${cnSlug(`${model} sportback`)}`, `${make}/${cnSlug(`${model} coupe`)}`)
+  out.push(`${make}/${cnSlug(model)}`)
+  const sinCarroceria = model.replace(/\b(estate|avant|touring|variant|kombi|sedan|berlina|cabrio|cabriolet)\b/gi, "").trim()
+  if (sinCarroceria && sinCarroceria !== model) out.push(`${make}/${cnSlug(sinCarroceria)}`)
+  return [...new Set(out)].slice(0, 3)
+}
+
+export function cochesNetUrl(path: string, q: CarQuery): string {
+  const p = new URLSearchParams()
+  if (q.anio) { p.set("MinYear", String(q.anio - 2)); p.set("MaxYear", String(q.anio + 2)) }
+  // km ±50.000 (coches.net no filtra por potencia, carrocería ni combustible desde la URL)
+  if (q.km != null) { p.set("MinKms", String(Math.max(0, Math.round((q.km - 50000) / 1000) * 1000))); p.set("MaxKms", String(Math.round((q.km + 50000) / 1000) * 1000)) }
+  return `https://www.coches.net/${path}/segunda-mano/${p.size ? `?${p}` : ""}`
+}
+
+/**
+ * Lee la página de resultados. null = no vienen los datos (página de bloqueo o captcha).
+ * modeloReconocido = false → coches.net no ha entendido el modelo de la URL (enseña toda la marca): probar otra ruta.
+ */
+export function parseCochesNet(html: string, now = Date.now()): { listings: SpainListing[]; modeloReconocido: boolean } | null {
+  const m = /window\.__staticRouterHydrationData\s*=\s*JSON\.parse\("((?:[^"\\]|\\.)*)"\)/.exec(html)
+  if (!m) return null
+  let data: any
+  try { data = JSON.parse(JSON.parse(`"${m[1]}"`)) } catch { return null }
+  const ld: any = Object.values(data?.loaderData ?? {}).find((v: any) => v?.initialResults)
+  if (!ld) return null
+  const modelId = ld.initialSearch?.vehicles?.[0]?.model?.id ?? ld.initialSearch?.model?.id ?? 0
+  const items: any[] = ld.initialResults?.items ?? []
+  const listings: SpainListing[] = items.filter(it => it?.id && Number(it.price) > 0).map(it => {
+    const created = Date.parse(it.creationDate ?? it.publicationDate ?? "")
+    return {
+      fuente: "cochesnet" as const,
+      anuncio_id: String(it.id),
+      url: it.url ? new URL(it.url, "https://www.coches.net").toString() : `https://www.coches.net/${it.id}`,
+      titulo: String(it.title ?? `${it.make ?? ""} ${it.model ?? ""}`).trim(),
+      version: null,
+      descripcion: null,
+      precio: Number(it.price),
+      anio: it.year ? Number(it.year) : null,
+      km: it.km != null ? Number(it.km) : null,
+      cv: it.hp ? Number(it.hp) : null,
+      carroceria_portal: CN_BODY[Number(it.bodyTypeId)] ?? null,
+      dias_publicado: Number.isFinite(created) ? Math.max(0, Math.round((now - created) / 86400_000)) : null,
+      combustible_portal: it.fuelType ?? null,
+    }
+  })
+  return { listings, modeloReconocido: modelId !== 0 }
 }

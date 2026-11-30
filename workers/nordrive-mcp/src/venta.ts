@@ -22,6 +22,8 @@ import type { Env } from "./env"
 export const QUEUE_TABLE = "recalculos_cola"
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
 const CACHE_HOURS = 24
+/** Consultas a la IA por coche y ejecución (cada una puede gastar 2 de las 50 peticiones si reintenta) */
+const MAX_AI_CALLS = 12
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
 type AiAnswer = { answer: Partial<Classification> | null; model: "haiku" | "sonnet" }
@@ -109,11 +111,16 @@ export async function recalcCar(
       for (const row of data ?? []) memo.set(row.clave, { answer: row.respuesta as Partial<Classification> | null, model: row.modelo === "sonnet" ? "sonnet" : "haiku" })
     }
   }
+  let aiCalls = 0
   const classifyAI = ai ? async (key: string, prompt: string): Promise<AiAnswer | null> => {
     if (!memo.has(key) && key.startsWith("coche:")) await loadCache([key])
     const hit = memo.get(key)
     if (hit) return hit
     if (opts.modoLote) { pending.push({ clave: key, prompt }); return { answer: null, model: "haiku" } }
+    // Límite de 50 peticiones por ejecución (plan gratuito): como mucho MAX_AI_CALLS consultas a la IA por coche.
+    // Las demás se quedan con las reglas de texto (sin guardar en caché: el siguiente recálculo las completa)
+    if (aiCalls >= MAX_AI_CALLS) return { answer: null, model: "haiku" }
+    aiCalls++
     try {
       const r = await classifyWithAI(ai, prompt)
       usage.push(...r.usage)
@@ -131,7 +138,14 @@ export async function recalcCar(
     id: car.id, marca: car.marca, modelo: car.modelo, version: car.version, anio: car.anio, km: car.km,
     potencia_cv: car.potencia_cv, combustible: car.combustible, carroceria: car.carroceria, acabado: car.acabado,
   }
-  const r = await runPipeline(input, { fetchText, classifyAI, prefetchAI: loadCache, pageCache }, saleOpts)
+  // coches.net solo con el botón de un coche (o si el usuario se lo pide a Claude para un coche): bloquea si se le pide mucho
+  const bloqueoCn = `bloqueo:cochesnet:${new Date().toLocaleDateString("sv-SE", { timeZone: "Europe/Madrid" })}`
+  const cochesNet = origen === "boton" || origen === "mcp" ? {
+    blocked: async () => !!(await client.from("busquedas_cache").select("url").eq("url", bloqueoCn).maybeSingle()).data,
+    markBlocked: async () => { await client.from("busquedas_cache").upsert({ url: bloqueoCn, status: 403, pagina: {}, created_at: new Date().toISOString() }) },
+  } : undefined
+  console.log(`[venta ${car.id.slice(0, 8)}] origen ${origen} · coches.net ${cochesNet ? "sí" : "no"}`)
+  const r = await runPipeline(input, { fetchText, classifyAI, prefetchAI: loadCache, pageCache, cochesNet, log: m => console.log(`[venta ${car.id.slice(0, 8)}] ${m}`) }, saleOpts)
 
   // Cachés y gasto (una escritura de cada)
   if (newPages.length) {
