@@ -206,8 +206,12 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   if (opts.sinIA && confianza === "alta") confianza = "media"
 
   const porFuente = (f: string) => chosen.filter(c => c.fuente === f).length
-  const fuentes = [porFuente("wallapop") && `Wallapop ${porFuente("wallapop")}`, porFuente("autoscout24") && `AutoScout24 ${porFuente("autoscout24")}`].filter(Boolean).join(", ")
-  const criterio = ["", "mismo acabado · ±5 CV, año ±1, km ±35.000", "mismo acabado o sin indicar · ±5 CV, año ±1, km ±35.000", "mismo acabado o sin indicar · ±10 CV, año ±2, km ±50.000", "cualquier acabado · ±10 CV, año ±2, km ±50.000"][nivel]
+  const fuentes = ([["wallapop", "Wallapop"], ["autoscout24", "AutoScout24"], ["cochesnet", "coches.net"]] as const)
+    .map(([f, name]) => porFuente(f) && `${name} ${porFuente(f)}`).filter(Boolean).join(", ")
+  // La tolerancia de km que se ha aplicado de verdad (±20 % de los km si el coche pasa de 150.000)
+  const kmText = (base: number) => `km ±${kmTolerance(target.km, base).toLocaleString("es-ES")}${target.km != null && target.km > HIGH_KM ? " (±20 %)" : ""}`
+  const criterio = ["", `mismo acabado · ±5 CV, año ±1, ${kmText(35000)}`, `mismo acabado o sin indicar · ±5 CV, año ±1, ${kmText(35000)}`,
+    `mismo acabado o sin indicar · ±10 CV, año ±2, ${kmText(50000)}`, `cualquier acabado · ±10 CV, año ±2, ${kmText(50000)}`][nivel]
   const comoQue = [target.carroceria ? BODY_LABELS[target.carroceria] : null, target.acabado && target.acabado !== "base" ? target.acabado : "sin acabado"].filter(Boolean).join(" ")
   const resumen = chosen.length
     ? `${chosen.length} comparables${fuentes ? ` (${fuentes})` : ""} · ${comoQue} · ${criterio} · mediana ${eur(mediana)} · p25 ${eur(p25)} · venta ${eur(precio)} (−${Math.round(opts.negociacion * 100)} % negociación) · confianza ${confianza}`

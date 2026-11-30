@@ -24,8 +24,8 @@ const missingColumn = (msg: string) => /descartado_en|fotos_limpiadas_en|compact
 /** Estados que se limpian y la columna con la fecha en que el coche entró en ese estado */
 export const CLEANABLE = { descartado: "descartado_en", retirado: "retirado_en" } as const
 export type CleanableState = keyof typeof CLEANABLE
-/** primera = deja solo la foto principal (y la app la reduce) y compacta la información */
-export type CleanupMode = "fotos" | "comprimir" | "primera" | "eliminar"
+import { isPending, type CleanupMode } from "../../../lib/limpieza"
+export type { CleanupMode }
 
 /** Tablas con filas de cada coche que no hacen falta en un coche descartado o vendido (se borran al compactar) */
 const HEAVY_TABLES = ["comparables_espana", "precio_venta_historial", "revisiones_anuncios", "recalculos_cola"]
@@ -86,15 +86,6 @@ export async function cleanDiscardedPhotos(client: SupabaseClient, env: Env, now
     await client.from(CARS_TABLE).update({ fotos: keep, foto_url: main, fotos_limpiadas_en: now.toISOString() }).eq("id", car.id)
   }
   return { limpiados: cars.length, fotos }
-}
-
-/** ¿Le falta trabajo a este coche en este modo? (los movidos a «mis coches» conservan sus fotos: solo cuenta compactar) */
-export function isPending(modo: CleanupMode, c: { fotos: string[] | null; compactado_en: string | null; movido_a: string | null }): boolean {
-  const fotos = c.movido_a ? 0 : (c.fotos ?? []).length
-  if (modo === "eliminar") return true
-  if (modo === "primera") return !c.compactado_en || fotos > 1
-  if (modo === "fotos") return !c.compactado_en || fotos > 0
-  return !c.compactado_en
 }
 
 export interface CleanupResult {

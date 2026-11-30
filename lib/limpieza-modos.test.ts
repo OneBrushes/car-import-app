@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { isPending } from "../workers/nordrive-mcp/src/limpieza"
+import { isPending } from "./limpieza"
 
 const c = (fotos: number, compactado: boolean, movido = false) =>
   ({ fotos: Array.from({ length: fotos }, (_, i) => `f${i}`), compactado_en: compactado ? "2026-11-30T18:00:00Z" : null, movido_a: movido ? "x" : null })
