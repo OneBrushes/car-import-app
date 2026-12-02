@@ -185,5 +185,7 @@ export function normalizeEquipmentOptions(raw: unknown, base: EquipmentOptions =
     umbralCaro: num(v.umbralCaro, 0, 10000, base.umbralCaro),
     ajusteMedioConfianza: num(v.ajusteMedioConfianza, 0.005, 0.5, base.ajusteMedioConfianza),
     minNivelA: Math.round(num(v.minNivelA, 1, 20, base.minNivelA)),
+    factorProbable: num(v.factorProbable, 0, 1, base.factorProbable ?? DEFAULT_EQUIPMENT_OPTIONS.factorProbable),
+    minListaProbable: Math.round(num(v.minListaProbable, 0, 50, base.minListaProbable ?? DEFAULT_EQUIPMENT_OPTIONS.minListaProbable)),
   }
 }

@@ -20,6 +20,8 @@ const FIELDS: { key: keyof EquipmentOptions; label: string; help: string; pct?: 
   { key: "umbralCaro", label: "Extra «caro» desde (€)", step: 100, help: "Los extras con precio nuevo desde aquí deciden el nivel A (mismo equipamiento)." },
   { key: "ajusteMedioConfianza", label: "Baja la confianza si el ajuste medio pasa del (%)", pct: true, step: 0.5, help: "Si de media se ajustan mucho los comparables, el precio es menos fiable." },
   { key: "minNivelA", label: "Mínimo para el nivel A", step: 1, help: "Con este número de comparables con el mismo equipamiento (o más), se usan solo esos, sin ajustes." },
+  { key: "minListaProbable", label: "«Probablemente no» desde (elementos)", step: 1, help: "Si la descripción de un comparable enumera al menos este número de elementos de equipamiento y no nombra un extra, se supone que probablemente no lo tiene (0 = no suponer nunca)." },
+  { key: "factorProbable", label: "Ajuste si «probablemente no»", step: 0.1, help: "Parte del ajuste que se aplica cuando solo se supone que el comparable no tiene el extra (0,5 = la mitad)." },
 ]
 
 export function EquipmentSettings() {

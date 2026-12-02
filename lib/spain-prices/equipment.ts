@@ -11,6 +11,11 @@ export const EXTRA_IDS = [
 ] as const
 export type ExtraId = (typeof EXTRA_IDS)[number]
 export type Equipment = Partial<Record<ExtraId, boolean | null>>
+/**
+ * Equipamiento de un comparable: además de sí / no / desconocido, los extras que «probablemente no» tiene (su descripción
+ * enumera mucho equipamiento y no los nombra): cuentan al 50 % en el ajuste; las fotos mandan sobre esta suposición
+ */
+export type ComparableEquipment = Equipment & { probable_no?: ExtraId[]; por_foto?: ExtraId[] }
 /** De dónde sale cada valor: lista del portal, texto del anuncio o ausencia en la lista completa del portal */
 export type EquipmentSource = "lista" | "texto" | "ausencia"
 
@@ -176,11 +181,35 @@ export interface EquipmentInput {
    * cuentan como «no lo tiene». Con menos de 8 elementos nunca se considera completa.
    */
   listaCompleta?: boolean
+  /**
+   * Comparables: si la descripción enumera mucho equipamiento (una lista de verdad, no una frase), lo que no nombra pasa a
+   * «probablemente no» (ajuste al 50 %). Número mínimo de elementos de la lista (8); sin esto no se supone nada.
+   */
+  inferirAusenciaDesde?: number
 }
 
 export interface EquipmentReading {
   valores: Record<ExtraId, boolean | null>
   fuente: Partial<Record<ExtraId, EquipmentSource>>
+  /** Extras que probablemente no tiene (ver inferirAusenciaDesde) */
+  probable?: ExtraId[]
+}
+
+/** Extras que se pueden suponer ausentes si la lista no los nombra (el tamaño de llanta casi nunca se pone: no se supone) */
+export const PROBABLE_EXTRAS: ExtraId[] = ["techo_panoramico", "cuero", "asientos_cubo", "head_up", "matrix_led", "sonido_premium", "suspension_adaptativa", "camara_360", "acc", "gancho", "paquete_performance"]
+
+/** Palabras de equipamiento en general (no solo los 12 extras): sirven para saber si un trozo de texto es un elemento de una lista */
+const EQUIP_WORD = /\b(navegador|navi|navigation|gps|sensor|sensores|parksensor|park|aparcamiento|camara|kamera|camera|climatizador|clima|klima|aire acondicionado|asiento|asientos|sitz|sitze|sitzheizung|faros?|led|xenon|bi-?xenon|llantas?|felgen?|alufelgen|control|asistente|assist|assistent|carplay|android|bluetooth|volante|lenkrad|tapiceria|tapizado|cuadro|cockpit|techo|dach|luces|licht|retrovisor(es)?|spiegel|arranque|keyless|kessy|crucero|tempomat|pantalla|display|audio|sonido|sound|radio|dab|usb|isofix|airbag|alarma|porton|maletero|heckklappe|suspension|fahrwerk|frenos?|bremse|escape|abgas|cristales|lunas|tintad\w*|levas|schaltwippen|cargador|inalambric\w*|wireless|head|matrix|ambiente|ambient|enganche|anhangerkupplung|acc|abs|esp|start|cuero|leder|piel|alcantara|baquet|bucket|beats|harman|bose|360|elevalunas|fensterheber|lluvia|regensensor|cierre|verriegelung|ordenador|bordcomputer|digital|virtual|mandos|multifuncion|multifunktion|limitador|angulo muerto|totwinkel|carril|spurhalte|trafico|senales|verkehrszeichen|calefactad\w*|calefaccion|heizung|beheizbar|memoria|memory|electric\w*|elektrisch\w*|plegables?|anklappbar|wifi|navegacion|apple|mirror|connect|reling|vision|paquete|paket|pack)\b/
+
+/**
+ * Cuántos elementos de equipamiento enumera un texto como lista (líneas, viñetas «-», «•», «✔», «+», «;» o comas entre
+ * elementos cortos). Una frase larga con dos extras no cuenta como lista.
+ */
+export function enumeratedItems(texto: string): number {
+  const text = normalizeText(texto)
+  const items = text.split(/\n|[•·✔✓✅☑►▶■◆●*|;,]|\s[-–—+]\s|^\s*[-–—+]\s/m).map(x => x.trim()).filter(Boolean)
+  // Un elemento de lista: corto (hasta 8 palabras) y con alguna palabra de equipamiento
+  return items.filter(x => x.split(/\s+/).length <= 8 && EQUIP_WORD.test(x)).length
 }
 
 /**
@@ -222,7 +251,21 @@ export function readEquipment(input: EquipmentInput): EquipmentReading {
   if (input.listaCompleta && lista.length >= 8) {
     for (const id of CASILLA_EN_LISTA) if (valores[id] == null) { valores[id] = false; fuente[id] = "ausencia" }
   }
-  return { valores, fuente }
+  // Regla suave: la descripción enumera mucho equipamiento y no nombra el extra → «probablemente no»
+  const probable = input.inferirAusenciaDesde && input.texto && enumeratedItems(input.texto) >= input.inferirAusenciaDesde
+    ? PROBABLE_EXTRAS.filter(id => valores[id] == null) : []
+  return probable.length ? { valores, fuente, probable } : { valores, fuente }
+}
+
+/** El equipamiento de un comparable tal como se guarda (valores + probable_no) */
+export function comparableEquipment(r: EquipmentReading): ComparableEquipment {
+  const probable = (r.probable ?? []).filter(id => r.valores[id] == null)
+  return probable.length ? { ...r.valores, probable_no: probable } : { ...r.valores }
+}
+
+/** ¿Probablemente no lo tiene? (solo si no se sabe nada seguro de ese extra) */
+export function isProbablyAbsent(comp: ComparableEquipment | null | undefined, id: ExtraId): boolean {
+  return comp?.[id] == null && !!comp?.probable_no?.includes(id)
 }
 
 /** Equipamiento final del coche: lo leído del anuncio y, encima, lo corregido a mano (también null = «desconocido» a mano) */
@@ -339,10 +382,14 @@ export interface EquipmentOptions {
   ajusteMedioConfianza: number
   /** Comparables con el mismo equipamiento a partir de los cuales se usan solo esos (nivel A) */
   minNivelA: number
+  /** Fracción del ajuste para los extras que el comparable «probablemente no» tiene (0,5) */
+  factorProbable: number
+  /** Elementos que tiene que enumerar la descripción para suponer «probablemente no» lo que no nombra (8; 0 = no suponer) */
+  minListaProbable: number
 }
 
 export const DEFAULT_EQUIPMENT_OPTIONS: EquipmentOptions = {
-  factorUsado: 0.6, limiteAjuste: 0.08, pesoDesconocidos: 0.5, umbralCaro: CARO_DEFAULT, ajusteMedioConfianza: 0.04, minNivelA: 3,
+  factorUsado: 0.6, limiteAjuste: 0.08, pesoDesconocidos: 0.5, umbralCaro: CARO_DEFAULT, ajusteMedioConfianza: 0.04, minNivelA: 3, factorProbable: 0.5, minListaProbable: 8,
 }
 
 /** Datos del equipamiento del coche para el cálculo */
@@ -364,19 +411,25 @@ export function usedValue(precioNuevo: number, coef: number, factor: number): nu
 }
 
 /** Ajuste de un comparable por extra: valor × (tiene el coche alemán − tiene el comparable); null en cualquiera = sin ajuste */
-export function comparableAdjustment(t: EquipmentTarget, comp: Partial<Record<ExtraId, boolean | null>> | null | undefined, opts: EquipmentOptions):
-  { total: number; porExtra: Partial<Record<ExtraId, number>> } {
+export function comparableAdjustment(t: EquipmentTarget, comp: ComparableEquipment | null | undefined, opts: EquipmentOptions):
+  { total: number; porExtra: Partial<Record<ExtraId, number>>; probables: ExtraId[] } {
   const porExtra: Partial<Record<ExtraId, number>> = {}
+  const probables: ExtraId[] = []
   let total = 0
   for (const id of EXTRA_IDS) {
     const a = t.valores[id]
-    const b = comp?.[id]
-    if (a == null || b == null || a === b) continue
-    const v = Math.round(usedValue(t.precios[id], t.coef, opts.factorUsado) * ((a ? 1 : 0) - (b ? 1 : 0)))
+    if (a == null) continue
+    // «Probablemente no lo tiene»: como un «no», pero el ajuste solo al 50 %
+    const probable = isProbablyAbsent(comp, id)
+    const b = probable ? false : comp?.[id]
+    if (b == null) continue
+    if (probable) probables.push(id)
+    if (a === b) continue
+    const v = Math.round(usedValue(t.precios[id], t.coef, opts.factorUsado) * ((a ? 1 : 0) - (b ? 1 : 0)) * (probable ? opts.factorProbable : 1))
     porExtra[id] = v
     total += v
   }
-  return { total, porExtra }
+  return { total, porExtra, probables }
 }
 
 /** ¿Tiene el comparable el mismo equipamiento en los extras caros que conocemos del coche? (desconocido nunca coincide) */
@@ -387,9 +440,10 @@ export function sameExpensiveEquipment(t: EquipmentTarget, comp: Partial<Record<
 }
 
 /** Más de la mitad de los extras caros desconocidos → el comparable pesa menos */
-export function mostlyUnknown(precios: Record<ExtraId, number>, comp: Partial<Record<ExtraId, boolean | null>> | null | undefined, umbral: number): boolean {
+export function mostlyUnknown(precios: Record<ExtraId, number>, comp: ComparableEquipment | null | undefined, umbral: number): boolean {
   const keys = caros(precios, umbral)
-  const unknown = keys.filter(id => comp?.[id] == null).length
+  // «Probablemente no» cuenta como sabido (el anuncio enumera su equipamiento)
+  const unknown = keys.filter(id => comp?.[id] == null && !isProbablyAbsent(comp, id)).length
   return unknown * 2 > keys.length
 }
 
@@ -440,7 +494,8 @@ export function combineReadings(...readings: (EquipmentReading | null | undefine
       if (valores[id] == null || (v === true && fuente[id] === "ausencia")) { valores[id] = v; if (r.fuente[id]) fuente[id] = r.fuente[id] }
     }
   }
-  return { valores, fuente }
+  const probable = [...new Set(readings.flatMap(r => r?.probable ?? []))].filter(id => valores[id] == null)
+  return probable.length ? { valores, fuente, probable } : { valores, fuente }
 }
 
 /** Datos del coche para el cálculo: equipamiento (lo leído + lo corregido a mano), precios de los extras y coeficiente de antigüedad */

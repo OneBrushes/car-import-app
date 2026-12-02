@@ -10,7 +10,7 @@ import { formatEUR } from "@/lib/import-costs"
 import { Button } from "@/components/ui/button"
 import type { ClaudeCar } from "@/lib/claude-cars"
 import { BODY_LABELS, type BodyType } from "@/lib/spain-prices/classify"
-import { EXTRA_BY_ID, EXTRA_IDS, type ExtraId } from "@/lib/spain-prices/equipment"
+import { EXTRA_BY_ID, EXTRA_IDS, type ComparableEquipment } from "@/lib/spain-prices/equipment"
 
 const MCP_WORKER_URL = process.env.NEXT_PUBLIC_MCP_WORKER || "https://nordrive-mcp.infonordrive.workers.dev"
 
@@ -60,7 +60,7 @@ interface ComparableRow {
   usado: boolean
   peso: number | null
   motivo: string | null
-  equipamiento?: Partial<Record<ExtraId, boolean | null>> | null
+  equipamiento?: ComparableEquipment | null
   ajuste_equipamiento?: number | null
 }
 
@@ -263,8 +263,13 @@ function ComparableList({ rows, rejected }: { rows: ComparableRow[]; rejected?: 
                 r.dias_publicado != null ? `${r.dias_publicado} d` : null, r.fuente === "autoscout24" ? "AutoScout24" : r.fuente === "cochesnet" ? "coches.net" : "Wallapop"].filter(Boolean).join(" · ")}
               {r.peso != null && r.peso < 1 && r.peso > 0 && " · pesa la mitad"}
             </p>
-            {r.equipamiento && EXTRA_IDS.some(id => r.equipamiento?.[id] != null) && (
-              <p className="text-muted-foreground/80">{EXTRA_IDS.filter(id => r.equipamiento?.[id] != null).map(id => `${r.equipamiento![id] ? "" : "sin "}${EXTRA_BY_ID[id].short}`).join(" · ")}</p>
+            {r.equipamiento && (EXTRA_IDS.some(id => r.equipamiento?.[id] != null) || r.equipamiento.probable_no?.length) && (
+              <p className="text-muted-foreground/80" title="«¿sin …?» = probablemente no lo tiene (enumera su equipamiento y no lo nombra) · 📷 = visto en las fotos">
+                {[
+                  ...EXTRA_IDS.filter(id => r.equipamiento?.[id] != null).map(id => `${r.equipamiento![id] ? "" : "sin "}${EXTRA_BY_ID[id].short}${r.equipamiento!.por_foto?.includes(id) ? " 📷" : ""}`),
+                  ...(r.equipamiento.probable_no ?? []).filter(id => r.equipamiento?.[id] == null).map(id => `¿sin ${EXTRA_BY_ID[id].short}?`),
+                ].join(" · ")}
+              </p>
             )}
             {rejected && r.motivo && <p className="text-destructive/80">{r.motivo}</p>}
           </div>

@@ -17,8 +17,8 @@ import {
 } from "../../../lib/spain-prices/apply"
 import { ageInYears, depreciationPercent, type ImportCostSettings } from "../../../lib/import-costs"
 import {
-  combineReadings, equipmentFromListingHtml, equipmentFromPasted, equipmentTarget, readEquipment, sanitizeEquipment,
-  type EquipmentReading, type ExtraId, type ExtraPriceRow, type StoredEquipment,
+  combineReadings, comparableEquipment, equipmentFromListingHtml, equipmentFromPasted, equipmentTarget, readEquipment, sanitizeEquipment,
+  type ComparableEquipment, type EquipmentReading, type ExtraId, type ExtraPriceRow, type StoredEquipment,
 } from "../../../lib/spain-prices/equipment"
 import { CARS_TABLE, costSettings } from "./db"
 import type { Env } from "./env"
@@ -189,10 +189,13 @@ export async function recalcCar(
       if (!keys.length) return out
       const since = new Date(Date.now() - EQUIPMENT_CACHE_DAYS * 86400_000).toISOString()
       const { data } = await client.from("comparables_equipamiento").select("clave, valores, fuente").in("clave", keys.slice(0, 300)).gte("created_at", since)
-      for (const row of data ?? []) out.set(row.clave, { valores: row.valores as Record<ExtraId, boolean | null>, fuente: (row.fuente ?? {}) as EquipmentReading["fuente"] })
+      for (const row of data ?? []) {
+        const { probable_no, por_foto: _f, ...valores } = (row.valores ?? {}) as ComparableEquipment
+        out.set(row.clave, { valores: valores as Record<ExtraId, boolean | null>, fuente: (row.fuente ?? {}) as EquipmentReading["fuente"], probable: probable_no })
+      }
       return out
     },
-    save: (clave: string, r: EquipmentReading, completo: boolean) => { newEquipment.push({ clave, valores: r.valores, fuente: r.fuente, completo }) },
+    save: (clave: string, r: EquipmentReading, completo: boolean) => { newEquipment.push({ clave, valores: comparableEquipment(r), fuente: r.fuente, completo }) },
     max: opts.ahorro ? 0 : origen === "boton" || origen === "mcp" ? 5 : 3,
   }
 

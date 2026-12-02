@@ -4,7 +4,7 @@
 import { classifyPrompt } from "./ai"
 import { classifyFuel, classifyText, isMhev, listingFuel, mergeClassification, modelMatcher, type Classification, type BodyType } from "./classify"
 import {
-  caros, combineReadings, equipmentFromAs24Detail, readEquipment, type EquipmentReading, type EquipmentTarget, type ExtraId,
+  caros, combineReadings, comparableEquipment, equipmentFromAs24Detail, readEquipment, type EquipmentReading, type EquipmentTarget, type ExtraId,
 } from "./equipment"
 import { estimate, DEFAULT_OPTIONS, type Comparable, type EstimateOptions, type EstimateResult, type Target } from "./estimate"
 import {
@@ -215,6 +215,7 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
   const unique = [...new Map(listings.map(l => [`${l.fuente}:${l.anuncio_id}`, l])).values()]
   if (deps.prefetchAI && deps.classifyAI) await deps.prefetchAI(unique.map(l => `${l.fuente}:${l.anuncio_id}`))
   // Hasta AI_PARALLEL consultas a la IA a la vez (las de los portales siguen de una en una, arriba)
+  const textReadings = new Map<string, EquipmentReading>()
   const classifyOne = async (l: SpainListing): Promise<Comparable> => {
     const head = [l.titulo, l.version].filter(Boolean).join(" ")
     let c = classifyText(head)
@@ -239,7 +240,10 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
         else c = mergeClassification({ ...c, carroceria }, ai.answer, ai.model)
       }
     }
-    const equipamiento = readEquipment({ texto: [l.titulo, l.version, l.descripcion].filter(Boolean).join("\n") }).valores
+    // Equipamiento por el texto; si la descripción enumera mucho equipamiento, lo que no nombra pasa a «probablemente no»
+    const reading = readEquipment({ texto: [l.titulo, l.version, l.descripcion].filter(Boolean).join("\n"), inferirAusenciaDesde: opts.equipo?.minListaProbable ?? 8 })
+    textReadings.set(`${l.fuente}:${l.anuncio_id}`, reading)
+    const equipamiento = comparableEquipment(reading)
     return { ...l, carroceria: carroceria ?? c.carroceria, acabado: c.acabado, accidentado: c.accidentado, renting: c.renting, cv: l.cv ?? c.cv, clasificacion_fuente: c.fuente, otro_modelo, combustible, mhev, equipamiento }
   }
   const comparables: Comparable[] = new Array(unique.length)
@@ -258,9 +262,8 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
   const eqDeps = deps.equipmentDetails
   const umbral = opts.equipo?.umbralCaro ?? 1000
   if (target.equipo && eqDeps) {
-    const text = new Map(comparables.map(c => [k(c), { valores: c.equipamiento as EquipmentReading["valores"], fuente: {} } as EquipmentReading]))
     const cached = await eqDeps.load(comparables.filter(c => c.fuente === "autoscout24").map(k))
-    for (const c of comparables) { const d = cached.get(k(c)); if (d) c.equipamiento = combineReadings(d, text.get(k(c))).valores }
+    for (const c of comparables) { const d = cached.get(k(c)); if (d) c.equipamiento = comparableEquipment(combineReadings(d, textReadings.get(k(c)))) }
     const known = caros(target.equipo.precios, umbral).filter(id => target.equipo!.valores[id] != null)
     if (known.length && eqDeps.max > 0) {
       const pre = estimate(target, comparables, { ...opts, sinIA: aiFailed })
@@ -272,9 +275,9 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
         if (res.status !== 200) { if (res.status === 403 || res.status === 429) break; continue }
         const input = equipmentFromAs24Detail(res.text)
         if (!input) continue
-        const reading = readEquipment(input)
+        const reading = readEquipment({ ...input, inferirAusenciaDesde: opts.equipo?.minListaProbable ?? 8 })
         eqDeps.save(k(c), reading, !!input.listaCompleta)
-        c.equipamiento = combineReadings(reading, text.get(k(c))).valores
+        c.equipamiento = comparableEquipment(combineReadings(reading, textReadings.get(k(c))))
         leidas++
       }
       if (todo.length) log(`Equipamiento: ${leidas} de ${todo.length} fichas de AutoScout24 leídas`)

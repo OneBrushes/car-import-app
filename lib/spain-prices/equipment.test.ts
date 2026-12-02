@@ -210,3 +210,40 @@ describe("cuero suelto", () => {
     expect(readEquipment({ texto: "parte superior del portón\nCuero Gravity luces led" }).valores.cuero).toBeNull()
   })
 })
+
+describe("regla suave: «probablemente no» si la descripción enumera mucho equipamiento", async () => {
+  const { enumeratedItems, comparableEquipment, isProbablyAbsent } = await import("./equipment")
+  const { estimate, DEFAULT_OPTIONS } = await import("./estimate")
+  const lista = "CUPRA LEON VZ 2.0 TSI<br>- Suspensión adaptativa DCC<br>- Faros Full LED<br>- Asientos deportivos<br>- Asientos calefactables<br>- Navegador<br>- Apple CarPlay y Android Auto<br>- Cuadro digital<br>- Sensores de aparcamiento delanteros y traseros<br>- Cámara de marcha atrás<br>- Control de crucero adaptativo"
+  it("cuenta los elementos de una lista de verdad, no los de una frase", () => {
+    expect(enumeratedItems(lista)).toBeGreaterThanOrEqual(8)
+    expect(enumeratedItems("Coche impecable con techo panorámico y cuero, siempre en garaje, revisiones en la casa")).toBeLessThan(8)
+  })
+  it("con 8 o más elementos, lo que no nombra pasa a «probablemente no» (lo que nombra sigue seguro)", () => {
+    const r = readEquipment({ texto: lista, inferirAusenciaDesde: 8 })
+    const eq = comparableEquipment(r)
+    expect(eq.suspension_adaptativa).toBe(true)
+    expect(eq.acc).toBe(true)
+    expect(isProbablyAbsent(eq, "techo_panoramico")).toBe(true)
+    expect(isProbablyAbsent(eq, "llantas_19_mas")).toBe(false) // el tamaño de llanta no se supone
+    expect(readEquipment({ texto: lista }).probable).toBeUndefined() // sin la regla, nada
+  })
+  it("ajuste al 50 % y el resumen lo separa", () => {
+    const precios = extraPrices([], "Cupra", "León")
+    let n = 0
+    const comp = (precio: number, equipamiento: object) => ({
+      fuente: "wallapop" as const, anuncio_id: String(++n), url: `https://x/${n}`, titulo: "Cupra León VZ", version: null, descripcion: null,
+      precio, anio: 2023, km: 55000, cv: 300, carroceria_portal: null, dias_publicado: 10,
+      carroceria: "compacto" as const, acabado: "VZ", accidentado: false, renting: false, clasificacion_fuente: "reglas" as const, equipamiento,
+    })
+    const comps = Array.from({ length: 6 }, (_, i) => comp(32000 + i * 100, { probable_no: ["techo_panoramico"] }))
+    const target = (techo: boolean) => ({ carroceria: "compacto" as const, acabado: "VZ", cv: 300, anio: 2023, km: 55000, equipo: { valores: mergeEquipment({ techo_panoramico: techo }, null), precios, coef: 0.56 } })
+    const opts = { ...DEFAULT_OPTIONS, negociacion: 0 }
+    const con = estimate(target(true), comps, opts) // el coche lo tiene: +370 × 0,5 = +185
+    expect([...con.decisiones.values()].every(d => d.ajuste === 185)).toBe(true)
+    expect(con.resumen).toContain("6 con techo panorámico probablemente ausente (ajuste al 50 %: +185 € cada uno)")
+    const sin = estimate(target(false), comps, opts) // el coche tampoco lo tiene: sin ajuste
+    expect(sin.resumen).toContain("probablemente ausentes sin ajuste, porque el coche tampoco los tiene: techo panorámico 6")
+    expect(sin.equipamiento?.nivel).toBe("B") // «probablemente» no cuenta para el nivel A
+  })
+})

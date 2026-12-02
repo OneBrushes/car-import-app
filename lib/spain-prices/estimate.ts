@@ -2,8 +2,8 @@
 import { BODY_LABELS, sameTrim, type BodyType, type Classification, type Fuel } from "./classify"
 import type { SpainListing } from "./sources"
 import {
-  comparableAdjustment, DEFAULT_EQUIPMENT_OPTIONS, EXTRA_BY_ID, EXTRA_IDS, hasKnownExpensive, mostlyUnknown, sameExpensiveEquipment,
-  type EquipmentOptions, type EquipmentTarget, type ExtraId,
+  comparableAdjustment, DEFAULT_EQUIPMENT_OPTIONS, EXTRA_BY_ID, EXTRA_IDS, hasKnownExpensive, isProbablyAbsent, mostlyUnknown, sameExpensiveEquipment,
+  type ComparableEquipment, type EquipmentOptions, type EquipmentTarget, type ExtraId,
 } from "./equipment"
 
 export interface Target {
@@ -30,7 +30,7 @@ export interface Comparable extends SpainListing {
   /** Motor microhíbrido (48 V): suele ser otra generación del mismo modelo */
   mhev?: boolean
   /** Equipamiento leído del anuncio (título, descripción y, si se ha abierto la ficha, su lista) */
-  equipamiento?: Partial<Record<ExtraId, boolean | null>> | null
+  equipamiento?: ComparableEquipment | null
 }
 
 export interface Decision {
@@ -50,7 +50,14 @@ export interface EquipmentSummary {
   n_mismo_equipamiento: number
   coef: number
   factor: number
-  por_extra: { id: ExtraId; coche: boolean | null; con: number; sin: number; desconocido: number; ajuste_unitario: number; ajuste_total: number }[]
+  /**
+   * Por extra: con / sin (seguro), probable = «probablemente no lo tiene» (su descripción enumera mucho equipamiento y no lo
+   * nombra; ajuste al 50 %), por_foto = cuántos de los con / sin salen del análisis de fotos
+   */
+  por_extra: {
+    id: ExtraId; coche: boolean | null; con: number; sin: number; probable: number; por_foto: number; desconocido: number
+    ajuste_unitario: number; ajuste_probable: number; ajuste_total: number
+  }[]
   excluidos: { anuncio: string; url: string; ajuste: number; pct: number }[]
   pesan_menos: number
   ajuste_medio: number
@@ -326,11 +333,14 @@ function equipmentSummary(
     const coche = t.valores[id]
     const con = chosen.filter(c => c.equipamiento?.[id] === true).length
     const sin = chosen.filter(c => c.equipamiento?.[id] === false).length
+    const probables = chosen.filter(c => isProbablyAbsent(c.equipamiento, id))
+    const por_foto = chosen.filter(c => c.equipamiento?.[id] != null && c.equipamiento?.por_foto?.includes(id)).length
     if (coche == null && !con && !sin) continue
     const totals = chosen.map(c => dec(c).ajustes?.[id] ?? 0)
     por_extra.push({
-      id, coche, con, sin, desconocido: n - con - sin,
-      ajuste_unitario: totals.find(v => v !== 0) ?? 0,
+      id, coche, con, sin, probable: probables.length, por_foto, desconocido: n - con - sin - probables.length,
+      ajuste_unitario: chosen.filter(c => !isProbablyAbsent(c.equipamiento, id)).map(c => dec(c).ajustes?.[id] ?? 0).find(v => v !== 0) ?? 0,
+      ajuste_probable: probables.map(c => dec(c).ajustes?.[id] ?? 0).find(v => v !== 0) ?? 0,
       ajuste_total: totals.reduce((a, b) => a + b, 0),
     })
   }
@@ -348,17 +358,22 @@ function equipmentSummary(
     const desc = por_extra.filter(e => e.coche != null && t.precios[e.id] >= opts.umbralCaro).map(e => `${e.coche ? "con" : "sin"} ${EXTRA_BY_ID[e.id].short}`).join(", ")
     linea = `Equipamiento: ${n} comparables con el mismo equipamiento que el coche (${desc}); se usan solo esos, sin ajustes · nivel A`
   } else {
-    const partes = por_extra.filter(e => e.ajuste_total !== 0).map(e => {
+    // Extras con ajuste (seguro o probable) y, aparte, los «probablemente ausentes» aunque no se ajusten (el coche tampoco lo tiene)
+    const sinAjuste = por_extra.filter(e => e.coche != null && e.probable && !e.ajuste_probable).map(e => `${EXTRA_BY_ID[e.id].short} ${e.probable}`)
+    const partes = por_extra.filter(e => e.coche != null && e.ajuste_total !== 0).map(e => {
       const name = EXTRA_BY_ID[e.id].short
+      const foto = e.por_foto ? ` (${e.por_foto} por foto)` : ""
       return [
         e.con && `${e.con} con ${name}${e.coche === false ? ` (${signed(e.ajuste_unitario)} cada uno)` : ""}`,
         e.sin && `${e.sin} sin ${name}${e.coche === true ? ` (${signed(e.ajuste_unitario)} cada uno)` : ""}`,
+        e.probable && e.ajuste_probable && `${e.probable} con ${name} probablemente ausente (ajuste al ${Math.round(opts.factorProbable * 100)} %: ${signed(e.ajuste_probable)} cada uno)`,
         e.desconocido && `${e.desconocido} sin saber`,
-      ].filter(Boolean).join(", ")
+      ].filter(Boolean).join(", ") + foto
     })
     linea = [
       `Equipamiento: ${n} comparables`,
       partes.length ? partes.join(" · ") : "ninguno con un extra distinto conocido (sin ajustes)",
+      sinAjuste.length ? `probablemente ausentes sin ajuste, porque el coche tampoco los tiene: ${sinAjuste.join(", ")}` : null,
       nMismo ? `${nMismo} con el mismo equipamiento` : null,
       pesanMenos ? `${pesanMenos} con el equipamiento casi desconocido (pesan ${String(opts.pesoDesconocidos).replace(".", ",")})` : null,
       excl.length ? `${excl.length} fuera por un ajuste de más del ${Math.round(opts.limiteAjuste * 100)} %` : null,
