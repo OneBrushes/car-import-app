@@ -10,7 +10,7 @@ import {
     type ImportCostSettings,
     type TaxRegion,
 } from "./import-costs"
-import type { Equipment, StoredEquipment } from "./spain-prices/equipment"
+import type { Equipment, PhotoExtrasLite, StoredEquipment } from "./spain-prices/equipment"
 import type { EquipmentSummary } from "./spain-prices/estimate"
 
 export const CLAUDE_CAR_STATES = ["candidato", "nuevo", "interesante", "contactado", "descartado", "reservado", "comprado", "retirado"] as const
@@ -195,6 +195,8 @@ export interface ClaudeCarFields {
     equipamiento?: StoredEquipment | null
     equipamiento_manual?: Equipment | null
     ajuste_equipamiento?: EquipmentSummary | null
+    /** Lo visto en las fotos con IA (lib/spain-prices/photos-ai.ts) */
+    equipamiento_fotos?: CarPhotoAnalysisLite | null
 }
 
 /** Columnas calculadas que se guardan junto al coche */
@@ -506,4 +508,16 @@ export function discardCandidates<T extends Pick<ClaudeCar, "estado" | "benefici
         return (useBenefit && car.beneficio != null && car.beneficio <= c.maxBeneficio!) || (useRent && r != null && r < c.minRentabilidad!)
             || (car.facilidad_venta != null && ease.has(Math.round(car.facilidad_venta)))
     })
+}
+
+/** Lo visto en las fotos del coche (columna equipamiento_fotos; el tipo completo está en lib/spain-prices/photos-ai.ts) */
+export interface CarPhotoAnalysisLite {
+    extras: PhotoExtrasLite
+    color_exterior: string | null
+    tapiceria: string | null
+    danos: { descripcion: string; foto: number | null }[]
+    fotos: string[]
+    coste_usd: number
+    fecha: string
+    avisos?: string[]
 }

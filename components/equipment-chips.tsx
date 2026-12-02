@@ -4,23 +4,28 @@
 // «?» = no se sabe. Se corrigen con un toque (sí → no → ? → sí); lo corregido a mano manda sobre lo leído del anuncio.
 // Sirve para comparar con anuncios del mismo equipamiento al recalcular el precio de venta (lib/spain-prices/equipment.ts).
 import { useState } from "react"
-import { ChevronDown, ChevronUp, Loader2, RotateCcw, ScanText, Sparkles } from "lucide-react"
+import { AlertTriangle, Camera, ChevronDown, ChevronUp, Loader2, RotateCcw, ScanText, Sparkles } from "lucide-react"
 import { toast } from "sonner"
 import type { ClaudeCar } from "@/lib/claude-cars"
-import { EXTRA_IDS, EXTRAS, mergeEquipment, type ExtraId } from "@/lib/spain-prices/equipment"
+import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, mergeEquipment, withPhotos, type ExtraId } from "@/lib/spain-prices/equipment"
 import { ventaApi } from "@/components/spain-comparables"
 
 const SOURCE_TEXT: Record<string, string> = {
   lista: "de la lista de equipamiento del anuncio",
   texto: "del texto del anuncio o de las notas",
   ausencia: "no sale en la lista completa de equipamiento del anuncio",
+  foto: "visto en las fotos con IA",
 }
 
 export function EquipmentChips({ car, onPatch }: { car: ClaudeCar; onPatch: (changes: Partial<ClaudeCar>) => void }) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
   const manual = car.equipamiento_manual ?? {}
-  const valores = mergeEquipment(car.equipamiento?.valores, car.equipamiento_manual)
+  const fotos = car.equipamiento_fotos ?? null
+  // Confianza mínima para que una foto cuente (la de los ajustes; 0,8 por defecto)
+  const MIN_CONF = 0.8
+  const valores = mergeEquipment(withPhotos(car.equipamiento?.valores, fotos?.extras, MIN_CONF), car.equipamiento_manual)
+  const fromPhoto = (id: ExtraId) => !(id in manual) && car.equipamiento?.valores?.[id] == null && fotos?.extras?.[id]?.valor != null && fotos.extras[id]!.confianza >= MIN_CONF
   const si = EXTRA_IDS.filter(id => valores[id] === true).length
   const no = EXTRA_IDS.filter(id => valores[id] === false).length
   const nivel = car.ajuste_equipamiento?.nivel
@@ -33,6 +38,18 @@ export function EquipmentChips({ car, onPatch }: { car: ClaudeCar; onPatch: (cha
       if (ok) toast.success(ok)
     } catch (e: any) {
       toast.error("No se pudo guardar: " + (e?.message ?? e))
+    } finally {
+      setBusy(null)
+    }
+  }
+  const analyzePhotos = async () => {
+    setBusy("fotos")
+    try {
+      const out = await ventaApi<{ resumen: string; car: ClaudeCar }>("recalcular", { id: car.id, analizar_fotos: true })
+      if (out.car) onPatch(out.car)
+      toast.success(out.resumen, { duration: 8000 })
+    } catch (e: any) {
+      toast.error("No se pudieron analizar las fotos: " + (e?.message ?? e))
     } finally {
       setBusy(null)
     }
@@ -59,7 +76,7 @@ export function EquipmentChips({ car, onPatch }: { car: ClaudeCar; onPatch: (cha
             {EXTRAS.map(e => {
               const v = valores[e.id]
               const isManual = e.id in manual
-              const fuente = car.equipamiento?.fuente?.[e.id]
+              const fuente = fromPhoto(e.id) ? "foto" : car.equipamiento?.fuente?.[e.id]
               const style = v === true
                 ? "border-success/40 bg-success/15 text-success"
                 : v === false ? "border-border bg-muted text-muted-foreground line-through decoration-1" : "border-dashed text-muted-foreground"
@@ -67,7 +84,7 @@ export function EquipmentChips({ car, onPatch }: { car: ClaudeCar; onPatch: (cha
                 <button key={e.id} type="button" onClick={() => cycle(e.id)} disabled={!!busy}
                   title={`${e.label}: ${v === true ? "lo tiene" : v === false ? "no lo tiene" : "no se sabe"}${isManual ? " (corregido a mano)" : fuente ? ` (${SOURCE_TEXT[fuente]})` : ""}. Precio nuevo ${e.precio.toLocaleString("es-ES")} € por defecto. Toca para cambiar: sí → no → ?`}
                   className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-medium transition-colors hover:opacity-80 ${style} ${isManual ? "ring-1 ring-primary/50" : ""}`}>
-                  {busy === e.id ? <Loader2 className="h-3 w-3 animate-spin" /> : v == null ? <span className="font-bold">?</span> : null}
+                  {busy === e.id ? <Loader2 className="h-3 w-3 animate-spin" /> : v == null ? <span className="font-bold">?</span> : fuente === "foto" ? <Camera className="h-3 w-3" /> : null}
                   {e.short}
                 </button>
               )
@@ -78,10 +95,28 @@ export function EquipmentChips({ car, onPatch }: { car: ClaudeCar; onPatch: (cha
             Los de borde azul los has corregido tú. Si cambias algo, pulsa «Recalcular» en Comparables para que cuente.
           </p>
           {car.ajuste_equipamiento?.linea && <p className="text-muted-foreground">{car.ajuste_equipamiento.linea}</p>}
+          {fotos && (
+            <div className="space-y-1 rounded-md bg-muted/50 px-2 py-1.5">
+              <p className="flex items-center gap-1 font-medium"><Camera className="h-3 w-3" /> Fotos con IA ({fotos.fotos.length} fotos · {(fotos.coste_usd * 0.92).toFixed(4)} € · {new Date(fotos.fecha).toLocaleDateString("es-ES")})</p>
+              <p className="text-muted-foreground">
+                {EXTRA_IDS.filter(id => fotos.extras?.[id]?.valor != null).map(id => `${fotos.extras[id]!.valor ? "" : "sin "}${EXTRA_BY_ID[id].short} (${fotos.extras[id]!.confianza.toFixed(2)})`).join(" · ") || "No se ve claro ningún extra"}
+                {fotos.color_exterior ? ` · color ${fotos.color_exterior}` : ""}{fotos.tapiceria ? ` · tapicería ${fotos.tapiceria}` : ""}
+              </p>
+              <p className="text-muted-foreground/80">Solo cuentan con confianza 0,8 o más y donde el anuncio no decía nada (📷 en el chip).</p>
+              {fotos.danos?.length > 0 && (
+                <p className="flex gap-1 text-warning"><AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" /> Daños visibles (no cambian el precio, revísalos): {fotos.danos.map(d => `${d.descripcion}${d.foto ? ` (foto ${d.foto})` : ""}`).join("; ")}</p>
+              )}
+              {fotos.avisos?.map(a => <p key={a} className="flex gap-1 text-warning"><AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" /> {a}</p>)}
+            </div>
+          )}
           <div className="flex flex-wrap gap-1.5">
             <button type="button" onClick={() => call("releer", { releer: true }, "Equipamiento leído otra vez del anuncio")} disabled={!!busy}
               className="inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium text-muted-foreground hover:bg-accent hover:text-foreground">
               {busy === "releer" ? <Loader2 className="h-3 w-3 animate-spin" /> : <ScanText className="h-3 w-3" />} Leer del anuncio
+            </button>
+            <button type="button" onClick={analyzePhotos} disabled={!!busy} title="Analiza con IA hasta 6 fotos del coche y 3 de los comparables a los que les falta algún extra, y recalcula el precio (tiene tope de gasto al mes; lo ya analizado no se vuelve a pagar)"
+              className="inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium text-muted-foreground hover:bg-accent hover:text-foreground">
+              {busy === "fotos" ? <Loader2 className="h-3 w-3 animate-spin" /> : <Camera className="h-3 w-3" />} {busy === "fotos" ? "Analizando…" : "Analizar fotos"}
             </button>
             {Object.keys(manual).length > 0 && (
               <button type="button" onClick={() => call("reset", { reset: true }, "Quitadas tus correcciones")} disabled={!!busy}

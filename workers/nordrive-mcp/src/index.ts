@@ -15,7 +15,7 @@ import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, ma
 import type { Env } from "./env"
 import { webApi } from "./web"
 import { cleanDiscardedPhotos, cleanupBatch, replacePhoto } from "./limpieza"
-import { retryErrors, startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, setSalePrice, updateCarEquipment } from "./venta"
+import { retryErrors, startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, savePhotoSettings, setSalePrice, updateCarEquipment } from "./venta"
 import { PUSH_TABLE, deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
 
 const SCOPE = "coches"
@@ -246,7 +246,9 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
         switch (path) {
             case "/api/venta/recalcular": {
                 if (!validId(body.id)) return json({ error: "Falta el id del coche" }, 400)
-                const out = await finish(recalcNow(client, env, body.id, "boton"))
+                // analizar_fotos: true = botón «Analizar fotos» (aunque el interruptor general esté apagado)
+                const fotos = (body as { analizar_fotos?: boolean }).analizar_fotos
+                const out = await finish(recalcNow(client, env, body.id, "boton", typeof fotos === "boolean" ? fotos : undefined))
                 await logCall(client, { herramienta: "recalcular_venta (app)", ok: out.ok, coche_id: body.id, resumen: out.resumen, error: out.ok ? undefined : out.resumen })
                 const { data: car } = await client.from(CARS_TABLE).select("*").eq("id", body.id).maybeSingle()
                 return json({ ...out, car }, out.ok ? 200 : 409)
@@ -295,6 +297,8 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
             case "/api/venta/ajustes": {
                 const neg = typeof body.negociacion === "number" && Number.isFinite(body.negociacion) ? body.negociacion : null
                 const equipo = body.equipo && typeof body.equipo === "object" ? body.equipo as Record<string, unknown> : null
+                const fotos = (body as { fotos?: unknown }).fotos
+                if (fotos && typeof fotos === "object") return json(await savePhotoSettings(client, fotos as Record<string, unknown>))
                 if (neg == null && !equipo) return json({ error: "Falta el descuento o los ajustes del equipamiento" }, 400)
                 return json(await saveSaleSettings(client, neg, equipo))
             }

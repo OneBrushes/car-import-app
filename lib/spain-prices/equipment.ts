@@ -526,3 +526,19 @@ export function equipmentEvidence(texto: string): { id: ExtraId; valor: boolean;
   }
   return out
 }
+
+/** Lo visto en las fotos de un extra (fase 2): sí / no / no se sabe y la confianza (0–1) */
+export type PhotoExtrasLite = Partial<Record<ExtraId, { valor: boolean | null; confianza: number }>>
+
+/**
+ * Lo leído del anuncio y, donde no decía nada, lo visto en las fotos con confianza suficiente (las contradicciones no se
+ * deciden: se queda lo del anuncio). Lo corregido a mano se pone encima después (mergeEquipment).
+ */
+export function withPhotos(valores: Equipment | null | undefined, fotos: PhotoExtrasLite | null | undefined, minConf: number): Equipment {
+  const out: Equipment = { ...(valores ?? {}) }
+  for (const id of EXTRA_IDS) {
+    const p = fotos?.[id]
+    if (p && p.valor != null && p.confianza >= minConf && out[id] == null) out[id] = p.valor
+  }
+  return out
+}

@@ -1,0 +1,47 @@
+import { describe, expect, it } from "vitest"
+import { mergeEquipment, withPhotos } from "./equipment"
+import { applyPhotosToCar, applyPhotosToComparable, normalizePhotoOptions, pickPhotos, sizedPhotoUrl } from "./photos-ai"
+
+describe("fotos: cuáles y a qué tamaño", () => {
+  it("6 del coche y 3 del comparable, repartidas por la galería y sin repetir", () => {
+    const fotos = Array.from({ length: 20 }, (_, i) => `f${i}`)
+    expect(pickPhotos(fotos, 6)).toEqual(["f0", "f4", "f8", "f10", "f13", "f17"])
+    expect(pickPhotos(fotos, 3)).toEqual(["f0", "f4", "f11"])
+    expect(pickPhotos(["a", "b"], 6)).toEqual(["a", "b"])
+  })
+  it("AutoScout24 a 768×576 y Wallapop a W640", () => {
+    expect(sizedPhotoUrl("https://prod.pictures.autoscout24.net/listing-images/x_y.jpg/250x188.webp")).toBe("https://prod.pictures.autoscout24.net/listing-images/x_y.jpg/768x576.webp")
+    expect(sizedPhotoUrl("https://cdn.wallapop.com/images/1/a/b/i1.jpg?pictureSize=W800")).toBe("https://cdn.wallapop.com/images/1/a/b/i1.jpg?pictureSize=W640")
+    expect(sizedPhotoUrl("https://otro.com/a.jpg")).toBe("https://otro.com/a.jpg")
+  })
+  it("ajustes: apagado por defecto y límites", () => {
+    expect(normalizePhotoOptions(undefined)).toMatchObject({ activo: false, maxFotosCoche: 6, maxFotosComparable: 3, limiteMensualEur: 10, confianzaMin: 0.8 })
+    expect(normalizePhotoOptions({ activo: true, confianzaMin: 0.2, maxFotosCoche: 99 })).toMatchObject({ activo: true, confianzaMin: 0.8, maxFotosCoche: 6 })
+  })
+})
+
+describe("fotos: qué cuenta", () => {
+  const base = mergeEquipment({ acc: true, cuero: false }, null)
+  it("coche: la foto pone lo que el anuncio no decía (confianza ≥ 0,8); con poca confianza, no", () => {
+    const r = applyPhotosToCar(base, {}, { techo_panoramico: { valor: false, confianza: 0.9 }, asientos_cubo: { valor: true, confianza: 0.6 } }, 0.8)
+    expect(r.valores.techo_panoramico).toBe(false)
+    expect(r.fuente.techo_panoramico).toBe("foto")
+    expect(r.valores.asientos_cubo).toBeNull()
+  })
+  it("coche: si la foto contradice al anuncio, se queda el anuncio y se avisa", () => {
+    const r = applyPhotosToCar(base, { cuero: "lista" }, { cuero: { valor: true, confianza: 0.95 } }, 0.8)
+    expect(r.valores.cuero).toBe(false)
+    expect(r.avisos[0]).toMatch(/Cuero: el anuncio dice que no .* en las fotos parece que sí/)
+  })
+  it("withPhotos (lo que usa la app y el cálculo) hace lo mismo sin los avisos", () => {
+    expect(withPhotos({ cuero: false }, { cuero: { valor: true, confianza: 0.95 }, techo_panoramico: { valor: false, confianza: 0.85 } }, 0.8)).toEqual({ cuero: false, techo_panoramico: false })
+  })
+  it("comparable: la foto manda sobre el «probablemente no» y sobre lo desconocido, no sobre el texto", () => {
+    const r = applyPhotosToComparable({ cuero: false, probable_no: ["techo_panoramico", "head_up"] }, {
+      techo_panoramico: { valor: true, confianza: 0.9 }, cuero: { valor: true, confianza: 0.9 }, llantas_19_mas: { valor: true, confianza: 0.85 },
+    }, 0.8)
+    expect(r.equipamiento).toMatchObject({ techo_panoramico: true, cuero: false, llantas_19_mas: true, probable_no: ["head_up"] })
+    expect(r.equipamiento.por_foto).toEqual(["techo_panoramico", "llantas_19_mas"])
+    expect(r.contradicciones).toEqual(["cuero"])
+  })
+})

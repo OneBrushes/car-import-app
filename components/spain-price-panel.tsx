@@ -9,7 +9,7 @@ import { supabase } from "@/lib/supabase"
 import { Button } from "@/components/ui/button"
 import type { ClaudeCar } from "@/lib/claude-cars"
 import { ventaApi } from "@/components/spain-comparables"
-import { EquipmentSettings } from "@/components/equipment-settings"
+import { EquipmentSettings, PhotoSettings } from "@/components/equipment-settings"
 
 const LOTE_KEY = "nordrive.venta.lote"
 
@@ -234,6 +234,7 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
             </div>
           </div>
           <EquipmentSettings />
+          <PhotoSettings />
         </div>
       )}
     </div>

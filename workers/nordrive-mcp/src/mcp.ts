@@ -45,7 +45,8 @@ import type { Env } from "./env"
 import { recalcNow, startRecalcAll } from "./venta"
 import { SUMMARY_HEADER, beforeRecalc, filterRecalcChanges, isLikelyDuplicate, keepSalePrice, shortCarLine, summaryLine, type HistoryRow } from "../../../lib/claude-car-summary"
 import { BODY_LABELS, BODY_TYPES } from "../../../lib/spain-prices/classify"
-import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, mergeEquipment, sanitizeEquipment, type ExtraId, type StoredEquipment } from "../../../lib/spain-prices/equipment"
+import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, mergeEquipment, sanitizeEquipment, withPhotos, type ExtraId, type StoredEquipment } from "../../../lib/spain-prices/equipment"
+import { DEFAULT_PHOTO_OPTIONS, photoSummary, type CarPhotoAnalysis } from "../../../lib/spain-prices/photos-ai"
 
 // --- Esquemas ---------------------------------------------------------------------------------------------------------
 
@@ -124,10 +125,15 @@ function manualEquipment(current: unknown, incoming: unknown): Record<string, bo
 
 /** Líneas de equipamiento para las respuestas (recalcular_venta) */
 function equipmentLines(car: ClaudeCar): string[] {
-    const c = car as ClaudeCar & { equipamiento?: StoredEquipment | null; equipamiento_manual?: Record<string, boolean | null> | null; ajuste_equipamiento?: { linea?: string } | null }
-    const valores = mergeEquipment(c.equipamiento?.valores, c.equipamiento_manual)
+    const c = car as ClaudeCar & { equipamiento?: StoredEquipment | null; equipamiento_manual?: Record<string, boolean | null> | null; ajuste_equipamiento?: { linea?: string } | null; equipamiento_fotos?: CarPhotoAnalysis | null }
+    const fotos = c.equipamiento_fotos ?? null
+    const valores = mergeEquipment(withPhotos(c.equipamiento?.valores, fotos?.extras, DEFAULT_PHOTO_OPTIONS.confianzaMin), c.equipamiento_manual)
     const txt = EXTRA_IDS.map(id => `${EXTRA_BY_ID[id].short} ${valores[id] === true ? "sí" : valores[id] === false ? "no" : "?"}`).join(", ")
     const out = [`Equipamiento del coche: ${txt}${c.equipamiento?.origen ? ` (leído de ${c.equipamiento.origen}${c.equipamiento_manual ? "; con correcciones a mano" : ""})` : c.equipamiento_manual ? " (a mano)" : ""}. Si algo no es correcto, corrígelo con actualizar_coche (equipamiento) y vuelve a recalcular`]
+    if (fotos) {
+        out.push(photoSummary(fotos, DEFAULT_PHOTO_OPTIONS.confianzaMin))
+        if (fotos.avisos?.length) out.push(...fotos.avisos.map(a => `⚠️ ${a}`))
+    }
     if (c.ajuste_equipamiento?.linea) out.push(c.ajuste_equipamiento.linea)
     return out
 }
@@ -1284,15 +1290,16 @@ export function buildServer(env: Env): McpServer {
                 id: z.string().uuid().optional().describe("id del coche (lo devuelven guardar_coche y listar_coches)"),
                 todos: z.boolean().optional().describe("true = todos los coches activos a la cola"),
                 solo_nuevos: z.boolean().optional().describe("Con todos=true: solo los coches que aún no tienen precio con comparables"),
+                analizar_fotos: z.boolean().optional().describe("Con id: analizar también las fotos con IA (equipamiento visible, color, daños). Si no se pasa, se usa el ajuste general de la app (apagado por defecto). Tiene un tope de gasto al mes"),
             },
         },
-        async ({ id, todos, solo_nuevos }) => logged(client, "recalcular_venta", async () => {
+        async ({ id, todos, solo_nuevos, analizar_fotos }) => logged(client, "recalcular_venta", async () => {
             if (todos) {
                 const { total: n } = await startRecalcAll(client, solo_nuevos === true)
                 return { result: { content: [{ type: "text", text: `${n} coche(s) en la cola (los que ya estaban no se repiten). Se recalculan de uno en uno, ~1 por minuto; el progreso se ve en la app.` }] }, resumen: `${n} en cola` }
             }
             if (!id) return { result: errorResult("Indica el id del coche o todos=true.") }
-            const out = await recalcNow(client, env, id, "mcp")
+            const out = await recalcNow(client, env, id, "mcp", analizar_fotos)
             if (!out.ok) return { result: errorResult(out.resumen), carId: id }
             const { data } = await client.from(CARS_TABLE).select("*").eq("id", id).maybeSingle()
             const c = data as ClaudeCar | null

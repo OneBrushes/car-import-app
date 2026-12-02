@@ -24,6 +24,8 @@ export interface SpainListing {
   dias_publicado: number | null
   /** Combustible tal como lo da el portal («Diesel», «Diésel», «Gasolina»…) */
   combustible_portal?: string | null
+  /** Fotos del anuncio (las primeras, en orden), para el análisis de fotos con IA */
+  fotos?: string[]
 }
 
 export interface CarQuery {
@@ -129,6 +131,7 @@ export function parseWallapop(json: unknown, now = Date.now()): { listings: Spai
       carroceria_portal: null,
       combustible_portal: ta.engine ? String(ta.engine) : null,
       dias_publicado: it.created_at ? Math.max(0, Math.floor((now - Number(it.created_at)) / 86400000)) : null,
+      fotos: (Array.isArray(it.images) ? it.images : []).map((im: any) => im?.urls?.medium ?? im?.urls?.big).filter(Boolean).slice(0, 8),
     })
   }
   return { listings, nextPage: j?.meta?.next_page ?? null }
@@ -196,6 +199,7 @@ export function parseAs24(html: string, bodyFilter: BodyType | null): { listings
       combustible_portal: l.vehicle?.fuel ?? null,
       carroceria_portal: bodyFilter && AS24_BODY[bodyFilter] && AS24_BODY_REVERSE[AS24_BODY[bodyFilter]!] ? bodyFilter : null,
       dias_publicado: null,
+      fotos: (Array.isArray(l.images) ? l.images : []).filter((u: unknown) => typeof u === "string").slice(0, 8),
     })
   }
   return { listings, pages: Number(pp.numberOfPages) || 1 }

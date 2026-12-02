@@ -6,6 +6,7 @@ import { classifyFuel, classifyText, isMhev, listingFuel, mergeClassification, m
 import {
   caros, combineReadings, comparableEquipment, equipmentFromAs24Detail, readEquipment, type EquipmentReading, type EquipmentTarget, type ExtraId,
 } from "./equipment"
+import { applyPhotosToComparable, pickPhotos, sizedPhotoUrl, type PhotoExtras } from "./photos-ai"
 import { estimate, DEFAULT_OPTIONS, type Comparable, type EstimateOptions, type EstimateResult, type Target } from "./estimate"
 import {
   WALLAPOP_HEADERS, WALLAPOP_MIN_RESULTS, wallapopBroadKeywords, as24ModelSlugs, as24Url, bestCochesNetSlug, cochesNetMakeUrl, cochesNetModelSlugs, cochesNetPaths, cochesNetUrl, parseAs24, parseCochesNet, parseWallapop, wallapopKeywords, wallapopUrl, type CarQuery, type SpainListing,
@@ -51,6 +52,16 @@ export interface PipelineDeps {
     load: (keys: string[]) => Promise<Map<string, EquipmentReading>>
     save: (key: string, reading: EquipmentReading, completo: boolean) => void
     max: number
+  }
+  /**
+   * Análisis de fotos con IA (solo si está activado o se pide para este coche). analyze: lo visto en las fotos de estos
+   * comparables (de la caché o pagando; quien llama controla el gasto y el tope). Si falla, se sigue con el texto.
+   */
+  photoAnalysis?: {
+    analyze: (items: { key: string; titulo: string; fotos: string[] }[]) => Promise<Map<string, PhotoExtras>>
+    max: number
+    maxFotos: number
+    minConf: number
   }
 }
 
@@ -281,6 +292,37 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
         leidas++
       }
       if (todo.length) log(`Equipamiento: ${leidas} de ${todo.length} fichas de AutoScout24 leídas`)
+    }
+  }
+
+  // 6) Fotos con IA (opcional): de los comparables usados a los que les falta algún extra caro que sí sabemos del coche
+  // (desconocido o solo «probablemente no»), sus fotos; la foto manda sobre lo que no se sabía, nunca sobre el texto
+  const ph = deps.photoAnalysis
+  if (target.equipo && ph && ph.max > 0) {
+    const known = caros(target.equipo.precios, umbral).filter(id => target.equipo!.valores[id] != null)
+    if (known.length) {
+      const pre = estimate(target, comparables, { ...opts, sinIA: aiFailed })
+      const needs = (c: Comparable) => known.some((id: ExtraId) => c.equipamiento?.[id] == null)
+      const todo = comparables.filter(c => pre.decisiones.get(k(c))?.usado && needs(c) && c.fotos?.length).slice(0, ph.max)
+      if (todo.length) {
+        try {
+          const seen = await ph.analyze(todo.map(c => ({ key: k(c), titulo: c.titulo, fotos: pickPhotos(c.fotos!, ph.maxFotos).map(sizedPhotoUrl) })))
+          let changed = 0
+          let contra = 0
+          for (const c of todo) {
+            const p = seen.get(k(c))
+            if (!p) continue
+            const r = applyPhotosToComparable(c.equipamiento, p, ph.minConf)
+            if (JSON.stringify(r.equipamiento) !== JSON.stringify(c.equipamiento)) changed++
+            contra += r.contradicciones.length
+            c.equipamiento = r.equipamiento
+          }
+          log(`Fotos: ${seen.size} de ${todo.length} comparables analizados, ${changed} con algún extra visto en las fotos`)
+          if (contra) avisos.push(`Fotos: ${contra} extra(s) de comparables en los que la foto contradice al texto (se ha dejado lo del texto)`)
+        } catch (e) {
+          avisos.push(`Análisis de fotos: ${e instanceof Error ? e.message : String(e)} (se sigue solo con el texto)`)
+        }
+      }
     }
   }
 

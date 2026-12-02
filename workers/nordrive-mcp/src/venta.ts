@@ -17,9 +17,15 @@ import {
 } from "../../../lib/spain-prices/apply"
 import { ageInYears, depreciationPercent, type ImportCostSettings } from "../../../lib/import-costs"
 import {
-  combineReadings, comparableEquipment, equipmentFromListingHtml, equipmentFromPasted, equipmentTarget, readEquipment, sanitizeEquipment,
+  combineReadings, comparableEquipment, equipmentFromListingHtml, equipmentFromPasted, equipmentTarget, mergeEquipment, readEquipment, sanitizeEquipment, withPhotos,
   type ComparableEquipment, type EquipmentReading, type ExtraId, type ExtraPriceRow, type StoredEquipment,
 } from "../../../lib/spain-prices/equipment"
+import {
+  analyzeCarPhotos, analyzeComparablePhotos, applyPhotosToCar, DEFAULT_PHOTO_OPTIONS, normalizePhotoOptions, photoCacheKey, pickPhotos, USD_TO_EUR,
+  type CarPhotoAnalysis, type PhotoExtras, type PhotoOptions,
+} from "../../../lib/spain-prices/photos-ai"
+type Anthropic = ReturnType<typeof makeAnthropic>
+import { notifyOwner } from "./push"
 import { CARS_TABLE, costSettings } from "./db"
 import type { Env } from "./env"
 
@@ -108,7 +114,7 @@ async function saveUsage(client: SupabaseClient, usage: AiUsage[], cocheId: stri
  */
 export async function recalcCar(
   client: SupabaseClient, env: Env, cocheId: string, origen: RecalcOrigin,
-  opts: { modoLote?: boolean; settings?: ImportCostSettings; saleOpts?: EstimateOptions; ahorro?: boolean } = {},
+  opts: { modoLote?: boolean; settings?: ImportCostSettings; saleOpts?: EstimateOptions; ahorro?: boolean; analizarFotos?: boolean } = {},
 ): Promise<ProcessOutcome> {
   const { data: car, error } = await client.from(CARS_TABLE).select("*").eq("id", cocheId).maybeSingle()
   if (error) throw new Error(error.message)
@@ -179,7 +185,24 @@ export async function recalcCar(
     equipamientoNuevo = await readGermanEquipment(car, fetchText).catch(() => null)
     if (equipamientoNuevo) console.log(`[venta ${car.id.slice(0, 8)}] equipamiento leído (${equipamientoNuevo.origen})`)
   }
-  const equipo = equipmentTarget({ ...car, equipamiento: equipamientoNuevo ?? car.equipamiento }, priceRows, depreciationPercent, ageInYears)
+  // Fotos con IA: con el interruptor general o si se pide para este coche (botón «Analizar fotos» / MCP); nunca en modo ahorro
+  const plan0 = !opts.ahorro && ai ? await photoPlan(client, env, opts.analizarFotos) : null
+  const photo = plan0?.activo ? plan0 : null
+  let fotosCoche: CarPhotoAnalysis | null = (car.equipamiento_fotos as CarPhotoAnalysis | null) ?? null
+  let fotosCocheNuevas = false
+  if (photo) {
+    const res = await analyzeGermanCar(client, ai!, car, photo.opts).catch(e => { console.error("fotos coche:", e); return null })
+    if (res) { fotosCoche = res.analysis; fotosCocheNuevas = res.nuevo; if (res.usage) usage.push(res.usage) }
+  }
+  const storedEq = (equipamientoNuevo ?? car.equipamiento) as StoredEquipment | null
+  const minConf = photo?.opts.confianzaMin ?? DEFAULT_PHOTO_OPTIONS.confianzaMin
+  const conFotos = fotosCoche ? { ...(storedEq ?? { valores: {} }), valores: withPhotos(storedEq?.valores, fotosCoche.extras, minConf) } : storedEq
+  if (fotosCoche) {
+    // Contradicciones entre el anuncio y las fotos: no se decide sola, se avisa
+    const base = mergeEquipment(storedEq?.valores, null)
+    fotosCoche = { ...fotosCoche, avisos: applyPhotosToCar(base, storedEq?.fuente ?? {}, fotosCoche.extras, minConf).avisos }
+  }
+  const equipo = equipmentTarget({ ...car, equipamiento: conFotos }, priceRows, depreciationPercent, ageInYears)
 
   // Equipamiento de las fichas de AutoScout24.es: caché de 60 días; pocas fichas nuevas por recálculo (límite de peticiones)
   const newEquipment: { clave: string; valores: unknown; fuente: unknown; completo: boolean }[] = []
@@ -196,8 +219,10 @@ export async function recalcCar(
       return out
     },
     save: (clave: string, r: EquipmentReading, completo: boolean) => { newEquipment.push({ clave, valores: comparableEquipment(r), fuente: r.fuente, completo }) },
-    max: opts.ahorro ? 0 : origen === "boton" || origen === "mcp" ? 5 : 3,
+    // Con fotos, menos fichas (cada análisis de fotos es otra de las 50 peticiones)
+    max: opts.ahorro ? 0 : photo ? 2 : origen === "boton" || origen === "mcp" ? 5 : 3,
   }
+  const photoAnalysis = photo ? comparablePhotoAnalyzer(client, ai!, photo.opts, photo.restanteEur, usage) : undefined
 
   const input: CarInput = {
     id: car.id, marca: car.marca, modelo: car.modelo, version: car.version, anio: car.anio, km: car.km,
@@ -210,7 +235,7 @@ export async function recalcCar(
     markBlocked: async () => { await client.from("busquedas_cache").upsert({ url: bloqueoCn, status: 403, pagina: {}, created_at: new Date().toISOString() }) },
   } : undefined
   console.log(`[venta ${car.id.slice(0, 8)}] origen ${origen} · coches.net ${cochesNet ? "sí" : "no"}`)
-  const r = await runPipeline(input, { fetchText, classifyAI, prefetchAI: loadCache, pageCache, cochesNet, equipmentDetails, log: m => console.log(`[venta ${car.id.slice(0, 8)}] ${m}`) }, saleOpts)
+  const r = await runPipeline(input, { fetchText, classifyAI, prefetchAI: loadCache, pageCache, cochesNet, equipmentDetails, photoAnalysis, log: m => console.log(`[venta ${car.id.slice(0, 8)}] ${m}`) }, saleOpts)
   if (newEquipment.length) {
     const { error: e } = await client.from("comparables_equipamiento").upsert(newEquipment.map(x => ({ ...x, created_at: new Date().toISOString() })))
     if (e) console.error("comparables_equipamiento:", e.message)
@@ -225,7 +250,11 @@ export async function recalcCar(
     const { error: e } = await client.from("clasificaciones_cache").upsert(newCache)
     if (e) console.error("clasificaciones_cache:", e.message)
   }
-  await saveUsage(client, usage, car.id, `recalcular (${origen})`)
+  // Gasto: la clasificación y las fotos por separado (el tope mensual de fotos se mira con motivo «fotos…»)
+  const photoUsage = usage.filter(u => (u as AiUsage & { fotos?: boolean }).fotos)
+  await saveUsage(client, usage.filter(u => !(u as AiUsage & { fotos?: boolean }).fotos), car.id, `recalcular (${origen})`)
+  await saveUsage(client, photoUsage, car.id, `fotos (${origen})`)
+  if (photo && photoUsage.length) await checkPhotoBudget(client, env, photo.opts)
 
   if (pending.length) {
     const uniq = [...new Map(pending.map(p => [p.clave, p])).values()]
@@ -236,6 +265,8 @@ export async function recalcCar(
 
   const plan = planSalePrice(car as RecalcCar, r, settings, origen)
   if (equipamientoNuevo) plan.carPatch.equipamiento = equipamientoNuevo
+  if (fotosCoche && (fotosCocheNuevas || photo)) plan.carPatch.equipamiento_fotos = fotosCoche
+  if (plan0?.aviso) plan.carPatch.avisos_recalculo = [plan.carPatch.avisos_recalculo, plan0.aviso].filter(Boolean).join(" · ")
   const del = await client.from("comparables_espana").delete().eq("coche_id", car.id)
   if (del.error) throw new Error(`comparables_espana: ${del.error.message}`)
   if (plan.comparables.length) {
@@ -277,12 +308,12 @@ async function finishItem(client: SupabaseClient, id: number, patch: Record<stri
 }
 
 /** Procesa un elemento de la cola ya cogido (estado «procesando») */
-export async function processItem(client: SupabaseClient, env: Env, item: QueueRow, settings?: ImportCostSettings): Promise<ProcessOutcome> {
+export async function processItem(client: SupabaseClient, env: Env, item: QueueRow, settings?: ImportCostSettings, analizarFotos?: boolean): Promise<ProcessOutcome> {
   try {
     const modoLote = item.origen === "noche" && item.fase !== "final" && !!env.ANTHROPIC_API_KEY
     // A partir del 2.º intento (el anterior se cortó), en modo ahorro
     const ahorro = item.intentos >= 2
-    const out = await recalcCar(client, env, item.coche_id, item.origen, { modoLote: modoLote && !ahorro, settings, ahorro })
+    const out = await recalcCar(client, env, item.coche_id, item.origen, { modoLote: modoLote && !ahorro, settings, ahorro, analizarFotos })
     if (ahorro && out.ok && !out.esperandoIa) out.resumen += " · modo ahorro (sin IA): vuelve a recalcularlo con el botón para afinar el acabado"
     if (out.esperandoIa) await client.from(QUEUE_TABLE).update({ estado: "esperando_ia", resultado: out.resumen }).eq("id", item.id)
     else await finishItem(client, item.id, { estado: out.ok ? "hecho" : "error", resultado: out.resumen, error: out.ok ? null : out.resumen })
@@ -296,7 +327,7 @@ export async function processItem(client: SupabaseClient, env: Env, item: QueueR
 }
 
 /** Botón de la app / MCP: mete el coche en la cola con prioridad y lo procesa ya */
-export async function recalcNow(client: SupabaseClient, env: Env, cocheId: string, origen: "boton" | "mcp"): Promise<ProcessOutcome> {
+export async function recalcNow(client: SupabaseClient, env: Env, cocheId: string, origen: "boton" | "mcp", analizarFotos?: boolean): Promise<ProcessOutcome> {
   // Si estaba en la cola (p. ej. de «Recalcular todos»), se coge ese mismo elemento
   const { data: queued } = await client.from(QUEUE_TABLE).select("*").eq("coche_id", cocheId).in("estado", ["pendiente", "esperando_ia"]).maybeSingle()
   let item = queued as QueueRow | null
@@ -315,7 +346,7 @@ export async function recalcNow(client: SupabaseClient, env: Env, cocheId: strin
     item = data as QueueRow
   }
   // Con el botón (o el MCP) se recalcula como tal (con coches.net), aunque el coche estuviera en la cola de «Recalcular todos»
-  return processItem(client, env, { ...item, origen })
+  return processItem(client, env, { ...item, origen }, undefined, analizarFotos)
 }
 
 // --- Lotes de IA (noche) ----------------------------------------------------------------------------------------------
@@ -510,4 +541,123 @@ export async function updateCarEquipment(
   const { data, error: e } = await client.from(CARS_TABLE).update(patch).eq("id", id).select("*").single()
   if (e) throw new Error(e.message)
   return data
+}
+
+// --- Fotos con IA (fase 2) ----------------------------------------------------------------------------------------------
+//  · Apagado por defecto (interruptor en los ajustes). El botón «Analizar fotos» de un coche y analizar_fotos del MCP lo hacen igualmente.
+//  · Caché en fotos_analisis_cache por anuncio + fotos: recalcular otra vez no vuelve a pagar.
+//  · Tope mensual en €: al llegar, se apaga el interruptor, no se analiza nada más y se avisa (push).
+const PHOTO_CACHE_TABLE = "fotos_analisis_cache"
+/** Comparables por petición a la IA (3 fotos cada uno) */
+const PHOTO_BATCH = 4
+
+export async function photoSettings(client: SupabaseClient): Promise<PhotoOptions> {
+  return normalizePhotoOptions((await rawSaleSettings(client)).fotos)
+}
+
+/** Gasto en fotos este mes (€) */
+export async function photoSpendEur(client: SupabaseClient): Promise<number> {
+  const start = new Date()
+  start.setUTCDate(1); start.setUTCHours(0, 0, 0, 0)
+  const { data } = await client.from("ia_uso").select("coste_usd").like("motivo", "fotos%").gte("created_at", start.toISOString()).limit(10000)
+  return (data ?? []).reduce((n, r) => n + Number(r.coste_usd || 0), 0) * USD_TO_EUR
+}
+
+async function disablePhotos(client: SupabaseClient, env: Env, spent: number, opts: PhotoOptions) {
+  const raw = await rawSaleSettings(client)
+  await client.from("company_settings").upsert({ key: SALE_SETTINGS_KEY, value: { ...raw, fotos: { ...opts, activo: false } } }, { onConflict: "key" })
+  await notifyOwner(client, env, {
+    title: "📷 Análisis de fotos apagado",
+    body: `Has llegado al tope de ${opts.limiteMensualEur} € de este mes (${spent.toFixed(2)} €). Se vuelve a poder usar el mes que viene o si subes el tope en los ajustes.`,
+    url: "/?tab=claude", tag: "fotos-tope",
+  })
+}
+
+/** ¿Se analizan fotos en este recálculo? (interruptor o petición expresa, y queda presupuesto este mes) */
+async function photoPlan(client: SupabaseClient, env: Env, force?: boolean): Promise<{ activo: boolean; opts: PhotoOptions; restanteEur: number; aviso?: string }> {
+  const opts = await photoSettings(client)
+  const wanted = force ?? opts.activo
+  if (!wanted) return { activo: false, opts, restanteEur: 0 }
+  const spent = await photoSpendEur(client)
+  if (spent >= opts.limiteMensualEur) {
+    if (opts.activo) await disablePhotos(client, env, spent, opts)
+    return { activo: false, opts, restanteEur: 0, aviso: `Fotos: tope de ${opts.limiteMensualEur} € de este mes alcanzado (${spent.toFixed(2)} €); no se han analizado` }
+  }
+  return { activo: true, opts, restanteEur: opts.limiteMensualEur - spent }
+}
+
+/** Tras pagar fotos: si se ha pasado del tope, se apaga y se avisa */
+async function checkPhotoBudget(client: SupabaseClient, env: Env, opts: PhotoOptions) {
+  const spent = await photoSpendEur(client)
+  if (spent >= opts.limiteMensualEur && (await photoSettings(client)).activo) await disablePhotos(client, env, spent, opts)
+}
+
+type PhotoUsage = AiUsage & { fotos: true }
+
+/** Fotos del coche alemán: hasta 6 de su galería (nuestra copia comprimida); si ya se analizaron esas mismas, no se paga */
+async function analyzeGermanCar(client: SupabaseClient, ai: Anthropic, car: Record<string, any>, opts: PhotoOptions):
+  Promise<{ analysis: CarPhotoAnalysis; nuevo: boolean; usage?: PhotoUsage } | null> {
+  const all: string[] = car.fotos?.length ? car.fotos : car.foto_url ? [car.foto_url] : []
+  if (!all.length) return null
+  const fotos = pickPhotos(all, opts.maxFotosCoche)
+  const clave = await photoCacheKey(`coche:${car.id}`, fotos)
+  const prev = car.equipamiento_fotos as (CarPhotoAnalysis & { clave?: string }) | null
+  if (prev?.clave === clave) return { analysis: prev, nuevo: false }
+  const { data: hit } = await client.from(PHOTO_CACHE_TABLE).select("resultado").eq("clave", clave).maybeSingle()
+  if (hit?.resultado) return { analysis: { ...(hit.resultado as CarPhotoAnalysis), clave } as CarPhotoAnalysis, nuevo: true }
+  const desc = [car.marca, car.modelo, car.version, car.anio].filter(Boolean).join(" ")
+  const { result, usage } = await analyzeCarPhotos(ai, fotos, desc)
+  const u: PhotoUsage = { ...usage, fotos: true }
+  if (!result) return null
+  const analysis = { ...result, clave } as CarPhotoAnalysis
+  await client.from(PHOTO_CACHE_TABLE).upsert({ clave, resultado: result, coste_usd: result.coste_usd })
+  return { analysis, nuevo: true, usage: u }
+}
+
+/** Fotos de comparables: caché por anuncio + fotos; lo que falta, en peticiones de 4 anuncios (3 fotos cada uno) */
+function comparablePhotoAnalyzer(client: SupabaseClient, ai: Anthropic, opts: PhotoOptions, restanteEur: number, usage: AiUsage[]) {
+  return {
+    max: opts.maxComparables,
+    maxFotos: opts.maxFotosComparable,
+    minConf: opts.confianzaMin,
+    analyze: async (items: { key: string; titulo: string; fotos: string[] }[]) => {
+      const out = new Map<string, PhotoExtras>()
+      const keyed = await Promise.all(items.map(async it => ({ ...it, clave: await photoCacheKey(`comp:${it.key}`, it.fotos) })))
+      const { data } = await client.from(PHOTO_CACHE_TABLE).select("clave, resultado").in("clave", keyed.map(k => k.clave))
+      const cached = new Map((data ?? []).map(r => [r.clave as string, r.resultado as PhotoExtras]))
+      for (const it of keyed) { const c = cached.get(it.clave); if (c) out.set(it.key, c) }
+      const todo = keyed.filter(it => !cached.has(it.clave))
+      let gastado = 0
+      const rows: { clave: string; resultado: unknown; coste_usd: number }[] = []
+      for (let i = 0; i < todo.length; i += PHOTO_BATCH) {
+        if (gastado >= restanteEur) break // tope del mes
+        const batch = todo.slice(i, i + PHOTO_BATCH).map((it, j) => ({ ...it, id: `A${j + 1}` }))
+        const { results, usage: u } = await analyzeComparablePhotos(ai, batch.map(b => ({ id: b.id, titulo: b.titulo, fotos: b.fotos })))
+        usage.push({ ...u, fotos: true } as PhotoUsage)
+        const coste = costUsd(u.model, u.input_tokens, u.output_tokens)
+        gastado += coste * USD_TO_EUR
+        for (const b of batch) {
+          const r = results.get(b.id)
+          if (!r) continue
+          out.set(b.key, r)
+          rows.push({ clave: b.clave, resultado: r, coste_usd: coste / batch.length })
+        }
+      }
+      if (rows.length) {
+        const { error } = await client.from(PHOTO_CACHE_TABLE).upsert(rows)
+        if (error) console.error(`${PHOTO_CACHE_TABLE}:`, error.message)
+      }
+      console.log(`[fotos] ${items.length} comparables: ${cached.size} de la caché, ${rows.length} analizados ahora (${gastado.toFixed(4)} €)`)
+      return out
+    },
+  }
+}
+
+/** Ajustes de las fotos (interruptor, nº de fotos, tope mensual…) desde la app */
+export async function savePhotoSettings(client: SupabaseClient, changes: Record<string, unknown>) {
+  const raw = await rawSaleSettings(client)
+  const fotos = normalizePhotoOptions({ ...normalizePhotoOptions(raw.fotos), ...changes })
+  const { error } = await client.from("company_settings").upsert({ key: SALE_SETTINGS_KEY, value: { ...raw, fotos } }, { onConflict: "key" })
+  if (error) throw new Error(error.message)
+  return { fotos, gastado_mes_eur: await photoSpendEur(client) }
 }

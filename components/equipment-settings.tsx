@@ -146,3 +146,84 @@ export function EquipmentSettings() {
     </div>
   )
 }
+
+// --- Fotos con IA (fase 2) ----------------------------------------------------------------------------------------------
+
+const PHOTO_DEFAULTS = { activo: false, maxFotosCoche: 6, maxFotosComparable: 3, maxComparables: 8, limiteMensualEur: 10, confianzaMin: 0.8 }
+type PhotoOpts = typeof PHOTO_DEFAULTS
+const PHOTO_FIELDS: { key: Exclude<keyof PhotoOpts, "activo">; label: string; help: string }[] = [
+  { key: "maxFotosCoche", label: "Fotos del coche", help: "Fotos del coche alemán que se analizan (las más útiles por su posición en la galería)." },
+  { key: "maxFotosComparable", label: "Fotos por comparable", help: "Fotos de cada comparable (lateral, techo, interior)." },
+  { key: "maxComparables", label: "Comparables por recálculo", help: "Como mucho, cuántos comparables se analizan en cada recálculo (solo los que tienen algún extra sin saber)." },
+  { key: "limiteMensualEur", label: "Tope al mes (€)", help: "Al llegar, se apaga solo y te avisa." },
+  { key: "confianzaMin", label: "Confianza mínima", help: "Una foto solo cuenta si la IA está así de segura (0,8 = 80 %)." },
+]
+
+/** Interruptor «Analizar fotos con IA», sus límites y el gasto de este mes */
+export function PhotoSettings() {
+  const [opts, setOpts] = useState<PhotoOpts>(PHOTO_DEFAULTS)
+  const [text, setText] = useState<Record<string, string>>({})
+  const [spent, setSpent] = useState<number | null>(null)
+  const [saving, setSaving] = useState(false)
+  const show = (o: PhotoOpts) => Object.fromEntries(PHOTO_FIELDS.map(f => [f.key, String(o[f.key]).replace(".", ",")]))
+
+  useEffect(() => {
+    supabase.from("company_settings").select("value").eq("key", "venta_espana").maybeSingle().then(({ data }) => {
+      const f = { ...PHOTO_DEFAULTS, ...((data?.value as { fotos?: Partial<PhotoOpts> } | null)?.fotos ?? {}) }
+      setOpts(f); setText(show(f))
+    })
+    const start = new Date(); start.setDate(1); start.setHours(0, 0, 0, 0)
+    supabase.from("ia_uso").select("coste_usd").like("motivo", "fotos%").gte("created_at", start.toISOString()).limit(10000)
+      .then(({ data }) => setSpent((data ?? []).reduce((n, r) => n + Number(r.coste_usd || 0), 0) * 0.92))
+  }, [])
+
+  const save = async (changes: Partial<PhotoOpts>) => {
+    setSaving(true)
+    try {
+      const out = await ventaApi<{ fotos: PhotoOpts; gastado_mes_eur: number }>("ajustes", { fotos: changes })
+      setOpts(out.fotos); setText(show(out.fotos)); setSpent(out.gastado_mes_eur)
+      toast.success(changes.activo === undefined ? "Ajustes de las fotos guardados" : out.fotos.activo ? "Análisis de fotos activado en los recálculos" : "Análisis de fotos apagado")
+    } catch (e: any) {
+      toast.error("No se pudo guardar: " + (e?.message ?? e))
+    } finally {
+      setSaving(false)
+    }
+  }
+  const saveFields = () => {
+    const changes: Partial<PhotoOpts> = {}
+    for (const f of PHOTO_FIELDS) {
+      const n = Number((text[f.key] ?? "").replace(",", "."))
+      if (!Number.isFinite(n)) { toast.error(`${f.label}: número no válido`); return }
+      ;(changes as Record<string, number>)[f.key] = n
+    }
+    save(changes)
+  }
+  const input = "h-8 w-full rounded-md border bg-background px-2 text-sm tabular outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
+  const pct = spent != null && opts.limiteMensualEur > 0 ? Math.min(100, Math.round((spent / opts.limiteMensualEur) * 100)) : 0
+
+  return (
+    <div className="space-y-2.5 rounded-lg border px-3 py-2.5">
+      <label className="flex items-center gap-2 text-xs font-medium">
+        <input type="checkbox" checked={opts.activo} disabled={saving} onChange={e => save({ activo: e.target.checked })} className="h-4 w-4 accent-primary" />
+        Analizar fotos con IA en los recálculos
+      </label>
+      <p className="text-xs text-muted-foreground">
+        Mira las fotos (Claude Haiku) para ver el equipamiento que el anuncio no dice: techo, asientos de cubo, cuero, llantas… y en el coche alemán también el color y los daños visibles (solo como aviso).
+        Una foto solo cambia lo que el texto no sabía y con confianza alta; si contradice al anuncio, te avisa. Apagado, puedes usarlo igual en un coche con «Analizar fotos» en su Equipamiento.
+      </p>
+      <div className="space-y-1 text-xs">
+        <p className="tabular font-medium">Gastado este mes: {spent == null ? "…" : `${spent.toFixed(2)} €`} de {String(opts.limiteMensualEur).replace(".", ",")} €</p>
+        <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted"><div className={`h-full ${pct >= 100 ? "bg-destructive" : pct >= 80 ? "bg-warning" : "bg-primary"}`} style={{ width: `${pct}%` }} /></div>
+      </div>
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+        {PHOTO_FIELDS.map(f => (
+          <label key={f.key} className="space-y-1 text-xs font-medium text-muted-foreground" title={f.help}>
+            <span className="line-clamp-1">{f.label}</span>
+            <input type="text" inputMode="decimal" value={text[f.key] ?? ""} onChange={e => setText(t => ({ ...t, [f.key]: e.target.value }))} className={input} />
+          </label>
+        ))}
+      </div>
+      <Button size="sm" variant="outline" className="h-8" onClick={saveFields} disabled={saving}>{saving && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Guardar</Button>
+    </div>
+  )
+}
