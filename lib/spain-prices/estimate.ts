@@ -373,7 +373,7 @@ function equipmentSummary(
     linea = [
       `Equipamiento: ${n} comparables`,
       partes.length ? partes.join(" · ") : "ninguno con un extra distinto conocido (sin ajustes)",
-      sinAjuste.length ? `probablemente ausentes sin ajuste, porque el coche tampoco los tiene: ${sinAjuste.join(", ")}` : null,
+      sinAjuste.length ? `probablemente ausentes, sin ajuste (una suposición solo puede bajar el precio, y aquí lo subiría o el coche tampoco lo tiene): ${sinAjuste.join(", ")}` : null,
       nMismo ? `${nMismo} con el mismo equipamiento` : null,
       pesanMenos ? `${pesanMenos} con el equipamiento casi desconocido (pesan ${String(opts.pesoDesconocidos).replace(".", ",")})` : null,
       excl.length ? `${excl.length} fuera por un ajuste de más del ${Math.round(opts.limiteAjuste * 100)} %` : null,

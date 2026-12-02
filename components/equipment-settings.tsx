@@ -149,7 +149,7 @@ export function EquipmentSettings() {
 
 // --- Fotos con IA (fase 2) ----------------------------------------------------------------------------------------------
 
-const PHOTO_DEFAULTS = { activo: false, maxFotosCoche: 6, maxFotosComparable: 3, maxComparables: 8, limiteMensualEur: 10, confianzaMin: 0.8 }
+const PHOTO_DEFAULTS = { activo: true, maxFotosCoche: 6, maxFotosComparable: 3, maxComparables: 8, limiteMensualEur: 10, confianzaMin: 0.8 }
 type PhotoOpts = typeof PHOTO_DEFAULTS
 const PHOTO_FIELDS: { key: Exclude<keyof PhotoOpts, "activo">; label: string; help: string }[] = [
   { key: "maxFotosCoche", label: "Fotos del coche", help: "Fotos del coche alemán que se analizan (las más útiles por su posición en la galería)." },

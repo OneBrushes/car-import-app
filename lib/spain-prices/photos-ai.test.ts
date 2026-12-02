@@ -15,7 +15,7 @@ describe("fotos: cuáles y a qué tamaño", () => {
     expect(sizedPhotoUrl("https://otro.com/a.jpg")).toBe("https://otro.com/a.jpg")
   })
   it("ajustes: apagado por defecto y límites", () => {
-    expect(normalizePhotoOptions(undefined)).toMatchObject({ activo: false, maxFotosCoche: 6, maxFotosComparable: 3, limiteMensualEur: 10, confianzaMin: 0.8 })
+    expect(normalizePhotoOptions(undefined)).toMatchObject({ activo: true, maxFotosCoche: 6, maxFotosComparable: 3, limiteMensualEur: 10, confianzaMin: 0.8 })
     expect(normalizePhotoOptions({ activo: true, confianzaMin: 0.2, maxFotosCoche: 99 })).toMatchObject({ activo: true, confianzaMin: 0.8, maxFotosCoche: 6 })
   })
 })

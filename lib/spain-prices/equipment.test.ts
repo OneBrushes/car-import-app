@@ -127,6 +127,7 @@ describe("ajuste por equipamiento", () => {
   it("más de la mitad de los extras caros desconocidos → pesa menos", () => {
     expect(mostlyUnknown(precios, { techo_panoramico: true }, 1000)).toBe(true)
     expect(mostlyUnknown(precios, { techo_panoramico: true, cuero: false, asientos_cubo: false }, 1000)).toBe(false)
+    expect(mostlyUnknown(precios, { techo_panoramico: true, probable_no: ["cuero", "asientos_cubo", "matrix_led", "paquete_performance"] }, 1000)).toBe(true) // la suposición no cuenta como sabido
   })
   it("precios por marca / modelo: el techo de un Porsche no vale lo mismo", () => {
     const rows = [{ extra: "techo_panoramico", marca: "Porsche", modelo: null, precio_nuevo: 2500 }, { extra: "techo_panoramico", marca: "Porsche", modelo: "911", precio_nuevo: 3000 }]
@@ -228,7 +229,7 @@ describe("regla suave: «probablemente no» si la descripción enumera mucho equ
     expect(isProbablyAbsent(eq, "llantas_19_mas")).toBe(false) // el tamaño de llanta no se supone
     expect(readEquipment({ texto: lista }).probable).toBeUndefined() // sin la regla, nada
   })
-  it("ajuste al 50 % y el resumen lo separa", () => {
+  it("una suposición nunca sube el precio: el coche tiene techo y el comparable «probablemente no» → sin ajuste", () => {
     const precios = extraPrices([], "Cupra", "León")
     let n = 0
     const comp = (precio: number, equipamiento: object) => ({
@@ -239,11 +240,14 @@ describe("regla suave: «probablemente no» si la descripción enumera mucho equ
     const comps = Array.from({ length: 6 }, (_, i) => comp(32000 + i * 100, { probable_no: ["techo_panoramico"] }))
     const target = (techo: boolean) => ({ carroceria: "compacto" as const, acabado: "VZ", cv: 300, anio: 2023, km: 55000, equipo: { valores: mergeEquipment({ techo_panoramico: techo }, null), precios, coef: 0.56 } })
     const opts = { ...DEFAULT_OPTIONS, negociacion: 0 }
-    const con = estimate(target(true), comps, opts) // el coche lo tiene: +370 × 0,5 = +185
-    expect([...con.decisiones.values()].every(d => d.ajuste === 185)).toBe(true)
-    expect(con.resumen).toContain("6 con techo panorámico probablemente ausente (ajuste al 50 %: +185 € cada uno)")
+    const con = estimate(target(true), comps, opts) // el coche lo tiene: subiría +185 € → no se aplica (solo con datos seguros)
+    expect([...con.decisiones.values()].every(d => d.ajuste === 0)).toBe(true)
+    expect(con.resumen).toContain("probablemente ausentes, sin ajuste (una suposición solo puede bajar el precio, y aquí lo subiría o el coche tampoco lo tiene): techo panorámico 6")
+    // Con un dato seguro (el anuncio dice «sin techo») sí sube
+    const seguro = estimate(target(true), comps.map(c => ({ ...c, anuncio_id: `s${c.anuncio_id}`, equipamiento: { techo_panoramico: false } })), opts)
+    expect([...seguro.decisiones.values()].every(d => d.ajuste === 370)).toBe(true)
     const sin = estimate(target(false), comps, opts) // el coche tampoco lo tiene: sin ajuste
-    expect(sin.resumen).toContain("probablemente ausentes sin ajuste, porque el coche tampoco los tiene: techo panorámico 6")
+    expect(sin.resumen).toContain("probablemente ausentes, sin ajuste (una suposición solo puede bajar el precio, y aquí lo subiría o el coche tampoco lo tiene): techo panorámico 6")
     expect(sin.equipamiento?.nivel).toBe("B") // «probablemente» no cuenta para el nivel A
   })
 })

@@ -426,6 +426,9 @@ export function comparableAdjustment(t: EquipmentTarget, comp: ComparableEquipme
     if (probable) probables.push(id)
     if (a === b) continue
     const v = Math.round(usedValue(t.precios[id], t.coef, opts.factorUsado) * ((a ? 1 : 0) - (b ? 1 : 0)) * (probable ? opts.factorProbable : 1))
+    // Una suposición solo puede BAJAR el precio: los ajustes que lo suben necesitan datos seguros (lista del portal, mención
+    // en el anuncio o foto con confianza alta)
+    if (probable && v > 0) continue
     porExtra[id] = v
     total += v
   }
@@ -442,8 +445,8 @@ export function sameExpensiveEquipment(t: EquipmentTarget, comp: Partial<Record<
 /** Más de la mitad de los extras caros desconocidos → el comparable pesa menos */
 export function mostlyUnknown(precios: Record<ExtraId, number>, comp: ComparableEquipment | null | undefined, umbral: number): boolean {
   const keys = caros(precios, umbral)
-  // «Probablemente no» cuenta como sabido (el anuncio enumera su equipamiento)
-  const unknown = keys.filter(id => comp?.[id] == null && !isProbablyAbsent(comp, id)).length
+  // «Probablemente no» cuenta como desconocido: una suposición no puede dar más peso a un comparable (eso también movería el precio)
+  const unknown = keys.filter(id => comp?.[id] == null).length
   return unknown * 2 > keys.length
 }
 

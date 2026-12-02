@@ -10,7 +10,7 @@ import { costUsd, HAIKU, type AiUsage } from "./ai"
 import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, isProbablyAbsent, type ComparableEquipment, type ExtraId } from "./equipment"
 
 export interface PhotoOptions {
-  /** Interruptor general: analizar fotos en los recálculos (apagado por defecto). El botón «Analizar fotos» lo hace igualmente */
+  /** Interruptor general: analizar fotos en los recálculos (activado por defecto, con el tope mensual). El botón «Analizar fotos» lo hace igualmente */
   activo: boolean
   maxFotosCoche: number
   maxFotosComparable: number
@@ -22,7 +22,7 @@ export interface PhotoOptions {
   confianzaMin: number
 }
 export const DEFAULT_PHOTO_OPTIONS: PhotoOptions = {
-  activo: false, maxFotosCoche: 6, maxFotosComparable: 3, maxComparables: 8, limiteMensualEur: 10, confianzaMin: 0.8,
+  activo: true, maxFotosCoche: 6, maxFotosComparable: 3, maxComparables: 8, limiteMensualEur: 10, confianzaMin: 0.8,
 }
 export function normalizePhotoOptions(raw: unknown, base: PhotoOptions = DEFAULT_PHOTO_OPTIONS): PhotoOptions {
   const v = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
