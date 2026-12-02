@@ -17,7 +17,7 @@ import {
 } from "../../../lib/spain-prices/apply"
 import { ageInYears, depreciationPercent, type ImportCostSettings } from "../../../lib/import-costs"
 import {
-  combineReadings, comparableEquipment, equipmentFromListingHtml, equipmentFromPasted, equipmentTarget, mergeEquipment, readEquipment, sanitizeEquipment, withPhotos,
+  combineReadings, comparableEquipment, equipmentFromListingHtml, equipmentFromPasted, equipmentTarget, extraPrices, mergeEquipment, photoRule, readEquipment, sanitizeEquipment, withPhotos,
   type ComparableEquipment, type EquipmentReading, type ExtraId, type ExtraPriceRow, type StoredEquipment,
 } from "../../../lib/spain-prices/equipment"
 import {
@@ -195,7 +195,8 @@ export async function recalcCar(
     if (res) { fotosCoche = res.analysis; fotosCocheNuevas = res.nuevo; if (res.usage) usage.push(res.usage) }
   }
   const storedEq = (equipamientoNuevo ?? car.equipamiento) as StoredEquipment | null
-  const minConf = photo?.opts.confianzaMin ?? DEFAULT_PHOTO_OPTIONS.confianzaMin
+  // Regla de las fotos con los precios de los extras de ESTE coche (extras caros: 0,85 o verse en 2 fotos)
+  const minConf = photoRule(photo?.opts ?? DEFAULT_PHOTO_OPTIONS, extraPrices(priceRows, car.marca, car.modelo), saleOpts.equipo?.umbralCaro)
   const conFotos = fotosCoche ? { ...(storedEq ?? { valores: {} }), valores: withPhotos(storedEq?.valores, fotosCoche.extras, minConf) } : storedEq
   if (fotosCoche) {
     // Contradicciones entre el anuncio y las fotos: no se decide sola, se avisa
@@ -620,6 +621,8 @@ function comparablePhotoAnalyzer(client: SupabaseClient, ai: Anthropic, opts: Ph
     max: opts.maxComparables,
     maxFotos: opts.maxFotosComparable,
     minConf: opts.confianzaMin,
+    minConfCaro: opts.confianzaMinCaro,
+    minFotosCaro: opts.minFotosCaro,
     analyze: async (items: { key: string; titulo: string; fotos: string[] }[]) => {
       const out = new Map<string, PhotoExtras>()
       const keyed = await Promise.all(items.map(async it => ({ ...it, clave: await photoCacheKey(`comp:${it.key}`, it.fotos) })))

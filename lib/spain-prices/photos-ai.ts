@@ -2,12 +2,12 @@
 // llantas, pinzas Brembo, enganche…), color, tapicería y daños visibles. Claude Haiku con salida JSON validada.
 //  · Coste: pocas fotos (6 del coche alemán, 3 de cada comparable), ya reducidas (AutoScout24 768×576, Wallapop W640),
 //    caché por anuncio + fotos (no se vuelve a pagar) y tope de gasto al mes (al llegar se apaga solo).
-//  · Reglas: una foto solo cambia un valor que el texto no sabía (o el «probablemente no») y con confianza ≥ 0,8. Si contradice
+//  · Reglas: una foto solo cambia un valor que el texto no sabía (o el «probablemente no») con confianza ≥ 0,8 (en los extras caros, ≥ 0,85 o visto en 2 fotos). Si contradice
 //    al texto, NO decide: queda un aviso. Los daños del coche alemán solo se avisan; no tocan el precio.
 // Sin acceso a la base de datos: la caché, el gasto y el tope los pone quien llama (Worker o script).
 import type Anthropic from "@anthropic-ai/sdk"
 import { costUsd, HAIKU, type AiUsage } from "./ai"
-import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, isProbablyAbsent, type ComparableEquipment, type ExtraId } from "./equipment"
+import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, isProbablyAbsent, photoAccepted, type ComparableEquipment, type ExtraId, type PhotoRule } from "./equipment"
 
 export interface PhotoOptions {
   /** Interruptor general: analizar fotos en los recálculos (activado por defecto, con el tope mensual). El botón «Analizar fotos» lo hace igualmente */
@@ -20,9 +20,13 @@ export interface PhotoOptions {
   limiteMensualEur: number
   /** Confianza mínima para que una foto cambie un valor */
   confianzaMin: number
+  /** Extras caros (≥ 1.000 €): confianza mínima (0,85)… */
+  confianzaMinCaro: number
+  /** …o verse en este número de fotos distintas (2) con la confianza normal */
+  minFotosCaro: number
 }
 export const DEFAULT_PHOTO_OPTIONS: PhotoOptions = {
-  activo: true, maxFotosCoche: 6, maxFotosComparable: 3, maxComparables: 8, limiteMensualEur: 10, confianzaMin: 0.8,
+  activo: true, maxFotosCoche: 6, maxFotosComparable: 3, maxComparables: 8, limiteMensualEur: 10, confianzaMin: 0.8, confianzaMinCaro: 0.85, minFotosCaro: 2,
 }
 export function normalizePhotoOptions(raw: unknown, base: PhotoOptions = DEFAULT_PHOTO_OPTIONS): PhotoOptions {
   const v = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
@@ -34,6 +38,8 @@ export function normalizePhotoOptions(raw: unknown, base: PhotoOptions = DEFAULT
     maxComparables: Math.round(num(v.maxComparables, 0, 16, base.maxComparables)),
     limiteMensualEur: num(v.limiteMensualEur, 0, 500, base.limiteMensualEur),
     confianzaMin: num(v.confianzaMin, 0.5, 1, base.confianzaMin),
+    confianzaMinCaro: num(v.confianzaMinCaro, 0.5, 1, base.confianzaMinCaro ?? DEFAULT_PHOTO_OPTIONS.confianzaMinCaro),
+    minFotosCaro: Math.round(num(v.minFotosCaro, 1, 6, base.minFotosCaro ?? DEFAULT_PHOTO_OPTIONS.minFotosCaro)),
   }
 }
 
@@ -81,8 +87,12 @@ const EXTRA_SCHEMA = {
   type: "object",
   properties: Object.fromEntries(EXTRA_IDS.map(id => [id, {
     type: "object",
-    properties: { valor: VALUE, confianza: { type: "number", description: "0 a 1" } },
-    required: ["valor", "confianza"], additionalProperties: false,
+    properties: {
+      valor: VALUE,
+      confianza: { type: "number", description: "0 a 1" },
+      fotos: { type: "integer", description: "En cuántas fotos distintas se ve lo que dices (0 si no se ve)" },
+    },
+    required: ["valor", "confianza", "fotos"], additionalProperties: false,
   }])),
   required: [...EXTRA_IDS], additionalProperties: false,
 }
@@ -127,12 +137,13 @@ Pistas:
 - gancho: bola de remolque visible en la trasera.
 - paquete_performance: pinzas de freno de gran tamaño con logotipo (Brembo, Akebono…).
 - llantas_19_mas: «si» si las llantas son claramente de 19" o más (neumático de perfil muy bajo); «no» si son claramente pequeñas; si dudas, «no_se».
+Para cada extra di también en cuántas fotos distintas se ve (fotos).
 Ante la duda, «no_se» con confianza baja. No adivines.`
 
 const CAR_EXTRA = `
 Además: color_exterior, tapiceria y danos = golpes, arañazos, abolladuras, piezas rotas o interior muy gastado que se vean (lista corta; vacía si no se ve nada).`
 
-export interface PhotoExtra { valor: boolean | null; confianza: number }
+export interface PhotoExtra { valor: boolean | null; confianza: number; fotos?: number }
 export type PhotoExtras = Partial<Record<ExtraId, PhotoExtra>>
 export interface CarPhotoAnalysis {
   extras: PhotoExtras
@@ -153,7 +164,8 @@ const parseExtras = (raw: any): PhotoExtras => {
     const e = raw?.[id]
     if (!e) continue
     const conf = Math.max(0, Math.min(1, Number(e.confianza) || 0))
-    out[id] = { valor: e.valor === "si" ? true : e.valor === "no" ? false : null, confianza: conf }
+    const n = Number.isInteger(e.fotos) && e.fotos >= 0 ? Math.min(e.fotos, 12) : undefined
+    out[id] = { valor: e.valor === "si" ? true : e.valor === "no" ? false : null, confianza: conf, ...(n != null ? { fotos: n } : {}) }
   }
   return out
 }
@@ -227,14 +239,14 @@ export async function analyzeComparablePhotos(client: Anthropic, items: { id: st
  * confianza ≥ mínimo. Si contradice al anuncio, se queda lo del anuncio y se avisa.
  */
 export function applyPhotosToCar(
-  valores: Record<ExtraId, boolean | null>, fuente: Partial<Record<ExtraId, string>>, fotos: PhotoExtras | null | undefined, minConf: number,
+  valores: Record<ExtraId, boolean | null>, fuente: Partial<Record<ExtraId, string>>, fotos: PhotoExtras | null | undefined, rule: PhotoRule | number,
 ): { valores: Record<ExtraId, boolean | null>; fuente: Partial<Record<ExtraId, string>>; avisos: string[] } {
   const out = { ...valores }
   const src = { ...fuente }
   const avisos: string[] = []
   for (const id of EXTRA_IDS) {
     const p = fotos?.[id]
-    if (!p || p.valor == null || p.confianza < minConf) continue
+    if (!p || !photoAccepted(id, p, rule)) continue
     const cur = out[id]
     if (cur == null) { out[id] = p.valor; src[id] = "foto"; continue }
     if (cur === p.valor) continue
@@ -247,13 +259,13 @@ export function applyPhotosToCar(
  * Comparable: la foto manda sobre lo desconocido y sobre el «probablemente no»; si contradice a lo que dice su texto, no se
  * cambia (se cuenta como contradicción).
  */
-export function applyPhotosToComparable(eq: ComparableEquipment | null | undefined, fotos: PhotoExtras | null | undefined, minConf: number):
+export function applyPhotosToComparable(eq: ComparableEquipment | null | undefined, fotos: PhotoExtras | null | undefined, rule: PhotoRule | number):
   { equipamiento: ComparableEquipment; contradicciones: ExtraId[] } {
   const out: ComparableEquipment = { ...(eq ?? {}) }
   const contradicciones: ExtraId[] = []
   for (const id of EXTRA_IDS) {
     const p = fotos?.[id]
-    if (!p || p.valor == null || p.confianza < minConf) continue
+    if (!p || !photoAccepted(id, p, rule)) continue
     const cur = out[id]
     if (cur == null || isProbablyAbsent(out, id)) {
       out[id] = p.valor
@@ -266,9 +278,9 @@ export function applyPhotosToComparable(eq: ComparableEquipment | null | undefin
 }
 
 /** Texto corto de lo visto en las fotos (para la ficha y el MCP) */
-export function photoSummary(a: CarPhotoAnalysis, minConf: number): string {
-  const seen = EXTRAS.filter(e => a.extras[e.id]?.valor != null && a.extras[e.id]!.confianza >= minConf)
-    .map(e => `${a.extras[e.id]!.valor ? "" : "sin "}${e.short} (${a.extras[e.id]!.confianza.toFixed(2)})`)
+export function photoSummary(a: CarPhotoAnalysis, rule: PhotoRule | number): string {
+  const seen = EXTRAS.filter(e => photoAccepted(e.id, a.extras[e.id], rule))
+    .map(e => `${a.extras[e.id]!.valor ? "" : "sin "}${e.short} (${a.extras[e.id]!.confianza.toFixed(2)}${a.extras[e.id]!.fotos ? `, ${a.extras[e.id]!.fotos} fotos` : ""})`)
   return [
     seen.length ? `En las fotos: ${seen.join(", ")}` : "En las fotos no se ve claro ningún extra",
     a.color_exterior ? `color ${a.color_exterior}` : null,

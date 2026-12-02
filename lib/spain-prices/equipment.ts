@@ -530,18 +530,45 @@ export function equipmentEvidence(texto: string): { id: ExtraId; valor: boolean;
   return out
 }
 
-/** Lo visto en las fotos de un extra (fase 2): sí / no / no se sabe y la confianza (0–1) */
-export type PhotoExtrasLite = Partial<Record<ExtraId, { valor: boolean | null; confianza: number }>>
+/** Lo visto en las fotos de un extra (fase 2): sí / no / no se sabe, la confianza (0–1) y en cuántas fotos se ve */
+export type PhotoExtrasLite = Partial<Record<ExtraId, { valor: boolean | null; confianza: number; fotos?: number }>>
 
 /**
- * Lo leído del anuncio y, donde no decía nada, lo visto en las fotos con confianza suficiente (las contradicciones no se
+ * Cuándo cuenta una foto: confianza ≥ 0,8; en los extras caros (≥ 1.000 €, con los precios de ese coche) hace falta
+ * confianza ≥ 0,85, o ≥ 0,8 y que se vea en 2 fotos distintas. Un número suelto = la misma confianza para todos.
+ */
+export interface PhotoRule { minConf: number; minConfCaro: number; minFotosCaro: number; caros: ExtraId[] }
+
+/** La regla con los precios de este coche (sin precios: los del catálogo) */
+export function photoRule(
+  opts: { confianzaMin?: number; confianzaMinCaro?: number; minFotosCaro?: number } = {},
+  precios?: Record<ExtraId, number> | null, umbralCaro = CARO_DEFAULT,
+): PhotoRule {
+  const p = precios ?? (Object.fromEntries(EXTRAS.map(e => [e.id, e.precio])) as Record<ExtraId, number>)
+  return {
+    minConf: opts.confianzaMin ?? 0.8, minConfCaro: opts.confianzaMinCaro ?? 0.85, minFotosCaro: opts.minFotosCaro ?? 2,
+    caros: EXTRA_IDS.filter(id => p[id] >= umbralCaro),
+  }
+}
+
+/** ¿Cuenta lo visto en las fotos para este extra? */
+export function photoAccepted(id: ExtraId, p: { valor: boolean | null; confianza: number; fotos?: number } | null | undefined, rule: PhotoRule | number): boolean {
+  if (!p || p.valor == null) return false
+  const r = typeof rule === "number" ? { minConf: rule, minConfCaro: rule, minFotosCaro: 1, caros: [] as ExtraId[] } : rule
+  if (p.confianza < r.minConf) return false
+  if (!r.caros.includes(id)) return true
+  return p.confianza >= r.minConfCaro || (p.fotos ?? 0) >= r.minFotosCaro
+}
+
+/**
+ * Lo leído del anuncio y, donde no decía nada, lo visto en las fotos que cumple la regla (las contradicciones no se
  * deciden: se queda lo del anuncio). Lo corregido a mano se pone encima después (mergeEquipment).
  */
-export function withPhotos(valores: Equipment | null | undefined, fotos: PhotoExtrasLite | null | undefined, minConf: number): Equipment {
+export function withPhotos(valores: Equipment | null | undefined, fotos: PhotoExtrasLite | null | undefined, rule: PhotoRule | number): Equipment {
   const out: Equipment = { ...(valores ?? {}) }
   for (const id of EXTRA_IDS) {
     const p = fotos?.[id]
-    if (p && p.valor != null && p.confianza >= minConf && out[id] == null) out[id] = p.valor
+    if (photoAccepted(id, p, rule) && out[id] == null) out[id] = p!.valor
   }
   return out
 }

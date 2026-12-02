@@ -7,7 +7,7 @@ import { useState } from "react"
 import { AlertTriangle, Camera, ChevronDown, ChevronUp, Loader2, RotateCcw, ScanText, Sparkles } from "lucide-react"
 import { toast } from "sonner"
 import type { ClaudeCar } from "@/lib/claude-cars"
-import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, mergeEquipment, withPhotos, type ExtraId } from "@/lib/spain-prices/equipment"
+import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, mergeEquipment, photoAccepted, photoRule, withPhotos, type ExtraId } from "@/lib/spain-prices/equipment"
 import { ventaApi } from "@/components/spain-comparables"
 
 const SOURCE_TEXT: Record<string, string> = {
@@ -22,10 +22,10 @@ export function EquipmentChips({ car, onPatch }: { car: ClaudeCar; onPatch: (cha
   const [busy, setBusy] = useState<string | null>(null)
   const manual = car.equipamiento_manual ?? {}
   const fotos = car.equipamiento_fotos ?? null
-  // Confianza mínima para que una foto cuente (la de los ajustes; 0,8 por defecto)
-  const MIN_CONF = 0.8
+  // Cuándo cuenta una foto: 0,8; en los extras caros (≥ 1.000 €), 0,85 o verse en 2 fotos
+  const MIN_CONF = photoRule()
   const valores = mergeEquipment(withPhotos(car.equipamiento?.valores, fotos?.extras, MIN_CONF), car.equipamiento_manual)
-  const fromPhoto = (id: ExtraId) => !(id in manual) && car.equipamiento?.valores?.[id] == null && fotos?.extras?.[id]?.valor != null && fotos.extras[id]!.confianza >= MIN_CONF
+  const fromPhoto = (id: ExtraId) => !(id in manual) && car.equipamiento?.valores?.[id] == null && photoAccepted(id, fotos?.extras?.[id], MIN_CONF)
   const si = EXTRA_IDS.filter(id => valores[id] === true).length
   const no = EXTRA_IDS.filter(id => valores[id] === false).length
   const nivel = car.ajuste_equipamiento?.nivel
@@ -102,7 +102,7 @@ export function EquipmentChips({ car, onPatch }: { car: ClaudeCar; onPatch: (cha
                 {EXTRA_IDS.filter(id => fotos.extras?.[id]?.valor != null).map(id => `${fotos.extras[id]!.valor ? "" : "sin "}${EXTRA_BY_ID[id].short} (${fotos.extras[id]!.confianza.toFixed(2)})`).join(" · ") || "No se ve claro ningún extra"}
                 {fotos.color_exterior ? ` · color ${fotos.color_exterior}` : ""}{fotos.tapiceria ? ` · tapicería ${fotos.tapiceria}` : ""}
               </p>
-              <p className="text-muted-foreground/80">Solo cuentan con confianza 0,8 o más y donde el anuncio no decía nada (📷 en el chip).</p>
+              <p className="text-muted-foreground/80">Solo cuentan con confianza 0,8 o más (en los extras caros, 0,85 o visto en 2 fotos) y donde el anuncio no decía nada (📷 en el chip).</p>
               {fotos.danos?.length > 0 && (
                 <p className="flex gap-1 text-warning"><AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" /> Daños visibles (no cambian el precio, revísalos): {fotos.danos.map(d => `${d.descripcion}${d.foto ? ` (foto ${d.foto})` : ""}`).join("; ")}</p>
               )}

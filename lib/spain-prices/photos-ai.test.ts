@@ -45,3 +45,29 @@ describe("fotos: qué cuenta", () => {
     expect(r.contradicciones).toEqual(["cuero"])
   })
 })
+
+describe("fotos: extras caros más exigentes", async () => {
+  const { photoRule, photoAccepted } = await import("./equipment")
+  const rule = photoRule()
+  it("extra caro (techo 1.100 €): 0,8 en una foto no basta; 0,85 sí; 0,8 en 2 fotos sí", () => {
+    expect(photoAccepted("techo_panoramico", { valor: true, confianza: 0.8, fotos: 1 }, rule)).toBe(false)
+    expect(photoAccepted("techo_panoramico", { valor: true, confianza: 0.85, fotos: 1 }, rule)).toBe(true)
+    expect(photoAccepted("techo_panoramico", { valor: false, confianza: 0.8, fotos: 2 }, rule)).toBe(true)
+    expect(photoAccepted("techo_panoramico", { valor: true, confianza: 0.75, fotos: 3 }, rule)).toBe(false)
+  })
+  it("extra barato (llantas 600 €): 0,8 en una foto basta", () => {
+    expect(photoAccepted("llantas_19_mas", { valor: true, confianza: 0.8, fotos: 1 }, rule)).toBe(true)
+  })
+  it("con los precios del coche: si el techo de un Porsche vale 2.500 €, es caro; si el gancho vale 1.200 €, también", () => {
+    const precios = { ...Object.fromEntries(["techo_panoramico", "cuero", "asientos_cubo", "head_up", "matrix_led", "sonido_premium", "suspension_adaptativa", "camara_360", "acc", "gancho", "paquete_performance", "llantas_19_mas"].map(k => [k, 500])), gancho: 1200 } as any
+    const r = photoRule(undefined, precios)
+    expect(r.caros).toEqual(["gancho"])
+    expect(photoAccepted("gancho", { valor: true, confianza: 0.82, fotos: 1 }, r)).toBe(false)
+    expect(photoAccepted("techo_panoramico", { valor: true, confianza: 0.82, fotos: 1 }, r)).toBe(true)
+  })
+  it("comparable: un techo visto con 0,8 en una sola foto no cambia nada", () => {
+    const r = applyPhotosToComparable({ probable_no: ["techo_panoramico"] }, { techo_panoramico: { valor: true, confianza: 0.8, fotos: 1 } }, rule)
+    expect(r.equipamiento.techo_panoramico).toBeUndefined()
+    expect(r.equipamiento.probable_no).toEqual(["techo_panoramico"])
+  })
+})

@@ -149,7 +149,7 @@ export function EquipmentSettings() {
 
 // --- Fotos con IA (fase 2) ----------------------------------------------------------------------------------------------
 
-const PHOTO_DEFAULTS = { activo: true, maxFotosCoche: 6, maxFotosComparable: 3, maxComparables: 8, limiteMensualEur: 10, confianzaMin: 0.8 }
+const PHOTO_DEFAULTS = { activo: true, maxFotosCoche: 6, maxFotosComparable: 3, maxComparables: 8, limiteMensualEur: 10, confianzaMin: 0.8, confianzaMinCaro: 0.85, minFotosCaro: 2 }
 type PhotoOpts = typeof PHOTO_DEFAULTS
 const PHOTO_FIELDS: { key: Exclude<keyof PhotoOpts, "activo">; label: string; help: string }[] = [
   { key: "maxFotosCoche", label: "Fotos del coche", help: "Fotos del coche alemán que se analizan (las más útiles por su posición en la galería)." },
@@ -157,6 +157,8 @@ const PHOTO_FIELDS: { key: Exclude<keyof PhotoOpts, "activo">; label: string; he
   { key: "maxComparables", label: "Comparables por recálculo", help: "Como mucho, cuántos comparables se analizan en cada recálculo (solo los que tienen algún extra sin saber)." },
   { key: "limiteMensualEur", label: "Tope al mes (€)", help: "Al llegar, se apaga solo y te avisa." },
   { key: "confianzaMin", label: "Confianza mínima", help: "Una foto solo cuenta si la IA está así de segura (0,8 = 80 %)." },
+  { key: "confianzaMinCaro", label: "Confianza extras caros", help: "En los extras de 1.000 € o más (techo, cuero, asientos de cubo, Matrix, Performance), la foto cuenta con esta confianza…" },
+  { key: "minFotosCaro", label: "…o visto en (fotos)", help: "…o si se ve en este número de fotos distintas con la confianza mínima normal." },
 ]
 
 /** Interruptor «Analizar fotos con IA», sus límites y el gasto de este mes */

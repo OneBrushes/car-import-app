@@ -7,7 +7,7 @@ import { ageInYears, depreciationPercent } from "../lib/import-costs"
 import { costUsd, makeAnthropic, type AiUsage } from "../lib/spain-prices/ai"
 import { normalizeSaleOptions, SALE_SETTINGS_KEY } from "../lib/spain-prices/apply"
 import type { Classification } from "../lib/spain-prices/classify"
-import { equipmentTarget, mergeEquipment, withPhotos, type ExtraPriceRow, type StoredEquipment } from "../lib/spain-prices/equipment"
+import { equipmentTarget, mergeEquipment, photoRule, withPhotos, type ExtraPriceRow, type StoredEquipment } from "../lib/spain-prices/equipment"
 import { DEFAULT_OPTIONS, estimate } from "../lib/spain-prices/estimate"
 import { analyzeCarPhotos, analyzeComparablePhotos, applyPhotosToCar, photoSummary, pickPhotos, USD_TO_EUR, type PhotoExtras } from "../lib/spain-prices/photos-ai"
 import { runPipeline } from "../lib/spain-prices/pipeline"
@@ -42,10 +42,10 @@ async function main() {
   usage.push(u)
   if (!result) throw new Error("La IA no ha devuelto un JSON válido")
   console.log(`  ${((Date.now() - t0) / 1000).toFixed(1)} s · ${u.input_tokens} tokens de entrada, ${u.output_tokens} de salida`)
-  console.log("  " + photoSummary(result, 0.8))
-  for (const [k, v] of Object.entries(result.extras)) if (v?.valor != null) console.log(`    ${k}: ${v.valor ? "sí" : "no"} (${v.confianza})`)
+  console.log("  " + photoSummary(result, photoRule()))
+  for (const [k, v] of Object.entries(result.extras)) if (v?.valor != null) console.log(`    ${k}: ${v.valor ? "sí" : "no"} (${v.confianza}, ${v.fotos ?? "?"} fotos)`)
   const stored = car.equipamiento as StoredEquipment | null
-  const avisos = applyPhotosToCar(mergeEquipment(stored?.valores, null), stored?.fuente ?? {}, result.extras, 0.8).avisos
+  const avisos = applyPhotosToCar(mergeEquipment(stored?.valores, null), stored?.fuente ?? {}, result.extras, photoRule()).avisos
   if (avisos.length) console.log("  Avisos:\n    " + avisos.join("\n    "))
 
   // 2) Comparables: pipeline con el análisis de fotos (caché en memoria: la 2.ª vez no se paga)
@@ -79,7 +79,7 @@ async function main() {
       return out
     },
   }
-  const equipo = equipmentTarget({ ...car, equipamiento: { ...(stored ?? { valores: {} }), valores: withPhotos(stored?.valores, result.extras, 0.8) } }, priceRows, depreciationPercent, ageInYears)
+  const equipo = equipmentTarget({ ...car, equipamiento: { ...(stored ?? { valores: {} }), valores: withPhotos(stored?.valores, result.extras, photoRule(undefined, equipmentTarget({ ...car, equipamiento: stored }, priceRows, depreciationPercent, ageInYears).precios)) } }, priceRows, depreciationPercent, ageInYears)
   const deps = { fetchText, classifyAI: async (k: string) => memo.get(k) ?? null, prefetchAI, equipmentDetails: { load: async () => new Map(), save: () => { }, max: 5 }, photoAnalysis, log: (m: string) => console.log("  " + m) }
   const sinFotos = await runPipeline({ ...car, equipo }, { ...deps, photoAnalysis: undefined }, opts)
   const conFotos = await runPipeline({ ...car, equipo }, deps, opts)

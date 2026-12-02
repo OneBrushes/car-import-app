@@ -4,7 +4,7 @@
 import { classifyPrompt } from "./ai"
 import { classifyFuel, classifyText, isMhev, listingFuel, mergeClassification, modelMatcher, type Classification, type BodyType } from "./classify"
 import {
-  caros, combineReadings, comparableEquipment, equipmentFromAs24Detail, readEquipment, type EquipmentReading, type EquipmentTarget, type ExtraId,
+  caros, combineReadings, comparableEquipment, equipmentFromAs24Detail, photoRule, readEquipment, type EquipmentReading, type EquipmentTarget, type ExtraId,
 } from "./equipment"
 import { applyPhotosToComparable, pickPhotos, sizedPhotoUrl, type PhotoExtras } from "./photos-ai"
 import { estimate, DEFAULT_OPTIONS, type Comparable, type EstimateOptions, type EstimateResult, type Target } from "./estimate"
@@ -62,6 +62,9 @@ export interface PipelineDeps {
     max: number
     maxFotos: number
     minConf: number
+    /** Extras caros: confianza 0,85 o verse en 2 fotos */
+    minConfCaro?: number
+    minFotosCaro?: number
   }
 }
 
@@ -307,12 +310,13 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
       if (todo.length) {
         try {
           const seen = await ph.analyze(todo.map(c => ({ key: k(c), titulo: c.titulo, fotos: pickPhotos(c.fotos!, ph.maxFotos).map(sizedPhotoUrl) })))
+          const rule = photoRule({ confianzaMin: ph.minConf, confianzaMinCaro: ph.minConfCaro, minFotosCaro: ph.minFotosCaro }, target.equipo.precios, umbral)
           let changed = 0
           let contra = 0
           for (const c of todo) {
             const p = seen.get(k(c))
             if (!p) continue
-            const r = applyPhotosToComparable(c.equipamiento, p, ph.minConf)
+            const r = applyPhotosToComparable(c.equipamiento, p, rule)
             if (JSON.stringify(r.equipamiento) !== JSON.stringify(c.equipamiento)) changed++
             contra += r.contradicciones.length
             c.equipamiento = r.equipamiento

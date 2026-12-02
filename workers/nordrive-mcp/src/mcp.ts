@@ -45,7 +45,7 @@ import type { Env } from "./env"
 import { recalcNow, startRecalcAll } from "./venta"
 import { SUMMARY_HEADER, beforeRecalc, filterRecalcChanges, isLikelyDuplicate, keepSalePrice, shortCarLine, summaryLine, type HistoryRow } from "../../../lib/claude-car-summary"
 import { BODY_LABELS, BODY_TYPES } from "../../../lib/spain-prices/classify"
-import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, mergeEquipment, sanitizeEquipment, withPhotos, type ExtraId, type StoredEquipment } from "../../../lib/spain-prices/equipment"
+import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, mergeEquipment, photoRule, sanitizeEquipment, withPhotos, type ExtraId, type StoredEquipment } from "../../../lib/spain-prices/equipment"
 import { DEFAULT_PHOTO_OPTIONS, photoSummary, type CarPhotoAnalysis } from "../../../lib/spain-prices/photos-ai"
 
 // --- Esquemas ---------------------------------------------------------------------------------------------------------
@@ -127,11 +127,11 @@ function manualEquipment(current: unknown, incoming: unknown): Record<string, bo
 function equipmentLines(car: ClaudeCar): string[] {
     const c = car as ClaudeCar & { equipamiento?: StoredEquipment | null; equipamiento_manual?: Record<string, boolean | null> | null; ajuste_equipamiento?: { linea?: string } | null; equipamiento_fotos?: CarPhotoAnalysis | null }
     const fotos = c.equipamiento_fotos ?? null
-    const valores = mergeEquipment(withPhotos(c.equipamiento?.valores, fotos?.extras, DEFAULT_PHOTO_OPTIONS.confianzaMin), c.equipamiento_manual)
+    const valores = mergeEquipment(withPhotos(c.equipamiento?.valores, fotos?.extras, photoRule(DEFAULT_PHOTO_OPTIONS)), c.equipamiento_manual)
     const txt = EXTRA_IDS.map(id => `${EXTRA_BY_ID[id].short} ${valores[id] === true ? "sí" : valores[id] === false ? "no" : "?"}`).join(", ")
     const out = [`Equipamiento del coche: ${txt}${c.equipamiento?.origen ? ` (leído de ${c.equipamiento.origen}${c.equipamiento_manual ? "; con correcciones a mano" : ""})` : c.equipamiento_manual ? " (a mano)" : ""}. Si algo no es correcto, corrígelo con actualizar_coche (equipamiento) y vuelve a recalcular`]
     if (fotos) {
-        out.push(photoSummary(fotos, DEFAULT_PHOTO_OPTIONS.confianzaMin))
+        out.push(photoSummary(fotos, photoRule(DEFAULT_PHOTO_OPTIONS)))
         if (fotos.avisos?.length) out.push(...fotos.avisos.map(a => `⚠️ ${a}`))
     }
     if (c.ajuste_equipamiento?.linea) out.push(c.ajuste_equipamiento.linea)
