@@ -64,10 +64,38 @@ export function wallapopKeywords(q: CarQuery): string[] {
   const engine = engineToken(q.version)
   const base = [marca, engine && /^[A-Z]{1,3} \d{3}/.test(engine) ? engine : `${modelo} ${engine ?? ""}`].join(" ").replace(/\s+/g, " ").trim()
   const extra = q.carroceria ? BODY_KEYWORD[q.carroceria] : undefined
-  // Dos búsquedas cuando la carrocería ayuda (p. ej. «mercedes c 220 d familiar» y «mercedes c 220 d estate»)
-  if (q.carroceria === "familiar") return [`${base} estate`, `${base} familiar`].map(s => s.toLowerCase())
+  // Dos búsquedas cuando la carrocería ayuda: la palabra de la marca («avant», «touring», «estate»…) y «familiar»
+  if (q.carroceria === "familiar") return [`${base} ${estateWord(q.marca)}`, `${base} familiar`].map(s => s.toLowerCase())
   return [extra ? `${base} ${extra}` : base].map(s => s.toLowerCase())
 }
+
+/** Cómo llama cada marca a su familiar (es lo que pone la gente en el título del anuncio) */
+export function estateWord(marca: string): string {
+  const m = marca.toLowerCase()
+  if (/audi/.test(m)) return "avant"
+  if (/bmw/.test(m)) return "touring"
+  if (/volkswagen|^vw/.test(m)) return "variant"
+  if (/skoda/.test(m)) return "combi"
+  if (/seat|cupra/.test(m)) return "st"
+  if (/opel/.test(m)) return "sports tourer"
+  if (/ford/.test(m)) return "sportbreak"
+  if (/peugeot|citro/.test(m)) return "sw"
+  return "estate"
+}
+
+/**
+ * Búsqueda amplia: solo marca y modelo («audi rs6», «mercedes c»). Wallapop exige que el anuncio tenga TODAS las palabras,
+ * así que las búsquedas concretas («audi rs6 4.0 tfsi familiar») a veces devuelven muy poco. La versión, la carrocería y la
+ * potencia las filtra después el programa anuncio a anuncio.
+ */
+export function wallapopBroadKeywords(q: CarQuery): string {
+  const marca = q.marca.replace(/-benz/i, "").trim()
+  const modelo = q.modelo.replace(/^clase\s+/i, "").replace(/\b(sportback|coupe|coupé|estate|avant|touring|variant|berlina|familiar)\b/gi, "").trim()
+  return `${marca} ${modelo}`.replace(/\s+/g, " ").trim().toLowerCase()
+}
+
+/** Con menos anuncios que esto en las búsquedas concretas de Wallapop, se hace también la amplia */
+export const WALLAPOP_MIN_RESULTS = 25
 
 export function wallapopUrl(keywords: string, anio: number | null, order: "most_relevance" | "price_low_to_high" | "newest" = "most_relevance", nextPage?: string): string {
   const p = new URLSearchParams({

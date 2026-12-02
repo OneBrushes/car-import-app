@@ -5,7 +5,7 @@ import { classifyPrompt } from "./ai"
 import { classifyFuel, classifyText, isMhev, listingFuel, mergeClassification, modelMatcher, type Classification, type BodyType } from "./classify"
 import { estimate, DEFAULT_OPTIONS, type Comparable, type EstimateOptions, type EstimateResult, type Target } from "./estimate"
 import {
-  WALLAPOP_HEADERS, as24ModelSlugs, as24Url, bestCochesNetSlug, cochesNetMakeUrl, cochesNetModelSlugs, cochesNetPaths, cochesNetUrl, parseAs24, parseCochesNet, parseWallapop, wallapopKeywords, wallapopUrl, type CarQuery, type SpainListing,
+  WALLAPOP_HEADERS, WALLAPOP_MIN_RESULTS, wallapopBroadKeywords, as24ModelSlugs, as24Url, bestCochesNetSlug, cochesNetMakeUrl, cochesNetModelSlugs, cochesNetPaths, cochesNetUrl, parseAs24, parseCochesNet, parseWallapop, wallapopKeywords, wallapopUrl, type CarQuery, type SpainListing,
 } from "./sources"
 
 export interface CarInput {
@@ -106,7 +106,15 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
 
   // 2) Wallapop
   const listings: SpainListing[] = []
-  for (const kw of wallapopKeywords(q)) {
+  // Búsquedas concretas y, si traen poco, la amplia (marca y modelo): Wallapop exige todas las palabras en el anuncio
+  const keywords = wallapopKeywords(q)
+  const broad = wallapopBroadKeywords(q)
+  for (let k = 0; k < keywords.length + 1; k++) {
+    if (k === keywords.length) {
+      if (listings.length >= WALLAPOP_MIN_RESULTS || keywords.includes(broad) || avisos.some(a => a.startsWith("Wallapop"))) break
+      keywords.push(broad)
+    }
+    const kw = keywords[k]
     let next: string | undefined
     for (let page = 0; page < MAX_WALLAPOP_PAGES; page++) {
       const url = wallapopUrl(kw, q.anio, "most_relevance", next)

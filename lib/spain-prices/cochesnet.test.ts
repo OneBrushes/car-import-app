@@ -68,3 +68,16 @@ describe("coches.net", () => {
     expect(cochesNetPaths({ marca: "Alfa Romeo", modelo: "Giulia", version: null, anio: 2020, carroceria: "berlina" })).toEqual(["alfa_romeo/giulia"])
   })
 })
+
+describe("Wallapop: palabras de búsqueda", async () => {
+  const { wallapopKeywords, wallapopBroadKeywords } = await import("./sources")
+  it("familiares con la palabra de cada marca", () => {
+    expect(wallapopKeywords({ marca: "Audi", modelo: "RS6", version: "4.0 TFSI quattro", anio: 2020, carroceria: "familiar" })[0]).toBe("audi rs6 4.0 tfsi avant")
+    expect(wallapopKeywords({ marca: "BMW", modelo: "Serie 3", version: "320d Touring", anio: 2019, carroceria: "familiar" })[0]).toMatch(/touring$/)
+    expect(wallapopKeywords({ marca: "Mercedes-Benz", modelo: "Clase C", version: "C 220 d Estate", anio: 2019, carroceria: "familiar" })[0]).toBe("mercedes c 220 d estate")
+  })
+  it("búsqueda amplia: solo marca y modelo", () => {
+    expect(wallapopBroadKeywords({ marca: "Audi", modelo: "RS6 Avant", version: null, anio: 2020, carroceria: "familiar" })).toBe("audi rs6")
+    expect(wallapopBroadKeywords({ marca: "Mercedes-Benz", modelo: "Clase C", version: null, anio: 2019, carroceria: "berlina" })).toBe("mercedes c")
+  })
+})
