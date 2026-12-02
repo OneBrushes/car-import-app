@@ -21,8 +21,6 @@ import { toast } from "sonner"
 import { supabase } from "@/lib/supabase"
 import { useAuth } from "@/components/auth-provider"
 import { Badge } from "@/components/ui/badge"
-import { RevisionBadge, RevisionButton, useRevisionIndicators } from "@/components/revision/revision-indicator"
-import type { RevisionIndicator } from "@/lib/revision-coche"
 import { Button } from "@/components/ui/button"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { formatEUR } from "@/lib/import-costs"
@@ -212,8 +210,6 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
   const [busyId, setBusyId] = useState<string | null>(null)
   const [logs, setLogs] = useState<McpLog[] | null>(null)
   const [showLogs, setShowLogs] = useState(false)
-  // Revisión del coche (checklist en el concesionario): indicador de cada coche
-  const revisions = useRevisionIndicators(isActive)
 
   const load = useCallback(async () => {
     let res = await supabase.from("coches_claude").select("*, contactos:contactos_claude(*)").order("created_at", { ascending: false })
@@ -501,7 +497,6 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
               onState={estado => setState(car, estado)}
               onMove={() => moveToMyCars(car)}
               onPatch={changes => patch(car.id, changes)}
-              revision={revisions.available ? revisions.forCar({ cocheClaudeId: car.id }) : null}
             />
           ))}
         </div>
@@ -510,14 +505,12 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
   )
 }
 
-function ClaudeCarCard({ car, busy, onState, onMove, onPatch, revision }: {
+function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
   car: ClaudeCar
   busy: boolean
   onState: (estado: ClaudeCarState) => void
   onMove: () => void
   onPatch: (changes: Partial<ClaudeCar>) => void
-  /** Indicador de la revisión del coche (null = no disponible: no es el dueño o falta el SQL) */
-  revision: RevisionIndicator | null
 }) {
   const [open, setOpen] = useState(false)
   const [viewerIndex, setViewerIndex] = useState<number | null>(null)
@@ -586,15 +579,12 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch, revision }: {
   const href = car.url.startsWith("http") ? car.url : `https://${car.url}`
   const discarded = isClosedClaudeCar(car.estado)
   const sold = car.estado === "retirado"
-  // «Revisión del coche»: en negociación o reservado (o si ya tiene alguna)
-  const showRevision = revision != null && (car.estado === "negociacion" || car.estado === "reservado" || revision !== "sin_revision")
 
   return (
     <div className={`group relative overflow-hidden rounded-xl border bg-card shadow-xs transition-all hover:shadow-md ${discarded ? "opacity-70 hover:opacity-100" : ""}`}>
       <div className="absolute left-2.5 top-2.5 z-10 flex flex-wrap gap-1">
         <Badge className={`border-transparent shadow-sm ${STATE_STYLES[car.estado]}`} title={sold && car.retirado_en ? `Desde el ${new Date(car.retirado_en).toLocaleDateString("es-ES")}` : undefined}>{stateLabel(car.estado)}</Badge>
         {car.movido_a && <Badge variant="secondary" className="bg-background/90 shadow-sm backdrop-blur">En mis coches</Badge>}
-        {showRevision && <RevisionBadge indicator={revision!} />}
         {lastContact && (
           waitingSince ? (
             <Badge className={`border-transparent shadow-sm ${followUp ? "bg-warning text-warning-foreground" : "bg-background/90 text-foreground backdrop-blur"}`} title={followUp ? "Sin respuesta: toca insistir" : undefined}>
@@ -851,8 +841,6 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch, revision }: {
             {CLAUDE_CAR_STATES.map(s => <SelectItem key={s} value={s}>{stateLabel(s)}</SelectItem>)}
           </SelectContent>
         </Select>
-
-        {showRevision && <RevisionButton cocheClaudeId={car.id} indicator={revision!} className="w-full" />}
 
         <div className="flex flex-wrap gap-1.5">
           <Button size="sm" className="flex-1" onClick={onMove} disabled={busy || !!car.movido_a} title={car.movido_a ? "Ya está en tus coches" : undefined}>

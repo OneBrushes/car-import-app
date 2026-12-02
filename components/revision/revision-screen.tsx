@@ -171,7 +171,7 @@ export function RevisionScreen({ id, backend, compradoId, onBack, onDeleted }: {
                 </div>
                 <nav className="grid grid-cols-3 border-t text-sm font-medium" aria-label="Partes de la revisión">
                     {(["checklist", "mediciones", "resultado"] as Tab[]).map(t => (
-                        <button key={t} type="button" onClick={() => { setTab(t); window.scrollTo({ top: 0 }) }}
+                        <button key={t} type="button" onClick={() => { setTab(t); const box = document.querySelector("[data-revision-scroll]"); if (box) box.scrollTo({ top: 0 }); else window.scrollTo({ top: 0 }) }}
                             className={`min-h-11 border-b-2 ${tab === t ? "border-primary text-foreground" : "border-transparent text-muted-foreground"}`}>
                             {t === "checklist" ? `Checklist` : t === "mediciones" ? "Km y pintura" : `Resultado${stats.fallos ? ` (${stats.fallos})` : ""}`}
                         </button>

@@ -5,12 +5,12 @@ import { ClipboardCheck } from "lucide-react"
 import { supabase } from "@/lib/supabase"
 import { INDICATOR_LABELS, REVISIONS_TABLE, revisionIndicator, type Revision, type RevisionIndicator } from "@/lib/revision-coche"
 
-type Row = Pick<Revision, "coche_claude_id" | "comprado_id" | "fecha" | "created_at" | "veredicto" | "finalizada_en">
+type Row = Pick<Revision, "coche_claude_id" | "comprado_id" | "importado_id" | "fecha" | "created_at" | "veredicto" | "finalizada_en">
 
 export interface RevisionIndicators {
     /** El usuario puede usar las revisiones (dueño de Claude y tablas creadas) */
     available: boolean
-    forCar: (ref: { cocheClaudeId?: string | null; compradoId?: string | null }) => RevisionIndicator
+    forCar: (ref: { cocheClaudeId?: string | null; compradoId?: string | null; importadoId?: string | null }) => RevisionIndicator
     reload: () => void
 }
 
@@ -22,7 +22,7 @@ export function useRevisionIndicators(enabled = true): RevisionIndicators {
         if (!enabled) return
         const owner = await supabase.rpc("is_claude_owner")
         if (owner.error || owner.data !== true) { setAvailable(false); return }
-        const { data, error } = await supabase.from(REVISIONS_TABLE).select("coche_claude_id, comprado_id, fecha, created_at, veredicto, finalizada_en")
+        const { data, error } = await supabase.from(REVISIONS_TABLE).select("coche_claude_id, comprado_id, importado_id, fecha, created_at, veredicto, finalizada_en")
         if (error) { setAvailable(false); return }
         setRows((data ?? []) as Row[])
         setAvailable(true)
@@ -35,8 +35,9 @@ export function useRevisionIndicators(enabled = true): RevisionIndicators {
         window.addEventListener("pageshow", on)
         return () => { document.removeEventListener("visibilitychange", on); window.removeEventListener("pageshow", on) }
     }, [load])
-    const forCar = useCallback((ref: { cocheClaudeId?: string | null; compradoId?: string | null }) =>
-        revisionIndicator(rows.filter(r => (ref.cocheClaudeId && r.coche_claude_id === ref.cocheClaudeId) || (ref.compradoId && r.comprado_id === ref.compradoId))), [rows])
+    const forCar = useCallback((ref: { cocheClaudeId?: string | null; compradoId?: string | null; importadoId?: string | null }) =>
+        revisionIndicator(rows.filter(r => (ref.cocheClaudeId && r.coche_claude_id === ref.cocheClaudeId) || (ref.compradoId && r.comprado_id === ref.compradoId)
+            || (ref.importadoId && r.importado_id === ref.importadoId))), [rows])
     return { available, forCar, reload: load }
 }
 

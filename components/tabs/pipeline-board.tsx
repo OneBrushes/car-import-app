@@ -1,7 +1,7 @@
 "use client"
 
 import { useEffect, useMemo, useState } from "react"
-import { Ban, Car as CarIcon, Eye, EyeOff, Loader2, RotateCcw } from "lucide-react"
+import { Ban, Car as CarIcon, ClipboardCheck, Eye, EyeOff, Loader2, RotateCcw } from "lucide-react"
 import { toast } from "sonner"
 import { supabase } from "@/lib/supabase"
 import { useAuth } from "@/components/auth-provider"
@@ -14,6 +14,9 @@ import { cn } from "@/lib/utils"
 import { loadClientCars, type ClientCarInfo } from "@/lib/client-cars"
 import { loadPurchasePhotos, type PurchasePhoto } from "@/lib/purchase-photos"
 import { PurchasePanel } from "@/components/purchase-panel"
+import { RevisionBadge, useRevisionIndicators } from "@/components/revision/revision-indicator"
+import { RevisionModal } from "@/components/revision/revision-app"
+import type { CarRef } from "@/lib/revision-api"
 
 type ImportedStage = "found" | "contacted" | "negotiating"
 type LogisticStage = "reserved" | "purchased" | "in_transit" | "homologation" | "detailing" | "ready"
@@ -83,6 +86,9 @@ export function PipelineBoard({ isActive = true, embedded = false }: { isActive?
   /** Fase en la que entra el coche al pasarlo de importación: comprado o reservado (señal pagada) */
   const [buyStage, setBuyStage] = useState<"purchased" | "reserved">("purchased")
   const [sellCar, setSellCar] = useState<any | null>(null)
+  /** Revisión del coche (checklist en el concesionario): coches en «Negociando» y «Reservado» */
+  const revisions = useRevisionIndicators(isActive)
+  const [revisionCar, setRevisionCar] = useState<(CarRef & { titulo?: string }) | null>(null)
 
   const companyRole = ["importador", "admin", "super_admin"].includes(profile?.role || "")
 
@@ -284,6 +290,11 @@ export function PipelineBoard({ isActive = true, embedded = false }: { isActive?
     toast.info("Un coche comprado no puede volver a importación")
   }
 
+  /** Coche de la tarjeta para la revisión (Importación en «Negociando», Comprados en «Reservado») */
+  const revisionRef = (card: BoardCard): CarRef => card.table === "imported_cars"
+    ? { importadoId: card.id }
+    : { compradoId: card.id, cocheClaudeId: card.raw.coche_claude_id ?? null, importadoId: card.raw.imported_car_id ?? null }
+
   const openCard = (card: BoardCard) => {
     // Coches de Comprados: ficha en un panel lateral, sin salir del tablero
     if (card.table === "inventory_cars") { setPanelId(card.id); return }
@@ -425,6 +436,22 @@ export function PipelineBoard({ isActive = true, embedded = false }: { isActive?
                             )}
                           </span>
                         </div>
+                        {revisions.available && (card.stage === "negotiating" || card.stage === "reserved") && !discarded && (() => {
+                          const ref = revisionRef(card)
+                          const indicator = revisions.forCar(ref)
+                          return (
+                            <button
+                              type="button"
+                              draggable={false}
+                              onClick={e => { e.stopPropagation(); setRevisionCar({ ...ref, titulo: card.title }) }}
+                              className="mt-2 flex min-h-9 w-full items-center justify-between gap-2 rounded-md border bg-background px-2 text-xs font-medium hover:bg-accent"
+                              title="Checklist de inspección del coche"
+                            >
+                              <span className="inline-flex items-center gap-1.5"><ClipboardCheck className="h-3.5 w-3.5" /> Revisión</span>
+                              <RevisionBadge indicator={indicator} className="px-1.5 py-0 text-[10px] shadow-none" />
+                            </button>
+                          )
+                        })()}
                       </div>
                     )
                   })}
@@ -441,6 +468,8 @@ export function PipelineBoard({ isActive = true, embedded = false }: { isActive?
       </div>
 
       <PurchasePanel carId={panelId} onClose={() => setPanelId(null)} onChanged={() => load(true)} />
+
+      <RevisionModal car={revisionCar} onClose={() => { setRevisionCar(null); revisions.reload() }} />
 
       <MarkAsBoughtModal
         isOpen={!!buyCarId}

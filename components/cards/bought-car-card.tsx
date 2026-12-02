@@ -11,8 +11,6 @@ import { ClientRouteUpdater } from "@/components/client-route-updater"
 import { supabase } from "@/lib/supabase"
 import { toast } from "sonner"
 import { EXPENSE_CATEGORIES, purchaseTotals } from "@/lib/purchases"
-import { RevisionBadge, RevisionButton } from "@/components/revision/revision-indicator"
-import type { RevisionIndicator } from "@/lib/revision-coche"
 
 interface BoughtCarCardProps {
   car: any
@@ -26,11 +24,9 @@ interface BoughtCarCardProps {
   onChanged?: () => void
   /** Abrir la ficha del coche (panel lateral) */
   onOpen?: () => void
-  /** Indicador de la revisión del coche (null = no disponible) */
-  revision?: RevisionIndicator | null
 }
 
-export function BoughtCarCard({ car, onAddExpense, onRemoveExpense, onMarkAsSold, onDelete, onUpdateCar, onPrintInvoice, onChanged, onOpen, revision = null }: BoughtCarCardProps) {
+export function BoughtCarCard({ car, onAddExpense, onRemoveExpense, onMarkAsSold, onDelete, onUpdateCar, onPrintInvoice, onChanged, onOpen }: BoughtCarCardProps) {
   const [isExpanded, setIsExpanded] = useState(false)
   const [isDocsOpen, setIsDocsOpen] = useState(false)
   const [isPortalOpen, setIsPortalOpen] = useState(false)
@@ -182,7 +178,6 @@ export function BoughtCarCard({ car, onAddExpense, onRemoveExpense, onMarkAsSold
             {car.publicado_web && car.status !== "sold" && (
               <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-success/10 text-success">🌐 En la web</span>
             )}
-            {revision != null && (reserved || revision !== "sin_revision") && <RevisionBadge indicator={revision} className="shadow-none" />}
             {car.invoice_number && (
               <span className="px-2 py-0.5 rounded-full text-xs font-medium bg-muted text-muted-foreground">{car.invoice_number}</span>
             )}
@@ -286,12 +281,6 @@ export function BoughtCarCard({ car, onAddExpense, onRemoveExpense, onMarkAsSold
           </>
         )}
       </div>
-
-      {revision != null && (reserved || revision !== "sin_revision") && (
-        <div className="border-b px-4 py-2">
-          <RevisionButton cocheClaudeId={car.coche_claude_id} compradoId={car.id} indicator={revision} className="w-full sm:w-auto" />
-        </div>
-      )}
 
       <div className={`grid ${car.status === "sold" && onPrintInvoice ? "grid-cols-4" : "grid-cols-3"} text-sm border-b`}>
           <button onClick={() => setIsDocsOpen(true)} className="py-2.5 flex items-center justify-center gap-2 hover:bg-accent font-medium transition-colors border-r">

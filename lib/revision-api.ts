@@ -22,7 +22,7 @@ export interface TemplateSection {
     puntos: TemplatePoint[]
 }
 
-export interface CarRef { cocheClaudeId?: string | null; compradoId?: string | null }
+export interface CarRef { cocheClaudeId?: string | null; compradoId?: string | null; importadoId?: string | null }
 
 export interface RevisionBackend extends SyncApi {
     readonly demo: boolean
@@ -87,6 +87,7 @@ export function bundleFromTemplate(
         user_id: opts.userId,
         coche_claude_id: opts.car.cocheClaudeId,
         comprado_id: opts.car.compradoId,
+        importado_id: opts.car.importadoId ?? null,
         nombre: opts.nombre.trim().slice(0, 80) || "Revisión",
         fecha: opts.fecha,
         titulo_coche: opts.car.titulo.slice(0, 300),

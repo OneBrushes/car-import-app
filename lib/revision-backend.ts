@@ -14,7 +14,7 @@ import { STORE_META, idbRequest, type RevisionTable } from "./revision-offline"
 import type { CarInfo } from "./revision-local"
 import type { CarRef, RevisionBackend, TemplatePoint, TemplateSection } from "./revision-api"
 
-const REVISION_COLUMNS = "id, user_id, coche_claude_id, comprado_id, nombre, fecha, titulo_coche, km_cuadro, xtool_km, espesor, veredicto, porcentaje, finalizada_en, pdf_ruta, pdf_documento_id, created_at, updated_at"
+const REVISION_COLUMNS = "id, user_id, coche_claude_id, comprado_id, importado_id, nombre, fecha, titulo_coche, km_cuadro, xtool_km, espesor, veredicto, porcentaje, finalizada_en, pdf_ruta, pdf_documento_id, created_at, updated_at"
 
 function toError(e: any): Error {
     if (e instanceof Error) return e
@@ -53,15 +53,29 @@ export const supabaseBackend: RevisionBackend = {
             return { cocheClaudeId: car.id, compradoId: bought?.id ?? null, titulo: carTitle([car.marca, car.modelo, car.version]), estado: car.estado }
         }
         if (ref.compradoId) {
-            const car = await must(supabase.from("inventory_cars").select("id, brand, model, year, coche_claude_id, logistic_status").eq("id", ref.compradoId).maybeSingle())
+            const car = await must(supabase.from("inventory_cars").select("id, brand, model, year, coche_claude_id, imported_car_id, logistic_status").eq("id", ref.compradoId).maybeSingle())
             if (!car) return null
-            return { cocheClaudeId: car.coche_claude_id ?? null, compradoId: car.id, titulo: carTitle([car.brand, car.model, car.year ? `(${car.year})` : null]), estado: car.logistic_status }
+            return {
+                cocheClaudeId: car.coche_claude_id ?? null, compradoId: car.id, importadoId: car.imported_car_id ?? null,
+                titulo: carTitle([car.brand, car.model, car.year ? `(${car.year})` : null]), estado: car.logistic_status,
+            }
+        }
+        if (ref.importadoId) {
+            const car = await must(supabase.from("imported_cars").select("id, brand, model, year, pipeline_stage").eq("id", ref.importadoId).maybeSingle())
+            if (!car) return null
+            // ¿Ya pasó a Comprados? Entonces la revisión se enlaza también a ese coche
+            const bought = await must(supabase.from("inventory_cars").select("id").eq("imported_car_id", ref.importadoId).limit(1).maybeSingle()).catch(() => null)
+            return { cocheClaudeId: null, compradoId: bought?.id ?? null, importadoId: car.id, titulo: carTitle([car.brand, car.model, car.year ? `(${car.year})` : null]), estado: car.pipeline_stage }
         }
         return null
     },
 
     async listRevisions(ref: CarRef) {
-        const ors = [ref.cocheClaudeId ? `coche_claude_id.eq.${ref.cocheClaudeId}` : null, ref.compradoId ? `comprado_id.eq.${ref.compradoId}` : null].filter(Boolean)
+        const ors = [
+            ref.cocheClaudeId ? `coche_claude_id.eq.${ref.cocheClaudeId}` : null,
+            ref.compradoId ? `comprado_id.eq.${ref.compradoId}` : null,
+            ref.importadoId ? `importado_id.eq.${ref.importadoId}` : null,
+        ].filter(Boolean)
         if (!ors.length) return []
         return (await must(supabase.from(REVISIONS_TABLE).select(REVISION_COLUMNS).or(ors.join(","))
             .order("fecha", { ascending: false }).order("created_at", { ascending: false }))) as Revision[]
@@ -193,12 +207,13 @@ export class DemoBackend implements RevisionBackend {
     async isOwner() { await this.net(); return true }
     async carInfo(ref: CarRef): Promise<CarInfo> {
         await this.net()
+        if (ref.importadoId) return { cocheClaudeId: null, compradoId: ref.compradoId ?? null, importadoId: ref.importadoId, titulo: "Volkswagen Golf R 2.0 TSI 4Motion DSG (demo)", estado: "negotiating" }
         return { cocheClaudeId: DEMO_CLAUDE_ID, compradoId: this.bought ? DEMO_COMPRADO_ID : ref.compradoId ?? null, titulo: "Volkswagen Golf R 2.0 TSI 4Motion DSG (demo)", estado: this.bought ? "reserved" : "negociacion" }
     }
     async listRevisions(ref: CarRef) {
         await this.net()
         const db = await this.load()
-        return db.revisiones.filter(r => (ref.cocheClaudeId && r.coche_claude_id === ref.cocheClaudeId) || (ref.compradoId && r.comprado_id === ref.compradoId))
+        return db.revisiones.filter(r => (ref.cocheClaudeId && r.coche_claude_id === ref.cocheClaudeId) || (ref.compradoId && r.comprado_id === ref.compradoId) || (ref.importadoId && r.importado_id === ref.importadoId))
             .sort((a, b) => b.fecha.localeCompare(a.fecha) || (b.created_at ?? "").localeCompare(a.created_at ?? ""))
     }
     async loadBundle(id: string) {

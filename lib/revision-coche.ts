@@ -91,6 +91,8 @@ export interface Revision {
     user_id?: string
     coche_claude_id: string | null
     comprado_id: string | null
+    /** Coche de Importación (columna «Negociando» del tablero de Comprados) */
+    importado_id?: string | null
     /** "Previa", "Entrega"… */
     nombre: string
     /** AAAA-MM-DD */

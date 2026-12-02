@@ -5,7 +5,6 @@ import { Plus, ShoppingBag, TrendingUp, Calendar, Loader2, LayoutList, KanbanSqu
 import { PipelineBoard } from "@/components/tabs/pipeline-board"
 import { Button } from "@/components/ui/button"
 import { BoughtCarCard } from "@/components/cards/bought-car-card"
-import { useRevisionIndicators } from "@/components/revision/revision-indicator"
 import { MarkAsBoughtModal } from "@/components/modals/mark-as-bought-modal"
 import { SellCarModal } from "@/components/modals/sell-car-modal"
 import { ConfirmDialog } from "@/components/ui/confirm-dialog"
@@ -61,8 +60,6 @@ export function CarsManagement({ isActive = true }: { isActive?: boolean }) {
   const { user, isGodMode, profile } = useAuth()
   const [boughtCars, setBoughtCars] = useState<BoughtCar[]>([])
   const [loading, setLoading] = useState(true)
-  // Revisión del coche: indicador y botón (solo para el dueño de «Guardados por Claude»)
-  const revisions = useRevisionIndicators(isActive)
   const [markAsBoughtModalOpen, setMarkAsBoughtModalOpen] = useState(false)
   const [sellCarModalOpen, setSellCarModalOpen] = useState(false)
   const [selectedCarId, setSelectedCarId] = useState<string | null>(null)
@@ -416,7 +413,6 @@ export function CarsManagement({ isActive = true }: { isActive?: boolean }) {
                 onPrintInvoice={() => printInvoice(car.id)}
                 onChanged={() => fetchCars(true)}
                 onOpen={() => setPanelId(car.id)}
-                revision={revisions.available ? revisions.forCar({ cocheClaudeId: car.coche_claude_id, compradoId: car.id }) : null}
               />
               </div>
             ))}

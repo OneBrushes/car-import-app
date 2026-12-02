@@ -1,4 +1,5 @@
--- «Revisión del coche»: checklist de inspección en el concesionario para coches en negociación o reservados.
+-- «Revisión del coche»: checklist de inspección en el concesionario para coches en negociación o reservados
+-- (se abre desde Operaciones → Comprados, columnas «Negociando» y «Reservado»).
 -- Ejecutar una vez en Supabase → SQL Editor. Se puede repetir sin romper nada.
 -- Para deshacerlo: 2026-12_revision_coche_deshacer.sql
 --
@@ -7,7 +8,7 @@
 --   3) Revisiones por coche: copia de la plantilla al crearlas, con estado, nota, coste y fotos por punto
 --   4) Permisos iguales que coches_claude: solo el dueño de Claude (is_claude_owner) y sus propias filas
 --   5) Bucket privado «revisiones-coches» para fotos e informes PDF (ruta "<user_id>/<revision_id>/…")
---   6) Al pasar un coche de Guardados a Comprados, sus revisiones se enlazan solas al coche de Comprados
+--   6) Al pasar un coche a Comprados (desde Importación o desde Guardados), sus revisiones se enlazan solas a él
 begin;
 
 -- 1) Estado «negociacion» ----------------------------------------------------------------------------------------------
@@ -60,7 +61,10 @@ create table if not exists public.revisiones_coche (
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now()
 );
+-- Coche de Importación (columna «Negociando» del tablero de Comprados)
+alter table public.revisiones_coche add column if not exists importado_id uuid references public.imported_cars(id) on delete set null;
 create index if not exists revisiones_coche_claude_idx on public.revisiones_coche (coche_claude_id);
+create index if not exists revisiones_coche_importado_idx on public.revisiones_coche (importado_id);
 create index if not exists revisiones_coche_comprado_idx on public.revisiones_coche (comprado_id);
 
 create table if not exists public.revision_secciones (
@@ -89,13 +93,13 @@ create table if not exists public.revision_puntos (
 );
 create index if not exists revision_puntos_revision_idx on public.revision_puntos (revision_id);
 
--- Una revisión siempre va enlazada a un coche (de Guardados o de Comprados). Si se borran los dos, se borra.
+-- Una revisión siempre va enlazada a un coche (de Importación, de Guardados o de Comprados). Si se borran todos, se borra.
 create or replace function public.revisiones_coche_enlace()
 returns trigger
 language plpgsql
 as $$
 begin
-  if new.coche_claude_id is null and new.comprado_id is null then
+  if new.coche_claude_id is null and new.comprado_id is null and new.importado_id is null then
     raise exception 'La revisión tiene que ir enlazada a un coche';
   end if;
   return new;
@@ -112,7 +116,7 @@ returns trigger
 language plpgsql
 as $$
 begin
-  if new.coche_claude_id is null and new.comprado_id is null then
+  if new.coche_claude_id is null and new.comprado_id is null and new.importado_id is null then
     delete from public.revisiones_coche where id = new.id;
   end if;
   return null;
@@ -120,10 +124,11 @@ end;
 $$;
 drop trigger if exists revisiones_coche_huerfana on public.revisiones_coche;
 create trigger revisiones_coche_huerfana
-  after update of coche_claude_id, comprado_id on public.revisiones_coche
+  after update of coche_claude_id, comprado_id, importado_id on public.revisiones_coche
   for each row execute function public.revisiones_coche_huerfana();
 
--- 6) Al pasar a Comprados (MCP pasar_a_comprados o la app), las revisiones del coche de Claude se enlazan al comprado.
+-- 6) Al pasar a Comprados (desde Importación con la app, o desde Guardados con pasar_a_comprados), las revisiones del
+--    coche de origen se enlazan al comprado.
 --    security definer: se enlazan aunque quien lo haga no vea las revisiones (solo toca las de ese mismo coche).
 create or replace function public.revisiones_coche_enlazar_comprado()
 returns trigger
@@ -138,12 +143,18 @@ begin
      where coche_claude_id = new.coche_claude_id
        and comprado_id is null;
   end if;
+  if new.imported_car_id is not null then
+    update public.revisiones_coche
+       set comprado_id = new.id, updated_at = now()
+     where importado_id = new.imported_car_id
+       and comprado_id is null;
+  end if;
   return new;
 end;
 $$;
 drop trigger if exists revisiones_coche_enlazar_comprado on public.inventory_cars;
 create trigger revisiones_coche_enlazar_comprado
-  after insert or update of coche_claude_id on public.inventory_cars
+  after insert or update of coche_claude_id, imported_car_id on public.inventory_cars
   for each row execute function public.revisiones_coche_enlazar_comprado();
 
 -- Coches que ya estaban en Comprados (por si se repite el script con revisiones creadas)
@@ -151,6 +162,11 @@ update public.revisiones_coche r
    set comprado_id = i.id
   from public.inventory_cars i
  where i.coche_claude_id = r.coche_claude_id
+   and r.comprado_id is null;
+update public.revisiones_coche r
+   set comprado_id = i.id
+  from public.inventory_cars i
+ where i.imported_car_id = r.importado_id
    and r.comprado_id is null;
 
 -- 4) Permisos (como coches_claude) -------------------------------------------------------------------------------------
@@ -178,6 +194,7 @@ create policy "revisiones_coche_owner" on public.revisiones_coche for all to aut
     public.is_claude_owner() and user_id = auth.uid()
     and (coche_claude_id is null or exists (select 1 from public.coches_claude c where c.id = revisiones_coche.coche_claude_id))
     and (comprado_id is null or exists (select 1 from public.inventory_cars i where i.id = revisiones_coche.comprado_id))
+    and (importado_id is null or exists (select 1 from public.imported_cars m where m.id = revisiones_coche.importado_id))
   );
 
 drop policy if exists "revision_secciones_owner" on public.revision_secciones;

@@ -16,12 +16,13 @@ export interface RevisionSnapshot {
 export interface CarInfo {
     cocheClaudeId: string | null
     compradoId: string | null
+    importadoId?: string | null
     titulo: string
     estado?: string | null
 }
 
-export const carKey = (car: { cocheClaudeId?: string | null; compradoId?: string | null }) =>
-    car.cocheClaudeId ? `claude:${car.cocheClaudeId}` : `comprado:${car.compradoId}`
+export const carKey = (car: { cocheClaudeId?: string | null; compradoId?: string | null; importadoId?: string | null }) =>
+    car.compradoId ? `comprado:${car.compradoId}` : car.importadoId ? `importado:${car.importadoId}` : `claude:${car.cocheClaudeId}`
 
 export async function getSnapshot(id: string): Promise<RevisionSnapshot | null> {
     try { return (await idbRequest<RevisionSnapshot | undefined>(STORE_SNAPSHOTS, "readonly", s => s.get(id))) ?? null } catch { return null }
@@ -36,10 +37,11 @@ export async function allSnapshots(): Promise<RevisionSnapshot[]> {
 }
 
 /** Revisiones guardadas en este móvil de un coche */
-export async function snapshotsForCar(car: { cocheClaudeId?: string | null; compradoId?: string | null }): Promise<Revision[]> {
+export async function snapshotsForCar(car: { cocheClaudeId?: string | null; compradoId?: string | null; importadoId?: string | null }): Promise<Revision[]> {
     const all = await allSnapshots()
     return all.map(s => s.bundle.revision).filter(r =>
-        (car.cocheClaudeId && r.coche_claude_id === car.cocheClaudeId) || (car.compradoId && r.comprado_id === car.compradoId))
+        (car.cocheClaudeId && r.coche_claude_id === car.cocheClaudeId) || (car.compradoId && r.comprado_id === car.compradoId)
+        || (car.importadoId && r.importado_id === car.importadoId))
 }
 
 async function getMeta<T>(key: string): Promise<T | null> {
