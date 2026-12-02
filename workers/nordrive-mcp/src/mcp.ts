@@ -26,7 +26,7 @@ import {
 } from "../../../lib/claude-cars"
 import { HACIENDA_MIN_SCORE, buscarValorHacienda, needsVersionCheck, type HaciendaMatch } from "../../../lib/hacienda"
 import {
-    MANUAL_REVIEW_MAX, REVIEWED_CAR_STATES, compareReviewPriority, manualReviewText, planManualReviews, listingPortal, madridDate, planReview, reviewedToday, revisionDayText, summarizeRevisionDays,
+    MANUAL_REVIEW_BATCH, MANUAL_REVIEW_MAX, nextReviewPrompt, reviewShard, REVIEWED_CAR_STATES, compareReviewPriority, manualReviewText, planManualReviews, listingPortal, madridDate, planReview, reviewedToday, revisionDayText, summarizeRevisionDays,
     type CarRow, type RevisionRow,
 } from "../../../lib/listing-check"
 import { notifyAlerts, saveReviews, saveSummary } from "./revision"
@@ -1141,25 +1141,45 @@ export function buildServer(env: Env): McpServer {
             description:
                 "Lista los coches activos (nuevo, interesante, contactado) cuyo anuncio no se ha podido comprobar hoy: los que la revisión automática " +
                 "dejó en no_comprobado y los de mobile.de que el PC de casa aún no ha revisado hoy (por ejemplo, si estaba apagado o con VPN). " +
-                "Ábrelos con el navegador (Claude en Chrome), mira si el anuncio sigue publicado y su precio, y guarda el resultado de cada uno con marcar_anuncio.",
-            inputSchema: { limite: z.number().int().min(1).max(100).optional().describe("Máximo de coches (por defecto 50)") },
+                "Ábrelos con el navegador (Claude en Chrome), mira si el anuncio sigue publicado y su precio, y guarda los resultados con marcar_anuncios " +
+                `(de 10 en 10). Da una tanda de ${MANUAL_REVIEW_BATCH}: al acabarla, para y di al usuario que siga en un chat nuevo (los chats largos van lentos). ` +
+                "Para revisar con 2 o 3 chats a la vez, cada chat pasa chat (1, 2 o 3) y de (2 o 3): se reparten los coches sin repetir ninguno.",
+            inputSchema: {
+                limite: z.number().int().min(1).max(100).optional().describe(`Coches por tanda (por defecto ${MANUAL_REVIEW_BATCH})`),
+                chat: z.number().int().min(1).max(3).optional().describe("Número de este chat si se revisa con varios a la vez (1, 2 o 3)"),
+                de: z.number().int().min(2).max(3).optional().describe("Cuántos chats revisan a la vez (2 o 3)"),
+            },
             annotations: { readOnlyHint: true },
         },
-        async ({ limite }) => logged(client, "revisar_anuncios_pendientes", async () => {
+        async ({ limite, chat, de }) => logged(client, "revisar_anuncios_pendientes", async () => {
+            if ((chat == null) !== (de == null) || (chat && de && chat > de))
+                return { result: errorResult("Pasa chat y de juntos, con chat entre 1 y de (p. ej. chat=2, de=3).") }
             const { data, error } = await client.from(CARS_TABLE)
                 .select("id, marca, modelo, anio, url, estado, beneficio, precio_alemania, anuncio_estado, anuncio_ultima_comprobacion, anuncio_fallos_seguidos")
                 .in("estado", [...REVIEWED_CAR_STATES]).or("anuncio_estado.eq.no_comprobado,url.ilike.*mobile.de*")
             if (error) throw new Error(error.message)
             const now = new Date()
-            const cars = (data ?? [])
+            const pendientes = (data ?? [])
                 .filter(c => c.anuncio_estado === "no_comprobado" || !reviewedToday(c.anuncio_ultima_comprobacion, now))
+                .filter(c => !de || reviewShard(c.id, de) === chat)
                 .sort(compareReviewPriority)
-                .slice(0, limite ?? 50)
+            const cars = pendientes.slice(0, limite ?? MANUAL_REVIEW_BATCH)
+            const quedan = pendientes.length - cars.length
+            const deEsteChat = de ? ` (chat ${chat} de ${de})` : ""
+            // Sin el JSON de cada coche y sin capturas: cuanto menos texto entra en el chat, más rápido va cada anuncio
             const text = cars.length
-                ? `${cars.length} anuncio(s) por comprobar. Abre cada URL, comprueba si sigue publicado y su precio, y llama a marcar_anuncio(id, estado, precio).\n` +
-                  cars.map(c => `• [${c.id}] ${carName(c as Partial<ClaudeCar>)} · guardado ${eur(c.precio_alemania)}${c.anuncio_fallos_seguidos ? ` · ya salió retirado ${c.anuncio_fallos_seguidos} vez` : ""}\n  ${c.url}`).join("\n")
-                : "No hay anuncios pendientes de comprobar."
-            return { result: { content: [{ type: "text", text }, { type: "text", text: JSON.stringify(cars, null, 2) }] }, resumen: `${cars.length} pendiente(s)` }
+                ? [
+                    `${cars.length} anuncio(s) por comprobar en esta tanda${deEsteChat}; después quedarán ${quedan}.`,
+                    "Cómo hacerlo rápido: abre cada URL en la misma pestaña y lee el texto de la página (título y precio), sin capturas de pantalla. " +
+                    "«Zugriff verweigert», captcha o página de comprobación: no lo marques y sigue con el siguiente. " +
+                    "Guarda con marcar_anuncios de 10 en 10 (id, estado, precio).",
+                    ...cars.map(c => `• [${c.id}] ${carName(c as Partial<ClaudeCar>)} · guardado ${eur(c.precio_alemania)}${c.anuncio_fallos_seguidos ? ` · ya salió retirado ${c.anuncio_fallos_seguidos} vez` : ""}\n  ${c.url}`),
+                    quedan
+                        ? `Al acabar esta tanda, PARA y dile al usuario: «Tanda terminada, quedan ${quedan}${deEsteChat}. Para ir rápido, abre un chat nuevo y pega: ${nextReviewPrompt(chat, de)}»`
+                        : "Es la última tanda: al acabar, di al usuario que ya no quedan anuncios pendientes" + (de ? " en este chat (los otros chats pueden seguir con los suyos)." : "."),
+                ].join("\n")
+                : `No hay anuncios pendientes de comprobar${deEsteChat}.`
+            return { result: { content: [{ type: "text", text }] }, resumen: `${cars.length} de ${pendientes.length} pendiente(s)${deEsteChat}` }
         }),
     )
 

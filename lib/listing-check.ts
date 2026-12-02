@@ -470,6 +470,26 @@ export function planReview(car: CarRow, check: Pick<ListingCheck, "resultado" | 
 
 export const MANUAL_REVIEW_MAX = 200
 
+/** Anuncios por tanda en revisar_anuncios_pendientes: al acabar la tanda se sigue en un chat nuevo (los chats largos van lentos) */
+export const MANUAL_REVIEW_BATCH = 20
+
+/**
+ * Para revisar con varios chats a la vez (2 o 3): cada coche cae siempre en el mismo chat según su id, así ningún anuncio
+ * se revisa dos veces y no hace falta reservar nada. Devuelve 1..de.
+ */
+export function reviewShard(id: string, de: number): number {
+    let h = 0
+    for (const ch of id) h = (Math.imul(h, 31) + ch.charCodeAt(0)) >>> 0
+    return (h % de) + 1
+}
+
+/** Lo que hay que pegar en un chat nuevo para seguir con la revisión */
+export function nextReviewPrompt(chat?: number, de?: number): string {
+    return de && chat
+        ? `Revisa los anuncios pendientes, chat ${chat} de ${de} (revisar_anuncios_pendientes con chat=${chat} y de=${de}).`
+        : "Revisa los anuncios pendientes (revisar_anuncios_pendientes)."
+}
+
 export interface ManualReviewItem {
     id: string
     estado: "activo" | "retirado"

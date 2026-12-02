@@ -5,7 +5,7 @@
 > **403**, y Google Chrome manejado por Playwright pasa unos segundos en la página de comprobación de mobile.de y acaba en
 > **«Zugriff verweigert / Access denied»** (su protección anti-bots). El script se para al primer bloqueo, como debe: no
 > se usan trucos para ocultar la automatización ni para saltar el bloqueo. Mientras tanto, los anuncios
-> de mobile.de se revisan con Claude en Chrome: `revisar_anuncios_pendientes` + `marcar_anuncio`. El script y los
+> de mobile.de se revisan con Claude en Chrome: `revisar_anuncios_pendientes` (tandas de 20; con `chat`/`de` se reparten entre 2 o 3 chats a la vez) + `marcar_anuncios`. El script y los
 > endpoints quedan listos por si mobile.de deja de bloquear o hay acceso oficial (la Search-API de mobile.de para
 > concesionarios).
 
