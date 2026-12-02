@@ -39,6 +39,11 @@ import {
     type CarDocument,
 } from "../../../lib/car-documents"
 import { reviewChangeLines } from "../../../lib/listing-check"
+import {
+    INDICATOR_LABELS, REVISIONS_TABLE, REVISION_POINTS_TABLE, REVISION_SECTIONS_TABLE, VERDICT_LABELS,
+    revisionIndicator, revisionStats, revisionSummaryText, type Revision, type RevisionPoint, type RevisionSection,
+} from "../../../lib/revision-coche"
+import { attachPendingRevisionPdfs } from "../../../lib/revision-link"
 import { CARS_TABLE, CONTACTS_TABLE, costSettings, db, logCall, ownerId } from "./db"
 import { publicPrefix, pruneCarFolder, refreshFromListing, samePhoto, storePhotos, type StoredPhotos } from "./photos"
 import type { Env } from "./env"
@@ -348,7 +353,7 @@ function photoNotes(stored: { avisos: string[]; pendientes: number; leidas?: num
 export function buildServer(env: Env): McpServer {
     const client = db(env)
     const server = new McpServer(
-        { name: "nordrive-coches", version: "1.6.0" },
+        { name: "nordrive-coches", version: "1.7.0" },
         {
             jsonSchemaValidator: new CfWorkerJsonSchemaValidator(),
             instructions:
@@ -357,6 +362,7 @@ export function buildServer(env: Env): McpServer {
                 "y saca sola todas las fotos del anuncio. Confirma siempre al usuario el coste total y el beneficio que devuelve la herramienta. " +
                 "Cada vez que envíes o recibas un mensaje de un vendedor, regístralo con registrar_contacto (no lo escribas en las notas). " +
                 "Al guardar un coche, valora siempre facilidad_venta (1 fácil … 5 difícil) con su motivo. " +
+                "Mientras se negocia el precio con el vendedor, pon el coche en estado negociacion (actualizar_coche). Para ayudar a negociar o decidir, lee la revisión del coche hecha en el concesionario con leer_revision (veredicto, fallos con sus costes, km de la XTOOL y espesómetro). " +
                 "Cuando el usuario cierre un trato (señal pagada) usa pasar_a_comprados con estado reservado; cuando pague el resto, actualizar_comprado con estado comprado. " +
                 "Los gastos del coche (vuelo, hotel, transporte…) se apuntan con anadir_gastos, aunque aún no esté pagado. " +
                 "Al guardar un coche indica carroceria y acabado (sirven para buscar comparables en España) y, si el anuncio lo dice, el equipamiento que mueve el precio (techo panorámico, cuero, asientos de cubo…). El precio de venta con comparables solo se recalcula cuando el usuario lo pide (botón de la app o recalcular_venta si te lo pide).",
@@ -681,7 +687,15 @@ export function buildServer(env: Env): McpServer {
             await setClaudeState(id, estado)
             const car = saved.data as PurchaseCar
             const action = existing ? "Actualizado en Comprados" : estado === "reservado" ? "Reservado y añadido a Comprados" : "Añadido a Comprados"
-            return { result: { content: [{ type: "text", text: `${action}.\n${purchaseText(car)}` }] }, carId: id, resumen: `${action}: ${car.brand} ${car.model}` }
+            // Revisiones del coche: la base de datos las enlaza sola al comprado; aquí se copian sus PDF a Documentos
+            let revNote = ""
+            try {
+                const n = await attachPendingRevisionPdfs(client, car.id, await ownerId(client))
+                if (n) revNote = `\n${n} informe(s) PDF de la revisión del coche copiados a sus Documentos.`
+            } catch (e) {
+                if (!/revisiones_coche|does not exist|schema cache/i.test((e as Error).message)) revNote = `\n⚠️ No se pudo copiar el PDF de la revisión a Documentos: ${(e as Error).message}`
+            }
+            return { result: { content: [{ type: "text", text: `${action}.\n${purchaseText(car)}${revNote}` }] }, carId: id, resumen: `${action}: ${car.brand} ${car.model}` }
         }),
     )
 
@@ -885,6 +899,68 @@ export function buildServer(env: Env): McpServer {
             if (!car) return { result: errorResult(`No hay ningún coche tuyo en Comprados con id ${comprado_id}.`) }
             const text = await listDocuments(car.id, true)
             return { result: { content: [{ type: "text", text: `${car.brand} ${car.model}:\n${text}` }] }, carId: car.coche_claude_id ?? null, resumen: `${car.brand} ${car.model}` }
+        }),
+    )
+
+    server.registerTool(
+        "leer_revision",
+        {
+            title: "Leer la revisión del coche",
+            description:
+                "Revisión del coche hecha en el concesionario con la app (checklist de inspección de coches en negociación o reservados): " +
+                "veredicto (OK / Revisar / No comprar) y por qué, % revisado, puntos clave sin revisar o en Fallo, fallos con su nota y " +
+                "coste estimado (para negociar el precio), km del cuadro y de cada centralita leídos con la XTOOL D8S (avisa si alguna " +
+                "marca más que el cuadro) y lecturas del espesómetro por pieza en µm (con la diferencia izquierda/derecha). " +
+                "Acepta el id del coche de Claude o el de Comprados. Por defecto la revisión más reciente; con revision_id, esa. Solo lee.",
+            inputSchema: {
+                id: z.string().uuid().describe("id del coche de Claude o de Comprados"),
+                revision_id: z.string().uuid().optional().describe("id de una revisión concreta (si el coche tiene varias, p. ej. previa y entrega)"),
+            },
+        },
+        async ({ id, revision_id }) => logged(client, "leer_revision", async () => {
+            const owner = await ownerId(client)
+            // Si es un coche de Comprados que viene de Claude, también las revisiones hechas en negociación
+            const inv = await client.from(INVENTORY).select("coche_claude_id").eq("user_id", owner).eq("id", id).maybeSingle()
+            const ids = [id, inv.data?.coche_claude_id].filter(Boolean) as string[]
+            const ors = ids.flatMap(x => [`coche_claude_id.eq.${x}`, `comprado_id.eq.${x}`]).join(",")
+            const revs = await client.from(REVISIONS_TABLE).select("*").eq("user_id", owner).or(ors)
+                .order("fecha", { ascending: false }).order("created_at", { ascending: false })
+            if (revs.error) {
+                const msg = /revisiones_coche|does not exist|schema cache/i.test(revs.error.message) ? `${revs.error.message} — falta ejecutar supabase/2026-12_revision_coche.sql en Supabase` : revs.error.message
+                throw new Error(msg)
+            }
+            const list = (revs.data ?? []) as Revision[]
+            if (!list.length) return { result: errorResult("Ese coche aún no tiene ninguna revisión. Se crea en la app: botón «Revisión del coche» en la ficha del coche en negociación o reservado."), carId: id }
+            const rev = revision_id ? list.find(r => r.id === revision_id) : list[0]
+            if (!rev) return { result: errorResult(`La revisión ${revision_id} no es de este coche. Revisiones: ${list.map(r => `${r.nombre} ${r.fecha} (id ${r.id})`).join("; ")}`), carId: id }
+            const [secs, pts] = await Promise.all([
+                client.from(REVISION_SECTIONS_TABLE).select("*").eq("revision_id", rev.id).order("orden"),
+                client.from(REVISION_POINTS_TABLE).select("*").eq("revision_id", rev.id).order("orden"),
+            ])
+            if (secs.error || pts.error) throw new Error((secs.error ?? pts.error)!.message)
+            const bundle = {
+                revision: { ...rev, xtool_km: rev.xtool_km ?? [], espesor: rev.espesor ?? {} },
+                secciones: secs.data as RevisionSection[],
+                puntos: ((pts.data ?? []) as RevisionPoint[]).map(p => ({ ...p, fotos: p.fotos ?? [] })),
+            }
+            const stats = revisionStats(bundle.puntos)
+            const fotosFallos = bundle.puntos.filter(p => p.estado === "fallo").reduce((n, p) => n + p.fotos.length, 0)
+            const extra = [
+                "",
+                `Estado del coche: ${INDICATOR_LABELS[revisionIndicator(list)]} · revisión ${rev.finalizada_en ? `terminada el ${new Date(rev.finalizada_en).toLocaleDateString("es-ES")}` : "sin terminar (en curso)"}`,
+                `Puntos clave: ${stats.clavesFallo} en Fallo, ${stats.clavesPendientes} sin revisar · ${stats.fallos} fallo(s) en total${fotosFallos ? ` con ${fotosFallos} foto(s)` : ""}`,
+                rev.pdf_ruta ? `Informe PDF: ${rev.pdf_documento_id ? "en los Documentos del coche (listar_documentos)" : "generado, aún no en Documentos (se copia al pasarlo a Comprados)"}` : "Informe PDF: no generado",
+                `id de la revisión: ${rev.id}`,
+            ]
+            if (list.length > 1) {
+                extra.push("", `Otras revisiones de este coche (${list.length - 1}):`)
+                for (const r of list.filter(x => x.id !== rev.id)) extra.push(`  · ${r.nombre} ${r.fecha} · ${r.porcentaje ?? 0} % · ${r.veredicto ? VERDICT_LABELS[r.veredicto] : "sin veredicto"} · id ${r.id}`)
+            }
+            return {
+                result: { content: [{ type: "text", text: revisionSummaryText(bundle) + "\n" + extra.join("\n") }] },
+                carId: rev.coche_claude_id ?? null,
+                resumen: `${rev.titulo_coche ?? "coche"}: ${rev.veredicto ? VERDICT_LABELS[rev.veredicto] : "sin veredicto"} · ${stats.porcentaje} %`,
+            }
         }),
     )
 

@@ -153,7 +153,7 @@ export function isRetiredDiscard(car: { estado?: string | null; notas?: string |
 }
 
 /** Estados del coche que se revisan cada día */
-export const REVIEWED_CAR_STATES = ["nuevo", "interesante", "contactado"] as const
+export const REVIEWED_CAR_STATES = ["nuevo", "interesante", "contactado", "negociacion"] as const
 
 /** Fecha de hoy en Madrid (YYYY-MM-DD) */
 export function madridDate(d = new Date()): string {
@@ -181,9 +181,10 @@ export function reviewedToday(lastCheck: string | null | undefined, now = new Da
 
 type PriorityCar = { estado?: string | null; beneficio?: number | null; anuncio_ultima_comprobacion?: string | null }
 
-/** Orden de revisión: 'contactado' primero, luego más beneficio, luego la comprobación más antigua (nunca comprobado = la más antigua) */
+/** Orden de revisión: 'contactado' y 'negociacion' primero, luego más beneficio, luego la comprobación más antigua (nunca comprobado = la más antigua) */
 export function compareReviewPriority(a: PriorityCar, b: PriorityCar): number {
-    const c = Number(b.estado === "contactado") - Number(a.estado === "contactado")
+    const hot = (e?: string | null) => Number(e === "contactado" || e === "negociacion")
+    const c = hot(b.estado) - hot(a.estado)
     if (c) return c
     const ba = a.beneficio ?? -Infinity, bb = b.beneficio ?? -Infinity
     if (ba !== bb) return bb > ba ? 1 : -1
@@ -385,7 +386,7 @@ export interface AppliedReview {
 }
 
 /** Estados en los que un cambio del anuncio merece un aviso al momento */
-export const ALERT_CAR_STATES = ["interesante", "contactado"] as const
+export const ALERT_CAR_STATES = ["interesante", "contactado", "negociacion"] as const
 
 const carName = (c: Partial<ClaudeCar>) => [c.marca, c.modelo, c.anio ? `(${c.anio})` : null].filter(Boolean).join(" ") || "coche"
 const eur = (n: number | null | undefined) => (n == null ? "—" : `${Math.round(n).toLocaleString("es-ES")} €`)

@@ -1,5 +1,5 @@
 // Revisión diaria de anuncios de coches_claude (cron del Worker cada 5 min de 06:00 a 06:55, hora de Madrid).
-//  · Cada ejecución coge la siguiente tanda (RUN_BATCH) de coches sin revisar hoy, por prioridad: 'contactado' primero,
+//  · Cada ejecución coge la siguiente tanda (RUN_BATCH) de coches sin revisar hoy, por prioridad: 'contactado' y 'negociacion' primero,
 //    luego más beneficio, luego la comprobación más antigua (lib/listing-check.ts → nextWorkerBatch). Lo revisado hoy hace de cursor.
 //  · mobile.de NO se revisa aquí (bloquea a Cloudflare): lo hace el script del PC de casa (tools/revision-mobile) con
 //    /api/anuncios/mobile y /api/anuncios/marcar. El Worker no los toca ni los marca "no_comprobado".

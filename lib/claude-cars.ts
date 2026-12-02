@@ -13,7 +13,7 @@ import {
 import type { Equipment, PhotoExtrasLite, StoredEquipment } from "./spain-prices/equipment"
 import type { EquipmentSummary } from "./spain-prices/estimate"
 
-export const CLAUDE_CAR_STATES = ["candidato", "nuevo", "interesante", "contactado", "descartado", "reservado", "comprado", "retirado"] as const
+export const CLAUDE_CAR_STATES = ["candidato", "nuevo", "interesante", "contactado", "negociacion", "descartado", "reservado", "comprado", "retirado"] as const
 export type ClaudeCarState = (typeof CLAUDE_CAR_STATES)[number]
 
 export const CLAUDE_CAR_STATE_LABELS: Record<ClaudeCarState, string> = {
@@ -21,6 +21,7 @@ export const CLAUDE_CAR_STATE_LABELS: Record<ClaudeCarState, string> = {
     nuevo: "Nuevo",
     interesante: "Interesante",
     contactado: "Contactado",
+    negociacion: "En negociación",
     descartado: "Descartado",
     reservado: "Reservado (señal pagada)",
     comprado: "Comprado",
@@ -432,7 +433,7 @@ export function claudeCarToImportedCar(car: ClaudeCar) {
         images: car.fotos?.length ? car.fotos : car.foto_url ? [car.foto_url] : [],
         notes: notes || null,
         tags: ["Claude"],
-        contacted: car.estado === "contactado",
+        contacted: car.estado === "contactado" || car.estado === "negociacion",
     }
 }
 
@@ -476,7 +477,7 @@ export function carPhotoList(car: Pick<ClaudeCarFields, "foto_url" | "fotos">): 
 // --- Descartar coches en bloque (botón «Descartar coches» de la pestaña) ---------------------------------------------------
 
 /** Estados que se pueden descartar en bloque (nunca reservados, comprados, vendidos ni ya descartados) */
-export const BULK_DISCARD_STATES = ["candidato", "nuevo", "interesante", "contactado"] as const
+export const BULK_DISCARD_STATES = ["candidato", "nuevo", "interesante", "contactado", "negociacion"] as const
 
 export interface DiscardCriteria {
     /** Descartar si el beneficio es igual o menor que esto (null = no usar este criterio) */

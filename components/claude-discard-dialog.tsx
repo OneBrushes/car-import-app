@@ -72,7 +72,7 @@ export function ClaudeDiscardDialog({ cars, onDiscard }: { cars: ClaudeCar[]; on
         <DialogContent className="max-w-lg">
           <DialogTitle>Descartar coches</DialogTitle>
           <DialogDescription>
-            De tus {active.length} coches activos (candidato, nuevo, interesante o contactado). Los reservados y comprados no se tocan.
+            De tus {active.length} coches activos (candidato, nuevo, interesante, contactado o en negociación). Los reservados y comprados no se tocan.
           </DialogDescription>
 
           <div className="grid grid-cols-3 gap-2">

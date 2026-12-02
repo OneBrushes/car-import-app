@@ -4,6 +4,7 @@
   "private": true,
   "scripts": {
     "build": "next build",
+    "postbuild": "node scripts/stamp-sw.mjs",
     "dev": "next dev",
     "lint": "eslint .",
     "start": "next start",
@@ -15,6 +16,7 @@
     "import:hacienda": "tsx scripts/import-hacienda.ts",
     "buscador": "tsx tools/buscador/run.ts",
     "revision:mobile": "tsx tools/revision-mobile/revisar.ts",
+    "e2e:revision": "node scripts/revision-e2e.mjs",
     "buscador:simular": "tsx tools/buscador/run.ts --simular",
     "subir-doc": "tsx scripts/subir-documento.ts"
   },

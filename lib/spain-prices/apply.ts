@@ -18,7 +18,7 @@ export const MIN_COMPARABLES_TO_APPLY = 3
 export const RECALC_PRIORITY: Record<RecalcOrigin, number> = { boton: 3, mcp: 3, nuevo: 2, todos: 1, noche: 0 }
 
 /** Estados en los que se recalcula («Recalcular todos» y cada noche) */
-export const RECALC_STATES = ["candidato", "nuevo", "interesante", "contactado"] as const
+export const RECALC_STATES = ["candidato", "nuevo", "interesante", "contactado", "negociacion"] as const
 
 export type RecalcCar = ClaudeCarFields & {
   id: string

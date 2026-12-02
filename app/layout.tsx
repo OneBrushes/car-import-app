@@ -29,9 +29,13 @@ export default function RootLayout({
     if (shouldBeDark) {
       document.documentElement.classList.add("dark")
     }
-    // Service worker: permite instalar la app y recibir notificaciones push
+    // Service worker: instalar la app, notificaciones push y abrirla sin conexión (public/sw.js).
+    // Se busca versión nueva al abrir y al volver la red, para no quedarse nunca con una versión vieja en caché.
     if ("serviceWorker" in navigator && window.location.hostname !== "localhost") {
-      navigator.serviceWorker.register("/sw.js").catch(() => { })
+      navigator.serviceWorker.register("/sw.js").then(reg => {
+        reg.update().catch(() => { })
+        window.addEventListener("online", () => reg.update().catch(() => { }))
+      }).catch(() => { })
     }
   }, [])
 

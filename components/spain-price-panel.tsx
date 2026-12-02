@@ -115,7 +115,7 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
   }, [shouldDrive, loadProgress])
 
   // Coches activos (los que entran en «Recalcular todos») y cuántos aún no tienen precio con comparables
-  const active = cars.filter(c => ["candidato", "nuevo", "interesante", "contactado"].includes(c.estado))
+  const active = cars.filter(c => ["candidato", "nuevo", "interesante", "contactado", "negociacion"].includes(c.estado))
   const pendingNew = active.filter(c => !c.fecha_recalculo).length
   const anyDone = active.some(c => c.fecha_recalculo)
 
