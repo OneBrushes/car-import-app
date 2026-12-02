@@ -36,7 +36,7 @@ const CACHE_HOURS = 24
 const MAX_AI_CALLS = 10
 /** Un recálculo dura menos de 1 min: si lleva más de 3 «procesando», es que Cloudflare cortó la ejecución */
 const STALE_MINUTES = 3
-const MAX_INTENTOS = 3
+const MAX_INTENTOS = 4
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 
 type AiAnswer = { answer: Partial<Classification> | null; model: "haiku" | "sonnet" }
@@ -312,8 +312,8 @@ async function finishItem(client: SupabaseClient, id: number, patch: Record<stri
 export async function processItem(client: SupabaseClient, env: Env, item: QueueRow, settings?: ImportCostSettings, analizarFotos?: boolean, reanalizarFotos?: boolean): Promise<ProcessOutcome> {
   try {
     const modoLote = item.origen === "noche" && item.fase !== "final" && !!env.ANTHROPIC_API_KEY
-    // A partir del 2.º intento (el anterior se cortó), en modo ahorro
-    const ahorro = item.intentos >= 2
+    // El 2.º intento aún es completo (un corte suele ser por coincidir con otros a la vez); el 3.º y el 4.º, en modo ahorro
+    const ahorro = item.intentos >= 3
     const out = await recalcCar(client, env, item.coche_id, item.origen, { modoLote: modoLote && !ahorro, settings, ahorro, analizarFotos, reanalizarFotos })
     if (ahorro && out.ok && !out.esperandoIa) out.resumen += " · modo ahorro (sin IA): vuelve a recalcularlo con el botón para afinar el acabado"
     if (out.esperandoIa) await client.from(QUEUE_TABLE).update({ estado: "esperando_ia", resultado: out.resumen }).eq("id", item.id)
@@ -415,7 +415,7 @@ export async function handleAiBatches(client: SupabaseClient, env: Env): Promise
 /** Una ejecución del cron (cada minuto): lotes de IA y el siguiente coche de la cola */
 /**
  * Coches que se quedaron «procesando» porque Cloudflare cortó la ejecución (límite de peticiones o de tiempo): vuelven a la
- * cola (el siguiente intento ya va en modo ahorro) y, al 3.er corte, pasan a «error» con el motivo. Nunca se quedan colgados.
+ * cola (el 2.º intento es completo; el 3.º y el 4.º, en modo ahorro) y, al 4.º corte, pasan a «error» con el motivo. Nunca se quedan colgados.
  */
 export async function releaseStale(client: SupabaseClient): Promise<number> {
   const limite = new Date(Date.now() - STALE_MINUTES * 60_000).toISOString()
@@ -423,7 +423,7 @@ export async function releaseStale(client: SupabaseClient): Promise<number> {
     .update({ estado: "error", terminado_en: new Date().toISOString(), error: `Se ha cortado ${MAX_INTENTOS} veces (demasiadas peticiones para el servidor). Pulsa «Reintentar» o recalcúlalo con su botón.` })
     .eq("estado", "procesando").lt("empezado_en", limite).gte("intentos", MAX_INTENTOS).select("id")
   const { data: devueltos } = await client.from(QUEUE_TABLE)
-    .update({ estado: "pendiente", error: "La ejecución anterior se cortó; se reintenta en modo ahorro" })
+    .update({ estado: "pendiente", error: "La ejecución anterior se cortó; se reintenta" })
     .eq("estado", "procesando").lt("empezado_en", limite).lt("intentos", MAX_INTENTOS).select("id")
   return (fallidos?.length ?? 0) + (devueltos?.length ?? 0)
 }
@@ -437,19 +437,43 @@ export async function retryErrors(client: SupabaseClient, lote?: string | null):
   return data?.length ?? 0
 }
 
+/**
+ * Recálculos a la vez dentro de una misma instancia del servidor (comparten la memoria). Con el análisis de fotos cada coche
+ * tarda más y, con la app pidiendo 3 a la vez más el cron, Cloudflare cortaba varios de golpe («exceededResources»). Los que
+ * pasan de este número esperan su turno antes de coger un coche de la cola (esperar no gasta CPU).
+ */
+const MAX_RECALCULOS_A_LA_VEZ = 2
+let recalculosActivos = 0
+const esperandoTurno: (() => void)[] = []
+async function tomarTurno() {
+  if (recalculosActivos < MAX_RECALCULOS_A_LA_VEZ) { recalculosActivos++; return }
+  await new Promise<void>(res => esperandoTurno.push(res))
+}
+function soltarTurno() {
+  const siguiente = esperandoTurno.shift()
+  if (siguiente) siguiente()
+  else recalculosActivos--
+}
+
 export async function runQueueTick(client: SupabaseClient, env: Env): Promise<{ lote: string | null; coche: ProcessOutcome | null }> {
   await releaseStale(client).catch(e => console.error("releaseStale:", e))
   let lote: string | null = null
   try { lote = await handleAiBatches(client, env) } catch (e) { lote = `Error en el lote de IA: ${e instanceof Error ? e.message : e}` }
-  const { data, error } = await client.rpc("tomar_recalculo")
-  if (error) {
-    // Sin el SQL aún: no hay nada que hacer
-    if (/tomar_recalculo|schema cache|does not exist/i.test(error.message)) return { lote, coche: null }
-    throw new Error(error.message)
+  // El turno se coge ANTES de sacar el coche de la cola: mientras espera, el coche sigue pendiente para los demás
+  await tomarTurno()
+  try {
+    const { data, error } = await client.rpc("tomar_recalculo")
+    if (error) {
+      // Sin el SQL aún: no hay nada que hacer
+      if (/tomar_recalculo|schema cache|does not exist/i.test(error.message)) return { lote, coche: null }
+      throw new Error(error.message)
+    }
+    const item = (Array.isArray(data) ? data[0] : data) as QueueRow | undefined
+    if (!item) return { lote, coche: null }
+    return { lote, coche: await processItem(client, env, item) }
+  } finally {
+    soltarTurno()
   }
-  const item = (Array.isArray(data) ? data[0] : data) as QueueRow | undefined
-  if (!item) return { lote, coche: null }
-  return { lote, coche: await processItem(client, env, item) }
 }
 
 /**

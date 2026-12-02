@@ -88,16 +88,17 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
     let stop = false
     ;(async () => {
       try {
-        // 3 coches a la vez (cada uno es una ejecución del servidor con su propio límite de peticiones)
-        await Promise.all([0, 1, 2].map(async lane => {
+        // 2 coches a la vez: con 3 (más el cron) y el análisis de fotos, el servidor cortaba varios de golpe
+        await Promise.all([0, 1].map(async lane => {
           await new Promise(res => setTimeout(res, lane * 1500))
-          // Un error suelto (red, móvil en segundo plano…) no para la fila: espera y sigue; solo para tras 5 seguidos
+          // Un error (corte del servidor, red, móvil en segundo plano…) no para la fila: espera y sigue. Antes paraba tras 5
+          // seguidos y el resto quedaba al cron (1 por minuto); ahora solo se rinde tras 30 seguidos (~10 min sin respuesta)
           let fallos = 0
-          for (let i = 0; i < 500 && !stop; i++) {
+          for (let i = 0; i < 1000 && !stop; i++) {
             const r = await ventaApi<{ procesado: string | null; quedan: number }>("siguiente").catch(() => null)
             if (!r) {
-              if (++fallos >= 5) break
-              await new Promise(res => setTimeout(res, 5000 * fallos))
+              if (++fallos >= 30) break
+              await new Promise(res => setTimeout(res, Math.min(5000 * fallos, 20_000)))
               continue
             }
             fallos = 0
@@ -120,7 +121,7 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
 
   const startAll = async (soloNuevos = false) => {
     const n = soloNuevos ? pendingNew : active.length
-    if (!window.confirm(`Se recalculará el precio de venta de ${n} coche(s)${soloNuevos ? " que aún no tienen precio con comparables" : " activos (también los ya calculados)"} con anuncios de Wallapop y AutoScout24.es (con la app abierta van 3 a la vez, unos 30 por minuto; si la cierras, sigue el servidor a 1 por minuto). Los precios puestos a mano no se tocan. ¿Empezar?`)) return
+    if (!window.confirm(`Se recalculará el precio de venta de ${n} coche(s)${soloNuevos ? " que aún no tienen precio con comparables" : " activos (también los ya calculados)"} con anuncios de Wallapop y AutoScout24.es (con la app abierta van 2 a la vez; si la cierras, sigue el servidor a 1 por minuto). Los precios puestos a mano no se tocan. ¿Empezar?`)) return
     setStarting(true)
     try {
       const { lote: id, total } = await ventaApi<{ lote: string; total: number }>("todos", { solo_nuevos: soloNuevos })
