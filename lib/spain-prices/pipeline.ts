@@ -3,6 +3,9 @@
 // (con su ritmo, su caché y el registro del gasto), así esto no depende de dónde se ejecute.
 import { classifyPrompt } from "./ai"
 import { classifyFuel, classifyText, isMhev, listingFuel, mergeClassification, modelMatcher, type Classification, type BodyType } from "./classify"
+import {
+  caros, combineReadings, equipmentFromAs24Detail, readEquipment, type EquipmentReading, type EquipmentTarget, type ExtraId,
+} from "./equipment"
 import { estimate, DEFAULT_OPTIONS, type Comparable, type EstimateOptions, type EstimateResult, type Target } from "./estimate"
 import {
   WALLAPOP_HEADERS, WALLAPOP_MIN_RESULTS, wallapopBroadKeywords, as24ModelSlugs, as24Url, bestCochesNetSlug, cochesNetMakeUrl, cochesNetModelSlugs, cochesNetPaths, cochesNetUrl, parseAs24, parseCochesNet, parseWallapop, wallapopKeywords, wallapopUrl, type CarQuery, type SpainListing,
@@ -19,6 +22,8 @@ export interface CarInput {
   combustible?: string | null
   carroceria?: string | null
   acabado?: string | null
+  /** Equipamiento del coche (lo leído + lo corregido a mano), precios de los extras y coeficiente de antigüedad */
+  equipo?: EquipmentTarget | null
 }
 
 export interface PipelineDeps {
@@ -38,6 +43,15 @@ export interface PipelineDeps {
    * coches.net: solo si se pasa (botón de un coche). Una página como mucho; si bloquea, markBlocked() y fuera el resto del día.
    */
   cochesNet?: { blocked: () => Promise<boolean>; markBlocked: () => Promise<void> }
+  /**
+   * Equipamiento leído de la ficha de los anuncios de AutoScout24.es (la búsqueda no lo trae): caché por anuncio y
+   * como mucho `max` fichas nuevas por recálculo (solo de los comparables usados a los que les falta algún extra caro)
+   */
+  equipmentDetails?: {
+    load: (keys: string[]) => Promise<Map<string, EquipmentReading>>
+    save: (key: string, reading: EquipmentReading, completo: boolean) => void
+    max: number
+  }
 }
 
 /** Una página de resultados ya leída: lo que se guarda en la caché */
@@ -73,7 +87,7 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
     const page: CachedPage = {
       status: 200, next: parsed.next, pages: parsed.pages,
       // La descripción solo hace falta para el acabado y los accidentes: se recorta para que la caché no pese
-      listings: parsed.listings.map(l => ({ ...l, descripcion: l.descripcion ? l.descripcion.slice(0, 800) : null })),
+      listings: parsed.listings.map(l => ({ ...l, descripcion: l.descripcion ? l.descripcion.slice(0, 1500) : null })),
     }
     deps.pageCache?.set(url, page)
     return { status: 200, page, cached: false }
@@ -98,6 +112,7 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
     traccion: cls.traccion,
     cambio: cls.cambio,
     clasificacion: cls.fuente,
+    equipo: car.equipo ?? null,
   }
   if (!target.carroceria) avisos.push("No se ha podido saber la carrocería del coche: indícala a mano")
 
@@ -224,7 +239,8 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
         else c = mergeClassification({ ...c, carroceria }, ai.answer, ai.model)
       }
     }
-    return { ...l, carroceria: carroceria ?? c.carroceria, acabado: c.acabado, accidentado: c.accidentado, renting: c.renting, cv: l.cv ?? c.cv, clasificacion_fuente: c.fuente, otro_modelo, combustible, mhev }
+    const equipamiento = readEquipment({ texto: [l.titulo, l.version, l.descripcion].filter(Boolean).join("\n") }).valores
+    return { ...l, carroceria: carroceria ?? c.carroceria, acabado: c.acabado, accidentado: c.accidentado, renting: c.renting, cv: l.cv ?? c.cv, clasificacion_fuente: c.fuente, otro_modelo, combustible, mhev, equipamiento }
   }
   const comparables: Comparable[] = new Array(unique.length)
   let next = 0
@@ -235,6 +251,35 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
     }
   }))
   if (aiFailed && deps.classifyAI) avisos.push("La IA no ha respondido: se ha clasificado solo con reglas de texto")
+
+  // 5) Equipamiento de los comparables: lo que ya se leyó de su ficha (caché) y, de los usados de AutoScout24.es a los que les
+  // falta algún extra caro que sí sabemos del coche, se abre la ficha (pocas, con el ritmo de siempre)
+  const k = (c: Comparable) => `${c.fuente}:${c.anuncio_id}`
+  const eqDeps = deps.equipmentDetails
+  const umbral = opts.equipo?.umbralCaro ?? 1000
+  if (target.equipo && eqDeps) {
+    const text = new Map(comparables.map(c => [k(c), { valores: c.equipamiento as EquipmentReading["valores"], fuente: {} } as EquipmentReading]))
+    const cached = await eqDeps.load(comparables.filter(c => c.fuente === "autoscout24").map(k))
+    for (const c of comparables) { const d = cached.get(k(c)); if (d) c.equipamiento = combineReadings(d, text.get(k(c))).valores }
+    const known = caros(target.equipo.precios, umbral).filter(id => target.equipo!.valores[id] != null)
+    if (known.length && eqDeps.max > 0) {
+      const pre = estimate(target, comparables, { ...opts, sinIA: aiFailed })
+      const missing = (c: Comparable) => known.some((id: ExtraId) => c.equipamiento?.[id] == null)
+      const todo = comparables.filter(c => c.fuente === "autoscout24" && !cached.has(k(c)) && pre.decisiones.get(k(c))?.usado && missing(c)).slice(0, eqDeps.max)
+      let leidas = 0
+      for (const c of todo) {
+        const res = await deps.fetchText(c.url, { Accept: "text/html" }); peticiones++
+        if (res.status !== 200) { if (res.status === 403 || res.status === 429) break; continue }
+        const input = equipmentFromAs24Detail(res.text)
+        if (!input) continue
+        const reading = readEquipment(input)
+        eqDeps.save(k(c), reading, !!input.listaCompleta)
+        c.equipamiento = combineReadings(reading, text.get(k(c))).valores
+        leidas++
+      }
+      if (todo.length) log(`Equipamiento: ${leidas} de ${todo.length} fichas de AutoScout24 leídas`)
+    }
+  }
 
   const result = estimate(target, comparables, { ...opts, sinIA: aiFailed })
   return { target, comparables, result, peticiones, avisos }

@@ -15,7 +15,7 @@ import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, ma
 import type { Env } from "./env"
 import { webApi } from "./web"
 import { cleanDiscardedPhotos, cleanupBatch, replacePhoto } from "./limpieza"
-import { retryErrors, startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, setSalePrice } from "./venta"
+import { retryErrors, startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, setSalePrice, updateCarEquipment } from "./venta"
 import { PUSH_TABLE, deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
 
 const SCOPE = "coches"
@@ -240,7 +240,7 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
             return json({ error: e instanceof Error ? e.message : String(e) }, 400)
         }
     }
-    const body = (await request.json().catch(() => ({}))) as { id?: string; lote?: string; accion?: string; precio?: number; negociacion?: number }
+    const body = (await request.json().catch(() => ({}))) as { id?: string; lote?: string; accion?: string; precio?: number; negociacion?: number; equipo?: unknown; manual?: Record<string, unknown>; reset?: boolean; releer?: boolean; pegado?: { u?: string; h?: string; a?: unknown; d?: string } }
     const validId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id)
     try {
         switch (path) {
@@ -293,8 +293,20 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
                 return json({ car })
             }
             case "/api/venta/ajustes": {
-                if (typeof body.negociacion !== "number" || !Number.isFinite(body.negociacion)) return json({ error: "Falta el descuento" }, 400)
-                return json(await saveSaleSettings(client, body.negociacion))
+                const neg = typeof body.negociacion === "number" && Number.isFinite(body.negociacion) ? body.negociacion : null
+                const equipo = body.equipo && typeof body.equipo === "object" ? body.equipo as Record<string, unknown> : null
+                if (neg == null && !equipo) return json({ error: "Falta el descuento o los ajustes del equipamiento" }, 400)
+                return json(await saveSaleSettings(client, neg, equipo))
+            }
+            case "/api/coches/equipamiento": {
+                // { id, manual?: {extra: true|false|null}, reset?: true, releer?: true, pegado?: {u, h, a} } → el coche
+                if (!validId(body.id)) return json({ error: "Falta el id del coche" }, 400)
+                const car = await updateCarEquipment(client, body.id, {
+                    manual: body.manual && typeof body.manual === "object" ? body.manual : null,
+                    reset: body.reset === true, releer: body.releer === true,
+                    pegado: body.pegado && typeof body.pegado === "object" ? body.pegado : undefined,
+                })
+                return json({ car })
             }
         }
         return json({ error: "No encontrado" }, 404)

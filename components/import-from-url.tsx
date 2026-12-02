@@ -17,9 +17,9 @@ export const PAYLOAD_PREFIX = "NORDRIVE1:"
 
 /**
  * Marcador ("bookmarklet") para la barra del navegador: en la página del anuncio copia lo que hace falta
- * para leerlo (JSON-LD, metadatos, título, texto visible y fotos grandes) y la app lo lee al pegarlo.
+ * para leerlo (JSON-LD, metadatos, título, texto visible, fotos grandes y la lista de equipamiento «Ausstattung») y la app lo lee al pegarlo.
  */
-export const BOOKMARKLET = `javascript:(()=>{const q=s=>[...document.querySelectorAll(s)];const h=[...q('script[type="application/ld+json"]').map(e=>e.outerHTML),...q('meta[property],meta[name]').map(e=>e.outerHTML),'<title>'+document.title.replace(/</g,' ')+'</title>','<main>'+document.body.innerText.slice(0,200000).replace(/</g,' ')+'</main>'].join('\\n');const i=[...document.images].filter(e=>e.naturalWidth>=500).map(e=>e.currentSrc||e.src).slice(0,20);const H=document.documentElement.innerHTML.replace(/\\\\u002F/gi,'/').replace(/\\\\\\//g,'/');const g=[...new Set([...(H.match(/img\\.classistatic\\.de\\/api\\/v1\\/mo-prod\\/images\\/[a-z0-9]{2}\\/[a-z0-9-]{36}/g)||[]),...(H.match(/prod\\.pictures\\.autoscout24\\.net\\/listing-images\\/[a-z0-9_-]+\\.(?:jpe?g|png|webp)/gi)||[])])].slice(0,60).map(x=>'https://'+x);const t='${PAYLOAD_PREFIX}'+JSON.stringify({u:location.href,h,i,g});const ok=()=>alert('Copiado para NorDrive. Vuelve a la app y pégalo (Ctrl+V) en el recuadro.');navigator.clipboard.writeText(t).then(ok,()=>prompt('Copia esto (Ctrl+C) y pégalo en NorDrive:',t))})()`
+export const BOOKMARKLET = `javascript:(()=>{const q=s=>[...document.querySelectorAll(s)];const h=[...q('script[type="application/ld+json"]').map(e=>e.outerHTML),...q('meta[property],meta[name]').map(e=>e.outerHTML),'<title>'+document.title.replace(/</g,' ')+'</title>','<main>'+document.body.innerText.slice(0,200000).replace(/</g,' ')+'</main>'].join('\\n');const i=[...document.images].filter(e=>e.naturalWidth>=500).map(e=>e.currentSrc||e.src).slice(0,20);const H=document.documentElement.innerHTML.replace(/\\\\u002F/gi,'/').replace(/\\\\\\//g,'/');const g=[...new Set([...(H.match(/img\\.classistatic\\.de\\/api\\/v1\\/mo-prod\\/images\\/[a-z0-9]{2}\\/[a-z0-9-]{36}/g)||[]),...(H.match(/prod\\.pictures\\.autoscout24\\.net\\/listing-images\\/[a-z0-9_-]+\\.(?:jpe?g|png|webp)/gi)||[])])].slice(0,60).map(x=>'https://'+x);const a=(()=>{for(const e of q('h2,h3,h4,h5,dt,[class*=eading],[class*=itle]')){if(/^(Ausstattung|Sonderausstattung|Ausstattungsmerkmale|Equipamiento|Equipamiento y extras|Features|Equipment)$/i.test(e.textContent.trim())){let p=e.parentElement;for(let k=0;k<4&&p;k++,p=p.parentElement){const l=[...p.querySelectorAll('li')].map(x=>x.innerText.trim()).filter(x=>x&&x.length<120);if(l.length>=3)return l.slice(0,200)}}}return[]})();const t='${PAYLOAD_PREFIX}'+JSON.stringify({u:location.href,h,i,g,a});const ok=()=>alert('Copiado para NorDrive. Vuelve a la app y pégalo (Ctrl+V) en el recuadro.');navigator.clipboard.writeText(t).then(ok,()=>prompt('Copia esto (Ctrl+C) y pégalo en NorDrive:',t))})()`
 
 /** Lee lo pegado: el contenido del marcador o, si no, el texto del anuncio copiado a mano */
 function parsePasted(text: string, fallbackUrl: string): ScrapedCar | null {
@@ -45,6 +45,18 @@ function parsePasted(text: string, fallbackUrl: string): ScrapedCar | null {
  * Fotos de lo pegado con el marcador «Copiar para NorDrive» (o del HTML del anuncio pegado a mano): todas las de la
  * galería, en orden, sin repetir y a tamaño grande. Lo usa "Guardados por Claude" cuando el portal bloquea al servidor.
  */
+/** Lo copiado con el marcador, tal cual (para mandar al servidor el equipamiento). null = no es del marcador */
+export function pastedPayload(text: string): { u: string; h: string; a?: string[] } | null {
+  const trimmed = text.trim()
+  if (!trimmed.startsWith(PAYLOAD_PREFIX)) return null
+  try {
+    const data = JSON.parse(trimmed.slice(PAYLOAD_PREFIX.length)) as { u: string; h: string; a?: string[] }
+    return { u: data.u, h: data.h, a: Array.isArray(data.a) ? data.a : undefined }
+  } catch {
+    return null
+  }
+}
+
 export function photosFromPasted(text: string): string[] {
   const trimmed = text.trim()
   if (!trimmed) return []

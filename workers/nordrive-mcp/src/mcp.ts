@@ -45,6 +45,7 @@ import type { Env } from "./env"
 import { recalcNow, startRecalcAll } from "./venta"
 import { SUMMARY_HEADER, beforeRecalc, filterRecalcChanges, isLikelyDuplicate, keepSalePrice, shortCarLine, summaryLine, type HistoryRow } from "../../../lib/claude-car-summary"
 import { BODY_LABELS, BODY_TYPES } from "../../../lib/spain-prices/classify"
+import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, mergeEquipment, sanitizeEquipment, type ExtraId, type StoredEquipment } from "../../../lib/spain-prices/equipment"
 
 // --- Esquemas ---------------------------------------------------------------------------------------------------------
 
@@ -107,6 +108,29 @@ const responseSchema = z.enum(["corta", "completa"]).default("corta")
     .describe("corta = una línea con id, coche, coste, venta (con su fuente) y beneficio (por defecto); completa = el coche entero")
 const forceSchema = z.boolean().optional()
     .describe("true = cambiar el precio de venta aunque venga del recálculo con comparables (confianza media o alta) o lo pusiera el usuario a mano")
+const equipmentSchema = z.object(Object.fromEntries(EXTRA_IDS.map(id => [id, z.boolean().nullable().optional()])) as Record<ExtraId, z.ZodOptional<z.ZodNullable<z.ZodBoolean>>>)
+    .partial().optional()
+    .describe(`Equipamiento que mueve el precio (para comparar con anuncios del mismo equipamiento): true = lo tiene, false = NO lo tiene, null = no se sabe. ` +
+        `Extras: ${EXTRAS.map(e => `${e.id} (${e.label})`).join(", ")}. Pasa false solo si el anuncio dice que no lo tiene o su lista completa de equipamiento no lo incluye; ` +
+        `si el anuncio no lo menciona, no lo pases. Lo que mandes manda sobre lo que la app lea del anuncio (como una corrección a mano).`)
+
+/** Equipamiento a guardar en equipamiento_manual (se mezcla con lo que ya hubiera) */
+function manualEquipment(current: unknown, incoming: unknown): Record<string, boolean | null> | undefined {
+    if (!incoming || typeof incoming !== "object") return undefined
+    const clean = sanitizeEquipment(incoming)
+    if (!Object.keys(clean).length) return undefined
+    return { ...((current && typeof current === "object" ? current : {}) as Record<string, boolean | null>), ...clean }
+}
+
+/** Líneas de equipamiento para las respuestas (recalcular_venta) */
+function equipmentLines(car: ClaudeCar): string[] {
+    const c = car as ClaudeCar & { equipamiento?: StoredEquipment | null; equipamiento_manual?: Record<string, boolean | null> | null; ajuste_equipamiento?: { linea?: string } | null }
+    const valores = mergeEquipment(c.equipamiento?.valores, c.equipamiento_manual)
+    const txt = EXTRA_IDS.map(id => `${EXTRA_BY_ID[id].short} ${valores[id] === true ? "sí" : valores[id] === false ? "no" : "?"}`).join(", ")
+    const out = [`Equipamiento del coche: ${txt}${c.equipamiento?.origen ? ` (leído de ${c.equipamiento.origen}${c.equipamiento_manual ? "; con correcciones a mano" : ""})` : c.equipamiento_manual ? " (a mano)" : ""}. Si algo no es correcto, corrígelo con actualizar_coche (equipamiento) y vuelve a recalcular`]
+    if (c.ajuste_equipamiento?.linea) out.push(c.ajuste_equipamiento.linea)
+    return out
+}
 /** Columnas del formato «resumen» de listar_coches (sin fotos, desglose ni notas) */
 const SUMMARY_COLUMNS = "id, marca, modelo, version, anio, km, precio_alemania, precio_venta_estimado_espana, beneficio, n_comparables, " +
     "confianza_precio, precio_venta_fuente, estado, fecha_recalculo, coste_total_espana"
@@ -329,7 +353,7 @@ export function buildServer(env: Env): McpServer {
                 "Al guardar un coche, valora siempre facilidad_venta (1 fácil … 5 difícil) con su motivo. " +
                 "Cuando el usuario cierre un trato (señal pagada) usa pasar_a_comprados con estado reservado; cuando pague el resto, actualizar_comprado con estado comprado. " +
                 "Los gastos del coche (vuelo, hotel, transporte…) se apuntan con anadir_gastos, aunque aún no esté pagado. " +
-                "Al guardar un coche indica carroceria y acabado (sirven para buscar comparables en España). El precio de venta con comparables solo se recalcula cuando el usuario lo pide (botón de la app o recalcular_venta si te lo pide).",
+                "Al guardar un coche indica carroceria y acabado (sirven para buscar comparables en España) y, si el anuncio lo dice, el equipamiento que mueve el precio (techo panorámico, cuero, asientos de cubo…). El precio de venta con comparables solo se recalcula cuando el usuario lo pide (botón de la app o recalcular_venta si te lo pide).",
         },
     )
 
@@ -345,11 +369,11 @@ export function buildServer(env: Env): McpServer {
                 "(solo los campos que mandes) en vez de duplicarlo. Por defecto devuelve una línea (respuesta: \"corta\"); con respuesta: \"completa\", " +
                 "el coche entero con sus cálculos y contactos. Si el coche ya tiene un precio de venta del recálculo con comparables (confianza media o alta) " +
                 "o puesto a mano por el usuario, NO se cambia con el precio_venta_estimado_espana que mandes, salvo con forzar: true.",
-            inputSchema: { url: urlSchema, ...optionalCarFields, respuesta: responseSchema, forzar: forceSchema },
+            inputSchema: { url: urlSchema, ...optionalCarFields, equipamiento: equipmentSchema, respuesta: responseSchema, forzar: forceSchema },
         },
         async (args) => logged(client, "guardar_coche", async () => {
             const url = normalizeListingUrl(args.url)
-            const { foto_url, fotos, foto_posicion_y, respuesta, forzar, ...rest } = args
+            const { foto_url, fotos, foto_posicion_y, respuesta, forzar, equipamiento, ...rest } = args
             const incoming = defined({ ...rest, url }) as ClaudeCarFields
             if (incoming.precio_venta_estimado_espana !== undefined) incoming.precio_venta_fuente = "claude"
             const [owner, settings, existing] = await Promise.all([
@@ -378,7 +402,8 @@ export function buildServer(env: Env): McpServer {
             const viaje = travelTransport({ ...(existing.data ?? {}), ...incoming })
             if (viaje != null && (incoming.viaje_coste_ruta !== undefined || incoming.viaje_extras !== undefined)) incoming.transporte = viaje
             const merged = { ...(existing.data ?? {}), ...incoming } as ClaudeCarFields
-            const row = { ...incoming, ...computeClaudeCar(merged, settings), updated_at: new Date().toISOString() }
+            const manualEq = manualEquipment(existing.data?.equipamiento_manual, equipamiento)
+            const row = { ...incoming, ...computeClaudeCar(merged, settings), ...(manualEq ? { equipamiento_manual: manualEq } : {}), updated_at: new Date().toISOString() }
             const saved = await saveTolerant(row, r => existing.data
                 ? client.from(CARS_TABLE).update(r).eq("id", existing.data.id).select("*").single()
                 : client.from(CARS_TABLE).insert({ ...r, user_id: owner, estado: "nuevo" }).select("*").single())
@@ -503,15 +528,17 @@ export function buildServer(env: Env): McpServer {
                 url: urlSchema.optional(),
                 estado: stateSchema.optional().describe("Nuevo estado"),
                 ...optionalCarFields,
+                equipamiento: equipmentSchema,
                 respuesta: responseSchema,
                 forzar: forceSchema,
             },
         },
-        async ({ id, foto_url, fotos, foto_posicion_y, respuesta, forzar, ...changes }) => logged(client, "actualizar_coche", async () => {
+        async ({ id, foto_url, fotos, foto_posicion_y, respuesta, forzar, equipamiento, ...changes }) => logged(client, "actualizar_coche", async () => {
             const patch = defined({ ...changes, url: changes.url ? normalizeListingUrl(changes.url) : undefined }) as Partial<ClaudeCar>
+            const equipmentChange = !!equipamiento && Object.keys(sanitizeEquipment(equipamiento)).length > 0
             if (patch.precio_venta_estimado_espana !== undefined) patch.precio_venta_fuente = "claude"
             const photoChange = foto_url !== undefined || fotos !== undefined || foto_posicion_y !== undefined
-            if (Object.keys(patch).length === 0 && !photoChange) return { result: errorResult("No has indicado ningún cambio."), carId: id }
+            if (Object.keys(patch).length === 0 && !photoChange && !equipmentChange) return { result: errorResult("No has indicado ningún cambio."), carId: id }
 
             const current = await client.from(CARS_TABLE).select("*").eq("id", id).maybeSingle()
             if (current.error) throw new Error(current.error.message)
@@ -523,7 +550,7 @@ export function buildServer(env: Env): McpServer {
             if (patch.precio_venta_estimado_espana !== undefined) {
                 const keep = keepSalePrice(current.data as ClaudeCar, forzar)
                 if (keep) { delete patch.precio_venta_estimado_espana; delete patch.precio_venta_fuente; priceNotes.push(keep) }
-                if (keep && Object.keys(patch).length === 0 && !photoChange) {
+                if (keep && Object.keys(patch).length === 0 && !photoChange && !equipmentChange) {
                     return { result: { content: [{ type: "text" as const, text: shortCarLine("Sin cambios:", current.data as ClaudeCar, priceNotes) }] }, carId: id, resumen: "precio de venta protegido" }
                 }
             }
@@ -534,6 +561,8 @@ export function buildServer(env: Env): McpServer {
                 if (auto) { Object.assign(patch, auto.fields); if (auto.note) notes.push(auto.note) }
             }
             let row: Record<string, unknown> = { ...patch, updated_at: new Date().toISOString() }
+            const manualEq = manualEquipment(current.data.equipamiento_manual, equipamiento)
+            if (manualEq) row.equipamiento_manual = manualEq
             // Vendido / retirado: se guarda cuándo (al salir de ese estado se borra)
             if (patch.estado && patch.estado !== current.data.estado) row.retirado_en = patch.estado === "retirado" ? new Date().toISOString() : null
             if ("viaje_coste_ruta" in patch || "viaje_extras" in patch) {
@@ -555,7 +584,7 @@ export function buildServer(env: Env): McpServer {
             const saved = await saveTolerant(row, r => client.from(CARS_TABLE).update(r).eq("id", id).select("*").single())
             if (saved.error) throw new Error(saved.error.message)
             const [car] = await attachContacts(client, [saved.data as ClaudeCar])
-            const changed = [...Object.keys(patch), ...PHOTO_KEYS.filter(k => ({ foto_url, fotos, foto_posicion_y })[k] !== undefined)]
+            const changed = [...Object.keys(patch), ...(equipmentChange ? ["equipamiento"] : []), ...PHOTO_KEYS.filter(k => ({ foto_url, fotos, foto_posicion_y })[k] !== undefined)]
             notes = [...priceNotes, ...notes]
             return {
                 result: respuesta === "completa"
@@ -1271,6 +1300,7 @@ export function buildServer(env: Env): McpServer {
             if (c) {
                 if (c.n_comparables) lines.push(`Comparables: ${c.n_comparables} · p25 ${eur(c.comparables_p25)} · mediana ${eur(c.comparables_mediana)} · p75 ${eur(c.comparables_p75)}${c.dias_publicado_mediana != null ? ` · ${c.dias_publicado_mediana} días publicados (mediana)` : ""}`)
                 lines.push(`Clasificado como ${c.carroceria ? BODY_LABELS[c.carroceria as keyof typeof BODY_LABELS] ?? c.carroceria : "¿?"}, acabado ${c.acabado ?? "¿?"} (si no es correcto, corrígelo con actualizar_coche y vuelve a recalcular)`)
+                lines.push(...equipmentLines(c))
                 if (c.avisos_recalculo) lines.push(`⚠️ ${c.avisos_recalculo}`)
                 lines.push(`Coste en España ${eur(c.coste_total_espana)} · beneficio ${eur(c.beneficio)}`)
             }

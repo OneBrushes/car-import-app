@@ -13,9 +13,13 @@ import type { Classification } from "../../../lib/spain-prices/classify"
 import { DEFAULT_OPTIONS, type EstimateOptions } from "../../../lib/spain-prices/estimate"
 import { runPipeline, type CachedPage, type CarInput } from "../../../lib/spain-prices/pipeline"
 import {
-  manualPricePatch, normalizeSaleOptions, planSalePrice, RECALC_PRIORITY, RECALC_STATES, SALE_SETTINGS_KEY, type RecalcCar, type RecalcOrigin,
+  manualPricePatch, normalizeEquipmentOptions, normalizeSaleOptions, planSalePrice, RECALC_PRIORITY, RECALC_STATES, SALE_SETTINGS_KEY, type RecalcCar, type RecalcOrigin,
 } from "../../../lib/spain-prices/apply"
-import type { ImportCostSettings } from "../../../lib/import-costs"
+import { ageInYears, depreciationPercent, type ImportCostSettings } from "../../../lib/import-costs"
+import {
+  combineReadings, equipmentFromListingHtml, equipmentFromPasted, equipmentTarget, readEquipment, sanitizeEquipment,
+  type EquipmentReading, type ExtraId, type ExtraPriceRow, type StoredEquipment,
+} from "../../../lib/spain-prices/equipment"
 import { CARS_TABLE, costSettings } from "./db"
 import type { Env } from "./env"
 
@@ -54,6 +58,36 @@ async function saleOptions(client: SupabaseClient): Promise<EstimateOptions> {
   return normalizeSaleOptions(data?.value, DEFAULT_OPTIONS)
 }
 
+/** Precios de los extras (tabla extras_precios; si aún no existe, los del catálogo) */
+export async function extraPriceRows(client: SupabaseClient): Promise<ExtraPriceRow[]> {
+  const { data, error } = await client.from("extras_precios").select("extra, marca, modelo, precio_nuevo")
+  return error ? [] : ((data ?? []) as ExtraPriceRow[])
+}
+
+/** El equipamiento de la ficha de un comparable se vuelve a leer a los 60 días */
+const EQUIPMENT_CACHE_DAYS = 60
+
+/**
+ * Equipamiento del coche alemán: lista y descripción del anuncio (AutoScout24 y Kleinanzeigen; mobile.de bloquea al servidor:
+ * ahí llega con el botón «Copiar para NorDrive») y las notas de Claude para lo que falte. null = no hay nada que leer.
+ */
+export async function readGermanEquipment(
+  car: { url: string; version?: string | null; notas?: string | null },
+  fetchText?: (url: string, headers?: Record<string, string>) => Promise<{ status: number; text: string }>,
+): Promise<StoredEquipment | null> {
+  let fromListing: EquipmentReading | null = null
+  let origen = "notas"
+  if (fetchText && /autoscout24\.|kleinanzeigen\.de/.test(car.url)) {
+    const page = await fetchText(car.url, { "Accept-Language": "de-DE,de;q=0.9", Accept: "text/html" })
+    const input = page.status === 200 ? equipmentFromListingHtml(car.url, page.text) : null
+    if (input) { fromListing = readEquipment(input); origen = /kleinanzeigen/.test(car.url) ? "kleinanzeigen" : "autoscout24" }
+  }
+  const fromNotes = car.notas ? readEquipment({ texto: [car.version, car.notas].filter(Boolean).join("\n") }) : null
+  if (!fromListing && !fromNotes) return null
+  const r = combineReadings(fromListing, fromNotes)
+  return { valores: r.valores, fuente: r.fuente, origen: fromListing && fromNotes ? `${origen} + notas` : origen, fecha: new Date().toISOString() }
+}
+
 /** En el Worker, sin reintentos: cada reintento es otra de las 50 peticiones por ejecución (si falla, se sigue con reglas) */
 export function anthropicClient(env: Env) {
   return env.ANTHROPIC_API_KEY ? makeAnthropic(env.ANTHROPIC_API_KEY, 0) : null
@@ -79,7 +113,7 @@ export async function recalcCar(
   const { data: car, error } = await client.from(CARS_TABLE).select("*").eq("id", cocheId).maybeSingle()
   if (error) throw new Error(error.message)
   if (!car) return { ok: false, resumen: "Ese coche ya no existe" }
-  const [settings, saleOpts] = await Promise.all([opts.settings ?? costSettings(client), opts.saleOpts ?? saleOptions(client)])
+  const [settings, saleOpts, priceRows] = await Promise.all([opts.settings ?? costSettings(client), opts.saleOpts ?? saleOptions(client), extraPriceRows(client)])
 
   // Portales: ~1 petición por segundo; caché de 24 h por URL
   let last = 0
@@ -139,9 +173,32 @@ export async function recalcCar(
     }
   } : undefined
 
+  // Equipamiento del coche: se lee del anuncio la primera vez (lo corregido a mano manda siempre)
+  let equipamientoNuevo: StoredEquipment | null = null
+  if (!car.equipamiento && !opts.ahorro) {
+    equipamientoNuevo = await readGermanEquipment(car, fetchText).catch(() => null)
+    if (equipamientoNuevo) console.log(`[venta ${car.id.slice(0, 8)}] equipamiento leído (${equipamientoNuevo.origen})`)
+  }
+  const equipo = equipmentTarget({ ...car, equipamiento: equipamientoNuevo ?? car.equipamiento }, priceRows, depreciationPercent, ageInYears)
+
+  // Equipamiento de las fichas de AutoScout24.es: caché de 60 días; pocas fichas nuevas por recálculo (límite de peticiones)
+  const newEquipment: { clave: string; valores: unknown; fuente: unknown; completo: boolean }[] = []
+  const equipmentDetails = {
+    load: async (keys: string[]) => {
+      const out = new Map<string, EquipmentReading>()
+      if (!keys.length) return out
+      const since = new Date(Date.now() - EQUIPMENT_CACHE_DAYS * 86400_000).toISOString()
+      const { data } = await client.from("comparables_equipamiento").select("clave, valores, fuente").in("clave", keys.slice(0, 300)).gte("created_at", since)
+      for (const row of data ?? []) out.set(row.clave, { valores: row.valores as Record<ExtraId, boolean | null>, fuente: (row.fuente ?? {}) as EquipmentReading["fuente"] })
+      return out
+    },
+    save: (clave: string, r: EquipmentReading, completo: boolean) => { newEquipment.push({ clave, valores: r.valores, fuente: r.fuente, completo }) },
+    max: opts.ahorro ? 0 : origen === "boton" || origen === "mcp" ? 5 : 3,
+  }
+
   const input: CarInput = {
     id: car.id, marca: car.marca, modelo: car.modelo, version: car.version, anio: car.anio, km: car.km,
-    potencia_cv: car.potencia_cv, combustible: car.combustible, carroceria: car.carroceria, acabado: car.acabado,
+    potencia_cv: car.potencia_cv, combustible: car.combustible, carroceria: car.carroceria, acabado: car.acabado, equipo,
   }
   // coches.net solo con el botón de un coche (o si el usuario se lo pide a Claude para un coche): bloquea si se le pide mucho
   const bloqueoCn = `bloqueo:cochesnet:${new Date().toLocaleDateString("sv-SE", { timeZone: "Europe/Madrid" })}`
@@ -150,7 +207,11 @@ export async function recalcCar(
     markBlocked: async () => { await client.from("busquedas_cache").upsert({ url: bloqueoCn, status: 403, pagina: {}, created_at: new Date().toISOString() }) },
   } : undefined
   console.log(`[venta ${car.id.slice(0, 8)}] origen ${origen} · coches.net ${cochesNet ? "sí" : "no"}`)
-  const r = await runPipeline(input, { fetchText, classifyAI, prefetchAI: loadCache, pageCache, cochesNet, log: m => console.log(`[venta ${car.id.slice(0, 8)}] ${m}`) }, saleOpts)
+  const r = await runPipeline(input, { fetchText, classifyAI, prefetchAI: loadCache, pageCache, cochesNet, equipmentDetails, log: m => console.log(`[venta ${car.id.slice(0, 8)}] ${m}`) }, saleOpts)
+  if (newEquipment.length) {
+    const { error: e } = await client.from("comparables_equipamiento").upsert(newEquipment.map(x => ({ ...x, created_at: new Date().toISOString() })))
+    if (e) console.error("comparables_equipamiento:", e.message)
+  }
 
   // Cachés y gasto (una escritura de cada)
   if (newPages.length) {
@@ -171,6 +232,7 @@ export async function recalcCar(
   }
 
   const plan = planSalePrice(car as RecalcCar, r, settings, origen)
+  if (equipamientoNuevo) plan.carPatch.equipamiento = equipamientoNuevo
   const del = await client.from("comparables_espana").delete().eq("coche_id", car.id)
   if (del.error) throw new Error(`comparables_espana: ${del.error.message}`)
   if (plan.comparables.length) {
@@ -395,10 +457,54 @@ export async function startRecalcAll(client: SupabaseClient, soloNuevos = false)
   return { lote, total: await enqueue(client, await activeCarIds(client, soloNuevos), "todos", lote) }
 }
 
-export async function saveSaleSettings(client: SupabaseClient, negociacion: number) {
+export async function saveSaleSettings(client: SupabaseClient, negociacion: number | null, equipo?: Record<string, unknown> | null) {
   const current = await saleOptions(client)
-  const value = { ...(await rawSaleSettings(client)), ...current, negociacion: Math.min(0.3, Math.max(0, negociacion)) }
+  const value = {
+    ...(await rawSaleSettings(client)), ...current,
+    ...(negociacion != null ? { negociacion: Math.min(0.3, Math.max(0, negociacion)) } : {}),
+    // Los valores fuera de límites se ignoran (se queda el anterior)
+    ...(equipo ? { equipo: normalizeEquipmentOptions({ ...current.equipo, ...equipo }, current.equipo) } : {}),
+  }
   const { error } = await client.from("company_settings").upsert({ key: SALE_SETTINGS_KEY, value }, { onConflict: "key" })
   if (error) throw new Error(error.message)
   return value
+}
+
+// --- Equipamiento del coche (chips de la app, botón «Copiar para NorDrive» y MCP) ------------------------------------------
+
+/**
+ * Cambia el equipamiento de un coche:
+ *  · manual: lo corregido a mano (se mezcla con lo que ya hubiera; null en un extra = «desconocido» a mano); reset = borrar lo manual
+ *  · releer: vuelve a leerlo del anuncio (AutoScout24 / Kleinanzeigen) y de las notas
+ *  · pegado: lo copiado con el botón «Copiar para NorDrive» (mobile.de): su lista de equipamiento y el texto de la página
+ * No recalcula el precio (eso sigue siendo con el botón).
+ */
+export async function updateCarEquipment(
+  client: SupabaseClient, id: string,
+  change: { manual?: Record<string, unknown> | null; reset?: boolean; releer?: boolean; pegado?: { u?: string; h?: string; a?: unknown; d?: string } },
+) {
+  const { data: car, error } = await client.from(CARS_TABLE).select("id, url, version, notas, equipamiento, equipamiento_manual").eq("id", id).maybeSingle()
+  if (error) throw new Error(error.message)
+  if (!car) throw new Error("No existe ese coche")
+  const patch: Record<string, unknown> = { updated_at: new Date().toISOString() }
+  if (change.reset) patch.equipamiento_manual = null
+  else if (change.manual) patch.equipamiento_manual = { ...(car.equipamiento_manual ?? {}), ...sanitizeEquipment(change.manual) }
+  if (change.pegado) {
+    const input = equipmentFromPasted({ h: String(change.pegado.h ?? ""), a: Array.isArray(change.pegado.a) ? change.pegado.a.map(String).slice(0, 200) : undefined, d: change.pegado.d })
+    if (!input) throw new Error("No he encontrado el equipamiento en lo copiado")
+    const notes = car.notas ? readEquipment({ texto: [car.version, car.notas].filter(Boolean).join("\n") }) : null
+    const r = combineReadings(readEquipment(input), notes)
+    patch.equipamiento = { valores: r.valores, fuente: r.fuente, origen: `copiado (${(input.lista ?? []).length} elementos de la lista)`, fecha: new Date().toISOString() } satisfies StoredEquipment
+  } else if (change.releer) {
+    const read = await readGermanEquipment(car, async (url, headers) => {
+      try {
+        const res = await fetch(url, { headers: { "User-Agent": UA, ...headers }, signal: AbortSignal.timeout(20_000) })
+        return { status: res.status, text: await res.text() }
+      } catch { return { status: 0, text: "" } }
+    })
+    if (read) patch.equipamiento = read
+  }
+  const { data, error: e } = await client.from(CARS_TABLE).update(patch).eq("id", id).select("*").single()
+  if (e) throw new Error(e.message)
+  return data
 }

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest"
+import { DEFAULT_EQUIPMENT_OPTIONS } from "./equipment"
 import { DEFAULT_IMPORT_COST_SETTINGS } from "../import-costs"
 import { computeClaudeCar } from "../claude-cars"
 import { manualPricePatch, normalizeSaleOptions, planSalePrice, type RecalcCar } from "./apply"
@@ -15,7 +16,7 @@ function pipeline(precio: number | null, extra: Partial<EstimateResult> = {}): P
   const result: EstimateResult = {
     precio, precio_pedido: precio ? precio / 0.95 : null, confianza: "media", n: precio ? 11 : 2,
     p25: 19500, mediana: 22100, p75: 26000, dias_mediana: 25, euros_km: -0.05, nivel: 2, facilidad_venta: 2,
-    resumen: "11 comparables", decisiones: new Map([["wallapop:1", { usado: true, motivo: null, peso: 1 }], ["wallapop:2", { usado: false, motivo: "otro acabado", peso: 0 }]]),
+    resumen: "11 comparables", equipamiento: null, decisiones: new Map([["wallapop:1", { usado: true, motivo: null, peso: 1 }], ["wallapop:2", { usado: false, motivo: "otro acabado", peso: 0 }]]),
     ...extra,
   }
   const listing = (id: string, p: number) => ({
@@ -91,7 +92,8 @@ describe("manualPricePatch", () => {
 
 describe("normalizeSaleOptions", () => {
   it("usa los ajustes guardados dentro de límites razonables", () => {
-    expect(normalizeSaleOptions({ negociacion: 0.08 }, DEFAULT_OPTIONS)).toEqual({ ...DEFAULT_OPTIONS, negociacion: 0.08 })
+    expect(normalizeSaleOptions({ negociacion: 0.08 }, DEFAULT_OPTIONS)).toEqual({ ...DEFAULT_OPTIONS, negociacion: 0.08, equipo: DEFAULT_EQUIPMENT_OPTIONS })
+    expect(normalizeSaleOptions({ equipo: { factorUsado: 0.5, limiteAjuste: 9 } }, DEFAULT_OPTIONS).equipo).toMatchObject({ factorUsado: 0.5, limiteAjuste: 0.08 })
     expect(normalizeSaleOptions({ negociacion: 2 }, DEFAULT_OPTIONS).negociacion).toBe(0.05)
     expect(normalizeSaleOptions(null, DEFAULT_OPTIONS)).toEqual(DEFAULT_OPTIONS)
   })

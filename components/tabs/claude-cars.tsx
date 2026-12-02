@@ -9,11 +9,12 @@ import {
 import { PhotoViewer } from "@/components/photo-viewer"
 import { ClaudeReviewPanel } from "@/components/claude-review-panel"
 import { ClaudeSearchPanel } from "@/components/claude-search-panel"
-import { SalePriceReview, SalePriceValue, SpainComparables } from "@/components/spain-comparables"
+import { SalePriceReview, SalePriceValue, SpainComparables, ventaApi } from "@/components/spain-comparables"
 import { SpainPricePanel } from "@/components/spain-price-panel"
 import { ClaudeDiscardDialog } from "@/components/claude-discard-dialog"
 import { ClaudeCleanupDialog } from "@/components/claude-cleanup-dialog"
-import { BOOKMARKLET, photosFromPasted } from "@/components/import-from-url"
+import { BOOKMARKLET, pastedPayload, photosFromPasted } from "@/components/import-from-url"
+import { EquipmentChips } from "@/components/equipment-chips"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
 import { autoFramingY, DEFAULT_PHOTO_POSITION_Y } from "@/lib/image-size"
 import { toast } from "sonner"
@@ -683,6 +684,11 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
               const list = photosFromPasted(pasted)
               if (!list.length) { toast.error("No he encontrado fotos en lo pegado. Usa el marcador «Copiar para NorDrive» en la página del anuncio."); return }
               refreshPhotos(list)
+              // También el equipamiento (lista «Ausstattung» de mobile.de): lo lee el servidor
+              const payload = pastedPayload(pasted)
+              if (payload) ventaApi<{ car: ClaudeCar }>("/api/coches/equipamiento", { id: car.id, pegado: payload })
+                .then(({ car: saved }) => { onPatch(saved); toast.success(`Equipamiento leído de lo copiado${payload.a?.length ? ` (${payload.a.length} elementos)` : ""}`) })
+                .catch(e => toast.error("No se pudo leer el equipamiento: " + (e?.message ?? e)))
             }}>
               {refreshing ? <Loader2 className="h-4 w-4 animate-spin" /> : <ImageDown className="h-4 w-4" />} Guardar fotos
             </Button>
@@ -795,6 +801,7 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
 
         <SaleEaseMeter car={car} onPatch={onPatch} />
 
+        <EquipmentChips car={car} onPatch={onPatch} />
         <SpainComparables car={car} onPatch={onPatch} />
 
         {car.aviso_impuesto && (

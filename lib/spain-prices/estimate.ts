@@ -1,6 +1,10 @@
 // Precio de venta en España a partir de comparables: filtrar como con como, estadísticas y precio estimado.
 import { BODY_LABELS, sameTrim, type BodyType, type Classification, type Fuel } from "./classify"
 import type { SpainListing } from "./sources"
+import {
+  comparableAdjustment, DEFAULT_EQUIPMENT_OPTIONS, EXTRA_BY_ID, EXTRA_IDS, hasKnownExpensive, mostlyUnknown, sameExpensiveEquipment,
+  type EquipmentOptions, type EquipmentTarget, type ExtraId,
+} from "./equipment"
 
 export interface Target {
   carroceria: BodyType | null
@@ -10,6 +14,8 @@ export interface Target {
   km: number | null
   combustible?: Fuel | null
   mhev?: boolean
+  /** Equipamiento del coche alemán (con precios de los extras y coeficiente de antigüedad). null = no interviene */
+  equipo?: EquipmentTarget | null
 }
 
 export interface Comparable extends SpainListing {
@@ -23,9 +29,34 @@ export interface Comparable extends SpainListing {
   combustible?: Fuel | null
   /** Motor microhíbrido (48 V): suele ser otra generación del mismo modelo */
   mhev?: boolean
+  /** Equipamiento leído del anuncio (título, descripción y, si se ha abierto la ficha, su lista) */
+  equipamiento?: Partial<Record<ExtraId, boolean | null>> | null
 }
 
-export interface Decision { usado: boolean; motivo: string | null; peso: number }
+export interface Decision {
+  usado: boolean; motivo: string | null; peso: number
+  /** Ajuste por equipamiento (€) y por extra; el precio con el que cuenta es precio + ajuste */
+  ajuste?: number
+  ajustes?: Partial<Record<ExtraId, number>>
+  /** Mismo equipamiento que el coche en los extras caros */
+  mismo_equipamiento?: boolean
+}
+
+/** Lo que se ha hecho con el equipamiento en este cálculo (se guarda en el coche y lo devuelve el MCP) */
+export interface EquipmentSummary {
+  /** A = solo los de mismo equipamiento · B = todos, ajustados · C = como B pero con año y km ampliados · null = sin datos del coche */
+  nivel: "A" | "B" | "C" | null
+  n: number
+  n_mismo_equipamiento: number
+  coef: number
+  factor: number
+  por_extra: { id: ExtraId; coche: boolean | null; con: number; sin: number; desconocido: number; ajuste_unitario: number; ajuste_total: number }[]
+  excluidos: { anuncio: string; url: string; ajuste: number; pct: number }[]
+  pesan_menos: number
+  ajuste_medio: number
+  ajuste_medio_pct: number | null
+  linea: string
+}
 
 export interface EstimateOptions {
   /** Descuento de negociación sobre el precio pedido (0.05 = 5 %) */
@@ -35,8 +66,10 @@ export interface EstimateOptions {
   pesoViejo: number
   /** La IA no estaba disponible: la confianza no pasa de media */
   sinIA?: boolean
+  /** Ajustes del equipamiento (factor 0,6, límite 8 %…) */
+  equipo?: EquipmentOptions
 }
-export const DEFAULT_OPTIONS: EstimateOptions = { negociacion: 0.05, diasViejo: 60, pesoViejo: 0.5 }
+export const DEFAULT_OPTIONS: EstimateOptions = { negociacion: 0.05, diasViejo: 60, pesoViejo: 0.5, equipo: DEFAULT_EQUIPMENT_OPTIONS }
 
 export type Confidence = "alta" | "media" | "baja"
 
@@ -60,6 +93,7 @@ export interface EstimateResult {
   facilidad_venta: number | null
   resumen: string
   decisiones: Map<string, Decision>
+  equipamiento: EquipmentSummary | null
 }
 
 const key = (c: SpainListing) => `${c.fuente}:${c.anuncio_id}`
@@ -157,25 +191,66 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   const levels: [1 | 2 | 3 | 4, number, number, "exact" | "unknown" | "any", number][] = [
     [1, 1, 35000, "exact", 5], [2, 1, 35000, "unknown", 5], [3, 2, 50000, "unknown", 10], [4, 2, 50000, "any", 10],
   ]
+  // Equipamiento: solo interviene si sabemos algo del coche alemán en los extras caros (si no, todo como antes)
+  const eqOpts = opts.equipo ?? DEFAULT_EQUIPMENT_OPTIONS
+  const equipo = target.equipo && hasKnownExpensive(target.equipo, eqOpts.umbralCaro) ? target.equipo : null
+  const adj = new Map<string, { total: number; porExtra: Partial<Record<ExtraId, number>> }>()
+  const adjOf = (c: Comparable) => {
+    if (!equipo) return { total: 0, porExtra: {} }
+    let a = adj.get(key(c))
+    if (!a) { a = comparableAdjustment(equipo, c.equipamiento, eqOpts); adj.set(key(c), a) }
+    return a
+  }
+  const same = (c: Comparable) => !!equipo && sameExpensiveEquipment(equipo, c.equipamiento, eqOpts.umbralCaro)
+
   let chosen: Comparable[] = []
   let nivel: 1 | 2 | 3 | 4 = 1
+  let eqNivel: "A" | "B" | "C" | null = null
   let reasons = new Map<string, string>()
+  let excluidos: Comparable[] = []
   for (const [lvl, years, kms, trim, cvTol] of levels) {
     reasons = new Map()
     const ok = clean.filter(c => { const r = pass(c, years, kms, trim, cvTol); if (r) reasons.set(key(c), r); return !r })
     // Precios por debajo del 60 % de la mediana: casi seguro error o trampa
     const med = weightedPercentile(ok.map(c => ({ v: c.precio, w: 1 })), 0.5)
     const final = med ? ok.filter(c => { if (c.precio < med * 0.6) { reasons.set(key(c), "precio por debajo del 60 % de la mediana"); return false } return true }) : ok
-    chosen = final; nivel = lvl
-    if (final.length >= 4) break
+    nivel = lvl
+    if (!equipo) {
+      chosen = final
+      if (final.length >= 4) break
+      continue
+    }
+    // Nivel A: bastantes con el mismo equipamiento (en los extras caros que conocemos del coche): solo esos, sin ajustes
+    const mismos = final.filter(same)
+    if (mismos.length >= eqOpts.minNivelA) {
+      for (const c of final) if (!mismos.includes(c)) reasons.set(key(c), "otro equipamiento (hay bastantes con el mismo)")
+      chosen = mismos; eqNivel = "A"; excluidos = []
+      break
+    }
+    // Nivel B (C si ya se han ampliado año y km): todos, con el precio ajustado; fuera los que necesitan un ajuste muy grande
+    excluidos = final.filter(c => Math.abs(adjOf(c).total) > c.precio * eqOpts.limiteAjuste)
+    for (const c of excluidos) {
+      const a = adjOf(c).total
+      reasons.set(key(c), `ajuste por equipamiento demasiado grande (${a > 0 ? "+" : "−"}${eur(Math.abs(a))}, ${Math.round((Math.abs(a) / c.precio) * 100)} % del precio)`)
+    }
+    chosen = final.filter(c => !excluidos.includes(c))
+    eqNivel = lvl <= 2 ? "B" : "C"
+    if (chosen.length >= 4) break
   }
   for (const c of clean) if (!chosen.includes(c)) reject(c, reasons.get(key(c)) ?? "no pasa los filtros")
 
-  // 3) Pesos: los anuncios que llevan mucho tiempo publicados suelen estar caros
-  const weight = (c: Comparable) => (c.dias_publicado != null && c.dias_publicado > opts.diasViejo ? opts.pesoViejo : 1)
-  for (const c of chosen) decisions.set(key(c), { usado: true, motivo: null, peso: weight(c) })
+  // 3) Pesos: los anuncios que llevan mucho tiempo publicados suelen estar caros; los de equipamiento casi desconocido, también menos
+  const lessKnown = (c: Comparable) => !!equipo && eqNivel !== "A" && mostlyUnknown(equipo.precios, c.equipamiento, eqOpts.umbralCaro)
+  const weight = (c: Comparable) => (c.dias_publicado != null && c.dias_publicado > opts.diasViejo ? opts.pesoViejo : 1) * (lessKnown(c) ? eqOpts.pesoDesconocidos : 1)
+  const ajuste = (c: Comparable) => (eqNivel === "A" ? 0 : adjOf(c).total)
+  const price = (c: Comparable) => c.precio + ajuste(c)
+  for (const c of chosen) {
+    const a = eqNivel === "A" ? { total: 0, porExtra: {} } : adjOf(c)
+    decisions.set(key(c), { usado: true, motivo: null, peso: weight(c), ...(equipo ? { ajuste: a.total, ajustes: a.porExtra, mismo_equipamiento: same(c) } : {}) })
+  }
+  for (const c of excluidos) { const d = decisions.get(key(c)); if (d) decisions.set(key(c), { ...d, ajuste: adjOf(c).total, ajustes: adjOf(c).porExtra }) }
 
-  const vals = chosen.map(c => ({ v: c.precio, w: weight(c) }))
+  const vals = chosen.map(c => ({ v: price(c), w: weight(c) }))
   const p25 = weightedPercentile(vals, 0.25)
   const mediana = weightedPercentile(vals, 0.5)
   const p75 = weightedPercentile(vals, 0.75)
@@ -183,7 +258,7 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   const dias_mediana = weightedPercentile(dias, 0.5)
 
   // 4) Precio: entre el p25 y la mediana, ajustado por los km del coche con la recta, y menos la negociación
-  const slope = kmSlope(chosen.filter(c => c.km != null).map(c => ({ km: c.km!, precio: c.precio, w: weight(c) })))
+  const slope = kmSlope(chosen.filter(c => c.km != null).map(c => ({ km: c.km!, precio: price(c), w: weight(c) })))
   let pedido: number | null = null
   if (p25 != null && mediana != null) {
     pedido = (p25 + mediana) / 2
@@ -204,6 +279,18 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   if ((nivel === 2 || nivel === 3) && confianza === "alta") confianza = "media"
   if (nivel === 4) confianza = "baja"
   if (opts.sinIA && confianza === "alta") confianza = "media"
+  const down = (c: Confidence): Confidence => (c === "alta" ? "media" : "baja")
+
+  // Equipamiento: un nivel menos de confianza con año y km ampliados (C) o si el ajuste medio pasa del 4 % de la venta
+  let equipamiento: EquipmentSummary | null = null
+  if (target.equipo) {
+    const W = chosen.reduce((n, c) => n + weight(c), 0)
+    const ajusteMedio = W ? chosen.reduce((n, c) => n + weight(c) * Math.abs(ajuste(c)), 0) / W : 0
+    const ajusteMedioPct = precio ? ajusteMedio / precio : null
+    if (eqNivel === "C") confianza = down(confianza)
+    if (ajusteMedioPct != null && ajusteMedioPct > eqOpts.ajusteMedioConfianza) confianza = down(confianza)
+    equipamiento = equipmentSummary(target.equipo, eqNivel, chosen, excluidos, c => decisions.get(key(c))!, same, lessKnown, ajusteMedio, ajusteMedioPct, eqOpts, !!equipo)
+  }
 
   const porFuente = (f: string) => chosen.filter(c => c.fuente === f).length
   const fuentes = ([["wallapop", "Wallapop"], ["autoscout24", "AutoScout24"], ["cochesnet", "coches.net"]] as const)
@@ -216,11 +303,72 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   const resumen = chosen.length
     ? `${chosen.length} comparables${fuentes ? ` (${fuentes})` : ""} · ${comoQue} · ${criterio} · mediana ${eur(mediana)} · p25 ${eur(p25)} · venta ${eur(precio)} (−${Math.round(opts.negociacion * 100)} % negociación) · confianza ${confianza}`
     : `Sin comparables (${comoQue}) · confianza baja`
+  const resumenFinal = equipamiento ? `${resumen}\n${equipamiento.linea}` : resumen
 
   return {
     precio, precio_pedido: pedido != null ? Math.round(pedido) : null, confianza, n: chosen.length,
     p25: p25 != null ? Math.round(p25) : null, mediana: mediana != null ? Math.round(mediana) : null, p75: p75 != null ? Math.round(p75) : null,
     dias_mediana: dias_mediana != null ? Math.round(dias_mediana) : null, euros_km: slope, nivel,
-    facilidad_venta: facilidadPorDias(dias_mediana), resumen, decisiones: decisions,
+    facilidad_venta: facilidadPorDias(dias_mediana), resumen: resumenFinal, decisiones: decisions, equipamiento,
+  }
+}
+
+/** Resumen del equipamiento: la línea para resumen_comparables y el detalle por extra */
+function equipmentSummary(
+  t: EquipmentTarget, nivel: "A" | "B" | "C" | null, chosen: Comparable[], excluidos: Comparable[], dec: (c: Comparable) => Decision,
+  same: (c: Comparable) => boolean, lessKnown: (c: Comparable) => boolean, ajusteMedio: number, ajusteMedioPct: number | null,
+  opts: EquipmentOptions, active: boolean,
+): EquipmentSummary {
+  const n = chosen.length
+  const nMismo = chosen.filter(same).length
+  const por_extra: EquipmentSummary["por_extra"] = []
+  for (const id of EXTRA_IDS) {
+    const coche = t.valores[id]
+    const con = chosen.filter(c => c.equipamiento?.[id] === true).length
+    const sin = chosen.filter(c => c.equipamiento?.[id] === false).length
+    if (coche == null && !con && !sin) continue
+    const totals = chosen.map(c => dec(c).ajustes?.[id] ?? 0)
+    por_extra.push({
+      id, coche, con, sin, desconocido: n - con - sin,
+      ajuste_unitario: totals.find(v => v !== 0) ?? 0,
+      ajuste_total: totals.reduce((a, b) => a + b, 0),
+    })
+  }
+  const pesanMenos = chosen.filter(lessKnown).length
+  const excl = excluidos.map(c => {
+    const a = dec(c)?.ajuste ?? 0
+    return { anuncio: c.titulo.slice(0, 80), url: c.url, ajuste: a, pct: Math.round((Math.abs(a) / c.precio) * 1000) / 10 }
+  })
+  const signed = (v: number) => `${v > 0 ? "+" : "−"}${eur(Math.abs(v))}`
+
+  let linea: string
+  if (!active) {
+    linea = "Equipamiento: no se sabe si el coche lleva los extras caros (corrígelo en la ficha); no se ajusta"
+  } else if (nivel === "A") {
+    const desc = por_extra.filter(e => e.coche != null && t.precios[e.id] >= opts.umbralCaro).map(e => `${e.coche ? "con" : "sin"} ${EXTRA_BY_ID[e.id].short}`).join(", ")
+    linea = `Equipamiento: ${n} comparables con el mismo equipamiento que el coche (${desc}); se usan solo esos, sin ajustes · nivel A`
+  } else {
+    const partes = por_extra.filter(e => e.ajuste_total !== 0).map(e => {
+      const name = EXTRA_BY_ID[e.id].short
+      return [
+        e.con && `${e.con} con ${name}${e.coche === false ? ` (${signed(e.ajuste_unitario)} cada uno)` : ""}`,
+        e.sin && `${e.sin} sin ${name}${e.coche === true ? ` (${signed(e.ajuste_unitario)} cada uno)` : ""}`,
+        e.desconocido && `${e.desconocido} sin saber`,
+      ].filter(Boolean).join(", ")
+    })
+    linea = [
+      `Equipamiento: ${n} comparables`,
+      partes.length ? partes.join(" · ") : "ninguno con un extra distinto conocido (sin ajustes)",
+      nMismo ? `${nMismo} con el mismo equipamiento` : null,
+      pesanMenos ? `${pesanMenos} con el equipamiento casi desconocido (pesan ${String(opts.pesoDesconocidos).replace(".", ",")})` : null,
+      excl.length ? `${excl.length} fuera por un ajuste de más del ${Math.round(opts.limiteAjuste * 100)} %` : null,
+      ajusteMedioPct != null && ajusteMedioPct > opts.ajusteMedioConfianza ? `ajuste medio ${eur(ajusteMedio)} (más del ${Math.round(opts.ajusteMedioConfianza * 100)} %: baja la confianza)` : null,
+      `nivel ${nivel}${nivel === "C" ? " (año y km ampliados: baja la confianza)" : ""}`,
+    ].filter(Boolean).join("; ")
+  }
+  return {
+    nivel: active ? nivel : null, n, n_mismo_equipamiento: nMismo, coef: t.coef, factor: opts.factorUsado, por_extra, excluidos: excl,
+    pesan_menos: pesanMenos, ajuste_medio: Math.round(ajusteMedio),
+    ajuste_medio_pct: ajusteMedioPct != null ? Math.round(ajusteMedioPct * 1000) / 10 : null, linea,
   }
 }

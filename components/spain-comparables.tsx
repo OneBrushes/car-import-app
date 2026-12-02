@@ -10,6 +10,7 @@ import { formatEUR } from "@/lib/import-costs"
 import { Button } from "@/components/ui/button"
 import type { ClaudeCar } from "@/lib/claude-cars"
 import { BODY_LABELS, type BodyType } from "@/lib/spain-prices/classify"
+import { EXTRA_BY_ID, EXTRA_IDS, type ExtraId } from "@/lib/spain-prices/equipment"
 
 const MCP_WORKER_URL = process.env.NEXT_PUBLIC_MCP_WORKER || "https://nordrive-mcp.infonordrive.workers.dev"
 
@@ -59,6 +60,8 @@ interface ComparableRow {
   usado: boolean
   peso: number | null
   motivo: string | null
+  equipamiento?: Partial<Record<ExtraId, boolean | null>> | null
+  ajuste_equipamiento?: number | null
 }
 
 /** Fila «Venta estimada» de la tarjeta: precio, de dónde sale, confianza y lápiz para ponerlo a mano */
@@ -220,7 +223,7 @@ export function SpainComparables({ car, onPatch }: { car: ClaudeCar; onPatch: (c
                   when ? `calculado el ${when}` : null,
                 ].filter(Boolean).join(" · ")}
               </p>
-              {car.resumen_comparables && <p className="text-muted-foreground">{car.resumen_comparables}</p>}
+              {car.resumen_comparables && <p className="whitespace-pre-line text-muted-foreground">{car.resumen_comparables}</p>}
               {car.avisos_recalculo && <p className="flex gap-1 text-warning"><AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" /> {car.avisos_recalculo}</p>}
 
               {rows == null ? (
@@ -260,9 +263,19 @@ function ComparableList({ rows, rejected }: { rows: ComparableRow[]; rejected?: 
                 r.dias_publicado != null ? `${r.dias_publicado} d` : null, r.fuente === "autoscout24" ? "AutoScout24" : r.fuente === "cochesnet" ? "coches.net" : "Wallapop"].filter(Boolean).join(" · ")}
               {r.peso != null && r.peso < 1 && r.peso > 0 && " · pesa la mitad"}
             </p>
+            {r.equipamiento && EXTRA_IDS.some(id => r.equipamiento?.[id] != null) && (
+              <p className="text-muted-foreground/80">{EXTRA_IDS.filter(id => r.equipamiento?.[id] != null).map(id => `${r.equipamiento![id] ? "" : "sin "}${EXTRA_BY_ID[id].short}`).join(" · ")}</p>
+            )}
             {rejected && r.motivo && <p className="text-destructive/80">{r.motivo}</p>}
           </div>
-          <span className="tabular shrink-0 font-semibold">{formatEUR(r.precio)}</span>
+          <span className="flex shrink-0 flex-col items-end">
+            <span className="tabular font-semibold">{formatEUR(r.precio)}</span>
+            {!!r.ajuste_equipamiento && (
+              <span className="tabular text-[10px] text-muted-foreground" title="Ajuste por equipamiento: el precio con el que cuenta para el cálculo">
+                {r.ajuste_equipamiento > 0 ? "+" : "−"}{formatEUR(Math.abs(r.ajuste_equipamiento))} → {formatEUR(r.precio + r.ajuste_equipamiento)}
+              </span>
+            )}
+          </span>
         </li>
       ))}
     </ul>

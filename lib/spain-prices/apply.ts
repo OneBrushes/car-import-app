@@ -6,6 +6,7 @@
 import { computeClaudeCar, type ClaudeCarFields } from "../claude-cars"
 import type { ImportCostSettings } from "../import-costs"
 import type { EstimateOptions } from "./estimate"
+import { DEFAULT_EQUIPMENT_OPTIONS, type EquipmentOptions } from "./equipment"
 import type { PipelineResult } from "./pipeline"
 
 export type SalePriceSource = "claude" | "comparables" | "manual"
@@ -63,6 +64,7 @@ export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: Impor
     comparables_p75: res.p75,
     dias_publicado_mediana: res.dias_mediana,
     resumen_comparables: res.resumen,
+    ajuste_equipamiento: res.equipamiento ?? null,
     avisos_recalculo: r.avisos.length ? r.avisos.join(" · ") : null,
     fecha_recalculo: nowIso,
     updated_at: nowIso,
@@ -121,6 +123,7 @@ export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: Impor
       version: c.version?.slice(0, 200) ?? null, precio: c.precio, anio: int(c.anio), km: int(c.km), cv: int(c.cv),
       carroceria: c.carroceria, acabado: c.acabado, combustible: c.combustible ?? null, dias_publicado: int(c.dias_publicado),
       clasificacion: c.clasificacion_fuente, usado: !!d?.usado, peso: d?.peso ?? null, motivo: d?.motivo ?? null,
+      equipamiento: c.equipamiento ?? null, ajuste_equipamiento: d?.ajuste ?? null,
     }
   })
   const rank = (row: (typeof rows)[number]) => (row.usado ? 0 : row.carroceria === r.target.carroceria ? 1 : 2)
@@ -167,5 +170,20 @@ export function normalizeSaleOptions(raw: unknown, base: EstimateOptions): Estim
     negociacion: num(v.negociacion, 0, 0.3, base.negociacion),
     diasViejo: num(v.diasViejo, 1, 365, base.diasViejo),
     pesoViejo: num(v.pesoViejo, 0, 1, base.pesoViejo),
+    equipo: normalizeEquipmentOptions(v.equipo, base.equipo ?? DEFAULT_EQUIPMENT_OPTIONS),
+  }
+}
+
+/** Ajustes del equipamiento (dentro de 'venta_espana'): factor de usados, límite del ajuste, peso de los desconocidos… */
+export function normalizeEquipmentOptions(raw: unknown, base: EquipmentOptions = DEFAULT_EQUIPMENT_OPTIONS): EquipmentOptions {
+  const v = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>
+  const num = (x: unknown, min: number, max: number, def: number) => (typeof x === "number" && Number.isFinite(x) && x >= min && x <= max ? x : def)
+  return {
+    factorUsado: num(v.factorUsado, 0, 1.5, base.factorUsado),
+    limiteAjuste: num(v.limiteAjuste, 0.01, 0.5, base.limiteAjuste),
+    pesoDesconocidos: num(v.pesoDesconocidos, 0, 1, base.pesoDesconocidos),
+    umbralCaro: num(v.umbralCaro, 0, 10000, base.umbralCaro),
+    ajusteMedioConfianza: num(v.ajusteMedioConfianza, 0.005, 0.5, base.ajusteMedioConfianza),
+    minNivelA: Math.round(num(v.minNivelA, 1, 20, base.minNivelA)),
   }
 }

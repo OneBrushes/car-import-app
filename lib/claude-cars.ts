@@ -10,6 +10,8 @@ import {
     type ImportCostSettings,
     type TaxRegion,
 } from "./import-costs"
+import type { Equipment, StoredEquipment } from "./spain-prices/equipment"
+import type { EquipmentSummary } from "./spain-prices/estimate"
 
 export const CLAUDE_CAR_STATES = ["candidato", "nuevo", "interesante", "contactado", "descartado", "reservado", "comprado", "retirado"] as const
 export type ClaudeCarState = (typeof CLAUDE_CAR_STATES)[number]
@@ -189,6 +191,10 @@ export interface ClaudeCarFields {
     precio_venta_propuesto?: number | null
     beneficio_propuesto?: number | null
     revisar_precio?: boolean | null
+    /** Equipamiento leído del anuncio (lib/spain-prices/equipment), lo corregido a mano y lo que hizo el último recálculo */
+    equipamiento?: StoredEquipment | null
+    equipamiento_manual?: Equipment | null
+    ajuste_equipamiento?: EquipmentSummary | null
 }
 
 /** Columnas calculadas que se guardan junto al coche */
