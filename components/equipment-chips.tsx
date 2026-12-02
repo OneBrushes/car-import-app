@@ -42,10 +42,10 @@ export function EquipmentChips({ car, onPatch }: { car: ClaudeCar; onPatch: (cha
       setBusy(null)
     }
   }
-  const analyzePhotos = async () => {
-    setBusy("fotos")
+  const analyzePhotos = async (reanalizar = false) => {
+    setBusy(reanalizar ? "reanalizar" : "fotos")
     try {
-      const out = await ventaApi<{ resumen: string; car: ClaudeCar }>("recalcular", { id: car.id, analizar_fotos: true })
+      const out = await ventaApi<{ resumen: string; car: ClaudeCar }>("recalcular", { id: car.id, analizar_fotos: true, reanalizar_fotos: reanalizar })
       if (out.car) onPatch(out.car)
       toast.success(out.resumen, { duration: 8000 })
     } catch (e: any) {
@@ -114,10 +114,17 @@ export function EquipmentChips({ car, onPatch }: { car: ClaudeCar; onPatch: (cha
               className="inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium text-muted-foreground hover:bg-accent hover:text-foreground">
               {busy === "releer" ? <Loader2 className="h-3 w-3 animate-spin" /> : <ScanText className="h-3 w-3" />} Leer del anuncio
             </button>
-            <button type="button" onClick={analyzePhotos} disabled={!!busy} title="Analiza con IA hasta 6 fotos del coche y 3 de los comparables a los que les falta algún extra, y recalcula el precio (tiene tope de gasto al mes; lo ya analizado no se vuelve a pagar)"
+            <button type="button" onClick={() => analyzePhotos()} disabled={!!busy} title="Analiza con IA hasta 6 fotos del coche y 3 de los comparables a los que les falta algún extra, y recalcula el precio (tiene tope de gasto al mes; lo ya analizado no se vuelve a pagar)"
               className="inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium text-muted-foreground hover:bg-accent hover:text-foreground">
               {busy === "fotos" ? <Loader2 className="h-3 w-3 animate-spin" /> : <Camera className="h-3 w-3" />} {busy === "fotos" ? "Analizando…" : "Analizar fotos"}
             </button>
+            {fotos && (
+              <button type="button" onClick={() => analyzePhotos(true)} disabled={!!busy}
+                title="Lo ya analizado es definitivo y no se vuelve a pagar. Esto vuelve a mirar las fotos del coche y de sus comparables (se paga otra vez, unos céntimos)"
+                className="inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium text-muted-foreground hover:bg-accent hover:text-foreground">
+                {busy === "reanalizar" ? <Loader2 className="h-3 w-3 animate-spin" /> : <RotateCcw className="h-3 w-3" />} Reanalizar fotos
+              </button>
+            )}
             {Object.keys(manual).length > 0 && (
               <button type="button" onClick={() => call("reset", { reset: true }, "Quitadas tus correcciones")} disabled={!!busy}
                 className="inline-flex items-center gap-1 rounded-md border px-2 py-1 font-medium text-muted-foreground hover:bg-accent hover:text-foreground">

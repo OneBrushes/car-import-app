@@ -71,3 +71,36 @@ describe("fotos: extras caros más exigentes", async () => {
     expect(r.equipamiento.probable_no).toEqual(["techo_panoramico"])
   })
 })
+
+describe("fotos: el peso extra que dan las fotos no sube la venta más de un 1 %", async () => {
+  const { estimate, DEFAULT_OPTIONS } = await import("./estimate")
+  const { extraPrices } = await import("./equipment")
+  const precios = extraPrices([], "Cupra", "León")
+  let n = 0
+  const comp = (precio: number, equipamiento: object) => ({
+    fuente: "wallapop" as const, anuncio_id: String(++n), url: `https://x/${n}`, titulo: "Cupra León VZ", version: null, descripcion: null,
+    precio, anio: 2023, km: 55000, cv: 300, carroceria_portal: null, dias_publicado: 10,
+    carroceria: "compacto" as const, acabado: "VZ", accidentado: false, renting: false, clasificacion_fuente: "reglas" as const, equipamiento,
+  })
+  const conocido = { techo_panoramico: false, cuero: false, asientos_cubo: false }
+  const target = { carroceria: "compacto" as const, acabado: "VZ", cv: 300, anio: 2023, km: 55000, equipo: { valores: mergeEquipment(conocido, null), precios, coef: 0.56 } }
+  const opts = { ...DEFAULT_OPTIONS, negociacion: 0 }
+  it("4 anuncios caros pasan de pesar 0,5 a 1 por las fotos: la venta subiría un 5 % → se queda en +1 % y se avisa", () => {
+    const comps = [
+      ...Array.from({ length: 4 }, () => comp(30000, conocido)),
+      ...Array.from({ length: 4 }, () => comp(36000, { ...conocido, por_foto: ["techo_panoramico", "cuero", "asientos_cubo"] })),
+    ]
+    const r = estimate(target, comps, opts)
+    expect(r.precio).toBe(30300) // sin el peso de las fotos saldría 30.000 €; con él, 31.500 €
+    expect(r.equipamiento?.aviso_peso_fotos).toMatch(/de 30\.000 € a 31\.500 € \(\+5,0 %\); limitado al 1 %: 30\.300 €/)
+    expect(r.resumen).toContain("limitado al 1 %")
+  })
+  it("si la subida es pequeña (o baja), no se toca", () => {
+    const comps = [
+      ...Array.from({ length: 4 }, () => comp(30000, conocido)),
+      ...Array.from({ length: 4 }, () => comp(29000, { ...conocido, por_foto: ["techo_panoramico", "cuero", "asientos_cubo"] })),
+    ]
+    const r = estimate(target, comps, opts)
+    expect(r.equipamiento?.aviso_peso_fotos).toBeUndefined()
+  })
+})

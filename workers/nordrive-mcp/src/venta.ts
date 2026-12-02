@@ -114,7 +114,7 @@ async function saveUsage(client: SupabaseClient, usage: AiUsage[], cocheId: stri
  */
 export async function recalcCar(
   client: SupabaseClient, env: Env, cocheId: string, origen: RecalcOrigin,
-  opts: { modoLote?: boolean; settings?: ImportCostSettings; saleOpts?: EstimateOptions; ahorro?: boolean; analizarFotos?: boolean } = {},
+  opts: { modoLote?: boolean; settings?: ImportCostSettings; saleOpts?: EstimateOptions; ahorro?: boolean; analizarFotos?: boolean; reanalizarFotos?: boolean } = {},
 ): Promise<ProcessOutcome> {
   const { data: car, error } = await client.from(CARS_TABLE).select("*").eq("id", cocheId).maybeSingle()
   if (error) throw new Error(error.message)
@@ -186,12 +186,12 @@ export async function recalcCar(
     if (equipamientoNuevo) console.log(`[venta ${car.id.slice(0, 8)}] equipamiento leído (${equipamientoNuevo.origen})`)
   }
   // Fotos con IA: con el interruptor general o si se pide para este coche (botón «Analizar fotos» / MCP); nunca en modo ahorro
-  const plan0 = !opts.ahorro && ai ? await photoPlan(client, env, opts.analizarFotos) : null
+  const plan0 = !opts.ahorro && ai ? await photoPlan(client, env, opts.reanalizarFotos ? true : opts.analizarFotos) : null
   const photo = plan0?.activo ? plan0 : null
   let fotosCoche: CarPhotoAnalysis | null = (car.equipamiento_fotos as CarPhotoAnalysis | null) ?? null
   let fotosCocheNuevas = false
   if (photo) {
-    const res = await analyzeGermanCar(client, ai!, car, photo.opts).catch(e => { console.error("fotos coche:", e); return null })
+    const res = await analyzeGermanCar(client, ai!, car, photo.opts, !!opts.reanalizarFotos).catch(e => { console.error("fotos coche:", e); return null })
     if (res) { fotosCoche = res.analysis; fotosCocheNuevas = res.nuevo; if (res.usage) usage.push(res.usage) }
   }
   const storedEq = (equipamientoNuevo ?? car.equipamiento) as StoredEquipment | null
@@ -223,7 +223,7 @@ export async function recalcCar(
     // Con fotos, menos fichas (cada análisis de fotos es otra de las 50 peticiones)
     max: opts.ahorro ? 0 : photo ? 2 : origen === "boton" || origen === "mcp" ? 5 : 3,
   }
-  const photoAnalysis = photo ? comparablePhotoAnalyzer(client, ai!, photo.opts, photo.restanteEur, usage) : undefined
+  const photoAnalysis = photo ? comparablePhotoAnalyzer(client, ai!, photo.opts, photo.restanteEur, usage, !!opts.reanalizarFotos) : undefined
 
   const input: CarInput = {
     id: car.id, marca: car.marca, modelo: car.modelo, version: car.version, anio: car.anio, km: car.km,
@@ -309,12 +309,12 @@ async function finishItem(client: SupabaseClient, id: number, patch: Record<stri
 }
 
 /** Procesa un elemento de la cola ya cogido (estado «procesando») */
-export async function processItem(client: SupabaseClient, env: Env, item: QueueRow, settings?: ImportCostSettings, analizarFotos?: boolean): Promise<ProcessOutcome> {
+export async function processItem(client: SupabaseClient, env: Env, item: QueueRow, settings?: ImportCostSettings, analizarFotos?: boolean, reanalizarFotos?: boolean): Promise<ProcessOutcome> {
   try {
     const modoLote = item.origen === "noche" && item.fase !== "final" && !!env.ANTHROPIC_API_KEY
     // A partir del 2.º intento (el anterior se cortó), en modo ahorro
     const ahorro = item.intentos >= 2
-    const out = await recalcCar(client, env, item.coche_id, item.origen, { modoLote: modoLote && !ahorro, settings, ahorro, analizarFotos })
+    const out = await recalcCar(client, env, item.coche_id, item.origen, { modoLote: modoLote && !ahorro, settings, ahorro, analizarFotos, reanalizarFotos })
     if (ahorro && out.ok && !out.esperandoIa) out.resumen += " · modo ahorro (sin IA): vuelve a recalcularlo con el botón para afinar el acabado"
     if (out.esperandoIa) await client.from(QUEUE_TABLE).update({ estado: "esperando_ia", resultado: out.resumen }).eq("id", item.id)
     else await finishItem(client, item.id, { estado: out.ok ? "hecho" : "error", resultado: out.resumen, error: out.ok ? null : out.resumen })
@@ -328,7 +328,7 @@ export async function processItem(client: SupabaseClient, env: Env, item: QueueR
 }
 
 /** Botón de la app / MCP: mete el coche en la cola con prioridad y lo procesa ya */
-export async function recalcNow(client: SupabaseClient, env: Env, cocheId: string, origen: "boton" | "mcp", analizarFotos?: boolean): Promise<ProcessOutcome> {
+export async function recalcNow(client: SupabaseClient, env: Env, cocheId: string, origen: "boton" | "mcp", analizarFotos?: boolean, reanalizarFotos?: boolean): Promise<ProcessOutcome> {
   // Si estaba en la cola (p. ej. de «Recalcular todos»), se coge ese mismo elemento
   const { data: queued } = await client.from(QUEUE_TABLE).select("*").eq("coche_id", cocheId).in("estado", ["pendiente", "esperando_ia"]).maybeSingle()
   let item = queued as QueueRow | null
@@ -347,7 +347,7 @@ export async function recalcNow(client: SupabaseClient, env: Env, cocheId: strin
     item = data as QueueRow
   }
   // Con el botón (o el MCP) se recalcula como tal (con coches.net), aunque el coche estuviera en la cola de «Recalcular todos»
-  return processItem(client, env, { ...item, origen }, undefined, analizarFotos)
+  return processItem(client, env, { ...item, origen }, undefined, analizarFotos, reanalizarFotos)
 }
 
 // --- Lotes de IA (noche) ----------------------------------------------------------------------------------------------
@@ -596,15 +596,16 @@ async function checkPhotoBudget(client: SupabaseClient, env: Env, opts: PhotoOpt
 type PhotoUsage = AiUsage & { fotos: true }
 
 /** Fotos del coche alemán: hasta 6 de su galería (nuestra copia comprimida); si ya se analizaron esas mismas, no se paga */
-async function analyzeGermanCar(client: SupabaseClient, ai: Anthropic, car: Record<string, any>, opts: PhotoOptions):
+async function analyzeGermanCar(client: SupabaseClient, ai: Anthropic, car: Record<string, any>, opts: PhotoOptions, reanalizar = false):
   Promise<{ analysis: CarPhotoAnalysis; nuevo: boolean; usage?: PhotoUsage } | null> {
   const all: string[] = car.fotos?.length ? car.fotos : car.foto_url ? [car.foto_url] : []
   if (!all.length) return null
   const fotos = pickPhotos(all, opts.maxFotosCoche)
   const clave = await photoCacheKey(`coche:${car.id}`, fotos)
   const prev = car.equipamiento_fotos as (CarPhotoAnalysis & { clave?: string }) | null
-  if (prev?.clave === clave) return { analysis: prev, nuevo: false }
-  const { data: hit } = await client.from(PHOTO_CACHE_TABLE).select("resultado").eq("clave", clave).maybeSingle()
+  // Lo ya analizado es definitivo (mismas fotos = misma respuesta); solo «Reanalizar fotos» lo vuelve a mirar
+  if (!reanalizar && prev?.clave === clave) return { analysis: prev, nuevo: false }
+  const { data: hit } = reanalizar ? { data: null } : await client.from(PHOTO_CACHE_TABLE).select("resultado").eq("clave", clave).maybeSingle()
   if (hit?.resultado) return { analysis: { ...(hit.resultado as CarPhotoAnalysis), clave } as CarPhotoAnalysis, nuevo: true }
   const desc = [car.marca, car.modelo, car.version, car.anio].filter(Boolean).join(" ")
   const { result, usage } = await analyzeCarPhotos(ai, fotos, desc)
@@ -616,7 +617,7 @@ async function analyzeGermanCar(client: SupabaseClient, ai: Anthropic, car: Reco
 }
 
 /** Fotos de comparables: caché por anuncio + fotos; lo que falta, en peticiones de 4 anuncios (3 fotos cada uno) */
-function comparablePhotoAnalyzer(client: SupabaseClient, ai: Anthropic, opts: PhotoOptions, restanteEur: number, usage: AiUsage[]) {
+function comparablePhotoAnalyzer(client: SupabaseClient, ai: Anthropic, opts: PhotoOptions, restanteEur: number, usage: AiUsage[], reanalizar = false) {
   return {
     max: opts.maxComparables,
     maxFotos: opts.maxFotosComparable,
@@ -626,7 +627,8 @@ function comparablePhotoAnalyzer(client: SupabaseClient, ai: Anthropic, opts: Ph
     analyze: async (items: { key: string; titulo: string; fotos: string[] }[]) => {
       const out = new Map<string, PhotoExtras>()
       const keyed = await Promise.all(items.map(async it => ({ ...it, clave: await photoCacheKey(`comp:${it.key}`, it.fotos) })))
-      const { data } = await client.from(PHOTO_CACHE_TABLE).select("clave, resultado").in("clave", keyed.map(k => k.clave))
+      // La caché es definitiva; con «Reanalizar fotos» se vuelven a mirar (y se sobrescribe)
+      const { data } = reanalizar ? { data: [] as { clave: string; resultado: unknown }[] } : await client.from(PHOTO_CACHE_TABLE).select("clave, resultado").in("clave", keyed.map(k => k.clave))
       const cached = new Map((data ?? []).map(r => [r.clave as string, r.resultado as PhotoExtras]))
       for (const it of keyed) { const c = cached.get(it.clave); if (c) out.set(it.key, c) }
       const todo = keyed.filter(it => !cached.has(it.clave))

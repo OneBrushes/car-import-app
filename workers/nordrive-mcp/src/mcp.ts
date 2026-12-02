@@ -1291,15 +1291,16 @@ export function buildServer(env: Env): McpServer {
                 todos: z.boolean().optional().describe("true = todos los coches activos a la cola"),
                 solo_nuevos: z.boolean().optional().describe("Con todos=true: solo los coches que aún no tienen precio con comparables"),
                 analizar_fotos: z.boolean().optional().describe("Con id: analizar también las fotos con IA (equipamiento visible, color, daños). Si no se pasa, se usa el ajuste general de la app (apagado por defecto). Tiene un tope de gasto al mes"),
+                reanalizar_fotos: z.boolean().optional().describe("Con id: volver a analizar las fotos aunque ya estén analizadas (lo analizado se guarda y no se repite salvo esto). Solo si el usuario lo pide"),
             },
         },
-        async ({ id, todos, solo_nuevos, analizar_fotos }) => logged(client, "recalcular_venta", async () => {
+        async ({ id, todos, solo_nuevos, analizar_fotos, reanalizar_fotos }) => logged(client, "recalcular_venta", async () => {
             if (todos) {
                 const { total: n } = await startRecalcAll(client, solo_nuevos === true)
                 return { result: { content: [{ type: "text", text: `${n} coche(s) en la cola (los que ya estaban no se repiten). Se recalculan de uno en uno, ~1 por minuto; el progreso se ve en la app.` }] }, resumen: `${n} en cola` }
             }
             if (!id) return { result: errorResult("Indica el id del coche o todos=true.") }
-            const out = await recalcNow(client, env, id, "mcp", analizar_fotos)
+            const out = await recalcNow(client, env, id, "mcp", analizar_fotos, reanalizar_fotos)
             if (!out.ok) return { result: errorResult(out.resumen), carId: id }
             const { data } = await client.from(CARS_TABLE).select("*").eq("id", id).maybeSingle()
             const c = data as ClaudeCar | null

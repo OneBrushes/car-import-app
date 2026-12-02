@@ -62,6 +62,8 @@ export interface EquipmentSummary {
   pesan_menos: number
   ajuste_medio: number
   ajuste_medio_pct: number | null
+  /** La subida por el peso que dan las fotos se ha limitado al 1 % (por qué) */
+  aviso_peso_fotos?: string
   linea: string
 }
 
@@ -102,6 +104,9 @@ export interface EstimateResult {
   decisiones: Map<string, Decision>
   equipamiento: EquipmentSummary | null
 }
+
+/** Lo más que puede subir la venta por el cambio de peso de los comparables gracias a las fotos (1 %) */
+export const MAX_SUBIDA_PESO_FOTOS = 0.01
 
 const key = (c: SpainListing) => `${c.fuente}:${c.anuncio_id}`
 const eur = (n: number | null) => (n == null ? "—" : `${Math.round(n).toLocaleString("es-ES", { useGrouping: true })} €`)
@@ -257,28 +262,55 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   }
   for (const c of excluidos) { const d = decisions.get(key(c)); if (d) decisions.set(key(c), { ...d, ajuste: adjOf(c).total, ajustes: adjOf(c).porExtra }) }
 
-  const vals = chosen.map(c => ({ v: price(c), w: weight(c) }))
-  const p25 = weightedPercentile(vals, 0.25)
-  const mediana = weightedPercentile(vals, 0.5)
-  const p75 = weightedPercentile(vals, 0.75)
   const dias = chosen.filter(c => c.dias_publicado != null).map(c => ({ v: c.dias_publicado!, w: 1 }))
   const dias_mediana = weightedPercentile(dias, 0.5)
 
   // 4) Precio: entre el p25 y la mediana, ajustado por los km del coche con la recta, y menos la negociación
-  const slope = kmSlope(chosen.filter(c => c.km != null).map(c => ({ km: c.km!, precio: price(c), w: weight(c) })))
-  let pedido: number | null = null
-  if (p25 != null && mediana != null) {
-    pedido = (p25 + mediana) / 2
-    const withKm = chosen.filter(c => c.km != null)
-    if (slope != null && target.km != null && withKm.length) {
-      const W = withKm.reduce((n, c) => n + weight(c), 0)
-      const kmMedio = withKm.reduce((n, c) => n + weight(c) * c.km!, 0) / W
-      pedido += slope * (target.km - kmMedio)
+  const priceWith = (w: (c: Comparable) => number) => {
+    const vals = chosen.map(c => ({ v: price(c), w: w(c) }))
+    const p25 = weightedPercentile(vals, 0.25)
+    const mediana = weightedPercentile(vals, 0.5)
+    const p75 = weightedPercentile(vals, 0.75)
+    const slope = kmSlope(chosen.filter(c => c.km != null).map(c => ({ km: c.km!, precio: price(c), w: w(c) })))
+    let pedido: number | null = null
+    if (p25 != null && mediana != null) {
+      pedido = (p25 + mediana) / 2
+      const withKm = chosen.filter(c => c.km != null)
+      if (slope != null && target.km != null && withKm.length) {
+        const W = withKm.reduce((n, c) => n + w(c), 0)
+        const kmMedio = withKm.reduce((n, c) => n + w(c) * c.km!, 0) / W
+        pedido += slope * (target.km - kmMedio)
+      }
+      // El ajuste por km no puede sacar el precio de lo razonable: entre el 90 % del p25 y el p75
+      if (p75 != null) pedido = Math.min(Math.max(pedido, p25 * 0.9), p75)
     }
-    // El ajuste por km no puede sacar el precio de lo razonable: entre el 90 % del p25 y el p75
-    if (p75 != null) pedido = Math.min(Math.max(pedido, p25 * 0.9), p75)
+    const precio = pedido != null ? Math.round((pedido * (1 - opts.negociacion)) / 100) * 100 : null
+    return { p25, mediana, p75, slope, pedido, precio }
   }
-  const precio = pedido != null ? Math.round((pedido * (1 - opts.negociacion)) / 100) * 100 : null
+  const calc = priceWith(weight)
+  const { p25, mediana, p75, slope } = calc
+  let { pedido, precio } = calc
+
+  // Lo visto en las fotos puede dar peso entero a un comparable que pesaba la mitad (ya se sabe su equipamiento). Eso solo
+  // puede subir la venta hasta un 1 %: si la sube más, se limita y se avisa
+  let avisoPesoFotos: string | null = null
+  if (equipo && eqNivel !== "A" && precio != null) {
+    const sinFotos = (c: Comparable) => {
+      const ids = c.equipamiento?.por_foto ?? []
+      if (!ids.length) return c.equipamiento
+      return { ...c.equipamiento, ...Object.fromEntries(ids.map(id => [id, null])) }
+    }
+    const changed = chosen.filter(c => c.equipamiento?.por_foto?.length && !mostlyUnknown(equipo.precios, c.equipamiento, eqOpts.umbralCaro) && mostlyUnknown(equipo.precios, sinFotos(c), eqOpts.umbralCaro))
+    if (changed.length) {
+      const base = priceWith(c => (changed.includes(c) ? weight(c) * eqOpts.pesoDesconocidos : weight(c)))
+      const techo = base.precio != null ? Math.floor((base.precio * (1 + MAX_SUBIDA_PESO_FOTOS)) / 100) * 100 : null
+      if (base.precio != null && techo != null && precio > techo) {
+        avisoPesoFotos = `Las fotos han dado peso entero (de ${String(eqOpts.pesoDesconocidos).replace(".", ",")} a 1) a ${changed.length} comparable(s) y eso subía la venta de ${eur(base.precio)} a ${eur(precio)} (+${(((precio - base.precio) / base.precio) * 100).toFixed(1).replace(".", ",")} %); limitado al ${Math.round(MAX_SUBIDA_PESO_FOTOS * 100)} %: ${eur(techo)}`
+        precio = techo
+        pedido = techo / (1 - opts.negociacion)
+      }
+    }
+  }
 
   // 5) Confianza
   let confianza: Confidence = chosen.length >= 8 ? "alta" : chosen.length >= 4 ? "media" : "baja"
@@ -297,6 +329,7 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
     if (eqNivel === "C") confianza = down(confianza)
     if (ajusteMedioPct != null && ajusteMedioPct > eqOpts.ajusteMedioConfianza) confianza = down(confianza)
     equipamiento = equipmentSummary(target.equipo, eqNivel, chosen, excluidos, c => decisions.get(key(c))!, same, lessKnown, ajusteMedio, ajusteMedioPct, eqOpts, !!equipo)
+    if (avisoPesoFotos) equipamiento = { ...equipamiento, aviso_peso_fotos: avisoPesoFotos, linea: `${equipamiento.linea}; ⚠️ ${avisoPesoFotos}` }
   }
 
   const porFuente = (f: string) => chosen.filter(c => c.fuente === f).length

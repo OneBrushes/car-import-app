@@ -248,7 +248,7 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
                 if (!validId(body.id)) return json({ error: "Falta el id del coche" }, 400)
                 // analizar_fotos: true = botón «Analizar fotos» (aunque el interruptor general esté apagado)
                 const fotos = (body as { analizar_fotos?: boolean }).analizar_fotos
-                const out = await finish(recalcNow(client, env, body.id, "boton", typeof fotos === "boolean" ? fotos : undefined))
+                const out = await finish(recalcNow(client, env, body.id, "boton", typeof fotos === "boolean" ? fotos : undefined, (body as { reanalizar_fotos?: boolean }).reanalizar_fotos === true))
                 await logCall(client, { herramienta: "recalcular_venta (app)", ok: out.ok, coche_id: body.id, resumen: out.resumen, error: out.ok ? undefined : out.resumen })
                 const { data: car } = await client.from(CARS_TABLE).select("*").eq("id", body.id).maybeSingle()
                 return json({ ...out, car }, out.ok ? 200 : 409)
