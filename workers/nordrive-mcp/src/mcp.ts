@@ -1402,7 +1402,7 @@ export function buildServer(env: Env): McpServer {
             const c = data as ClaudeCar | null
             const lines = [out.resumen]
             if (c) {
-                if (c.n_comparables) lines.push(`Comparables: ${c.n_comparables} · p25 ${eur(c.comparables_p25)} · mediana ${eur(c.comparables_mediana)} · p75 ${eur(c.comparables_p75)}${c.dias_publicado_mediana != null ? ` · ${c.dias_publicado_mediana} días publicados (mediana)` : ""}`)
+                if (c.n_comparables) lines.push(`Comparables: ${c.n_comparables} · p25 ${eur(c.comparables_p25)} · mediana ${eur(c.comparables_mediana)} · p75 ${eur(c.comparables_p75)}${c.dias_publicado_mediana != null ? ` · días publicado (mediana) ${c.dias_publicado_mediana}${c.dias_publicado_n != null ? ` en ${c.dias_publicado_n} anuncios de Wallapop` : ""}` : ""}${c.portales_faltan?.length ? ` · ⚠️ incompleto: faltó ${c.portales_faltan.join(" y ")}` : ""}`)
                 lines.push(`Clasificado como ${c.carroceria ? BODY_LABELS[c.carroceria as keyof typeof BODY_LABELS] ?? c.carroceria : "¿?"}, acabado ${c.acabado ?? "¿?"} (si no es correcto, corrígelo con actualizar_coche y vuelve a recalcular)`)
                 lines.push(...equipmentLines(c))
                 if (c.avisos_recalculo) lines.push(`⚠️ ${c.avisos_recalculo}`)

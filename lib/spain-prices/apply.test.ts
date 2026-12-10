@@ -15,7 +15,8 @@ const car: RecalcCar = {
 function pipeline(precio: number | null, extra: Partial<EstimateResult> = {}): PipelineResult {
   const result: EstimateResult = {
     precio, precio_pedido: precio ? precio / 0.95 : null, confianza: "media", n: precio ? 11 : 2,
-    p25: 19500, mediana: 22100, p75: 26000, dias_mediana: 25, euros_km: -0.05, nivel: 2, facilidad_venta: 2,
+    p25: 19500, mediana: 22100, p75: 26000, dias_mediana: 25, dias_n: 6, km_ampliado: false, euros_km: -0.05, nivel: 2, facilidad_venta: 2,
+    facilidad_motivo: "Días publicado (mediana): 25 días en 6 anuncios activos de Wallapop parecidos",
     resumen: "11 comparables", equipamiento: null, decisiones: new Map([["wallapop:1", { usado: true, motivo: null, peso: 1 }], ["wallapop:2", { usado: false, motivo: "otro acabado", peso: 0 }]]),
     ...extra,
   }
@@ -26,7 +27,7 @@ function pipeline(precio: number | null, extra: Partial<EstimateResult> = {}): P
   })
   return {
     target: { carroceria: "familiar", acabado: "AMG Line", cv: 194, anio: 2019, km: 104100, traccion: null, cambio: null, clasificacion: "reglas" },
-    comparables: [listing("2", 18000), listing("1", 21000)], result, peticiones: 5, avisos: [],
+    comparables: [listing("2", 18000), listing("1", 21000)], result, peticiones: 5, avisos: [], portales_faltan: [],
   }
 }
 

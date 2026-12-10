@@ -274,7 +274,13 @@ export async function recalcCar(
     const ins = await client.from("comparables_espana").insert(plan.comparables)
     if (ins.error) throw new Error(`comparables_espana: ${ins.error.message}`)
   }
-  const upd = await client.from(CARS_TABLE).update(plan.carPatch).eq("id", car.id)
+  let upd = await client.from(CARS_TABLE).update(plan.carPatch).eq("id", car.id)
+  // Sin el SQL 2026-12_dias_publicado.sql aún no existen dias_publicado_n ni portales_faltan: se guarda lo demás
+  if (upd.error && /dias_publicado_n|portales_faltan/.test(upd.error.message)) {
+    const { dias_publicado_n: _n, portales_faltan: _p, ...rest } = plan.carPatch
+    console.warn("Falta ejecutar supabase/2026-12_dias_publicado.sql: se guarda sin dias_publicado_n ni portales_faltan")
+    upd = await client.from(CARS_TABLE).update(rest).eq("id", car.id)
+  }
   if (upd.error) throw new Error(upd.error.message)
   const hist = await client.from("precio_venta_historial").insert(plan.historial)
   if (hist.error) console.error("precio_venta_historial:", hist.error.message)

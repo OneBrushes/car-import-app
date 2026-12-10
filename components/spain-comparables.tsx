@@ -219,9 +219,20 @@ export function SpainComparables({ car, onPatch }: { car: ClaudeCar; onPatch: (c
                 {[
                   car.carroceria ? BODY_LABELS[car.carroceria as BodyType] ?? car.carroceria : null,
                   car.acabado ? `acabado ${car.acabado}` : null,
-                  car.dias_publicado_mediana != null ? `${car.dias_publicado_mediana} días publicados (mediana)` : null,
                   when ? `calculado el ${when}` : null,
                 ].filter(Boolean).join(" · ")}
+              </p>
+              {car.portales_faltan?.length ? (
+                <p className="flex gap-1 rounded-md bg-destructive/10 px-2 py-1 font-medium text-destructive" data-portales-faltan>
+                  <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" /> Resultado incompleto: faltó {car.portales_faltan.join(" y ")}. La confianza queda en «baja».
+                </p>
+              ) : null}
+              <p className="text-muted-foreground" data-dias-publicado>
+                <span className="font-medium text-foreground">Días publicado (mediana): </span>
+                {car.dias_publicado_mediana != null
+                  ? `${car.dias_publicado_mediana} días${car.dias_publicado_n != null ? ` (${car.dias_publicado_n} anuncios)` : ""}`
+                  : "sin datos suficientes"}
+                <span className="block text-[11px]">Solo anuncios activos de Wallapop; los que llevan más tiempo suelen estar caros.</span>
               </p>
               {car.resumen_comparables && <p className="whitespace-pre-line text-muted-foreground">{car.resumen_comparables}</p>}
               {car.avisos_recalculo && <p className="flex gap-1 text-warning"><AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" /> {car.avisos_recalculo}</p>}

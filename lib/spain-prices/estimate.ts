@@ -14,6 +14,8 @@ export interface Target {
   km: number | null
   combustible?: Fuel | null
   mhev?: boolean
+  /** Cambio del coche (automático incluye DSG / doble embrague). null = no se sabe: no se filtra por cambio */
+  cambio?: "automatico" | "manual" | null
   /** Equipamiento del coche alemán (con precios de los extras y coeficiente de antigüedad). null = no interviene */
   equipo?: EquipmentTarget | null
 }
@@ -29,6 +31,10 @@ export interface Comparable extends SpainListing {
   combustible?: Fuel | null
   /** Motor microhíbrido (48 V): suele ser otra generación del mismo modelo */
   mhev?: boolean
+  /** Cambio normalizado (del portal o, si no lo da, del texto). null = no se sabe */
+  cambio?: "automatico" | "manual" | null
+  /** Distorsiona el precio (volante a la derecha / Reino Unido, coche modificado): por qué. null = sirve */
+  distorsion?: string | null
   /** Equipamiento leído del anuncio (título, descripción y, si se ha abierto la ficha, su lista) */
   equipamiento?: ComparableEquipment | null
 }
@@ -91,7 +97,15 @@ export interface EstimateResult {
   p25: number | null
   mediana: number | null
   p75: number | null
+  /**
+   * Días publicado (mediana) de los anuncios activos de Wallapop parecidos (los únicos con fecha fiable). No es «tiempo de
+   * venta»: son anuncios que siguen sin venderse
+   */
   dias_mediana: number | null
+  /** Cuántos anuncios entran en dias_mediana */
+  dias_n: number
+  /** Se ha ampliado la tolerancia de km (±25 %) por falta de anuncios */
+  km_ampliado: boolean
   /** € por km (negativo: cada km más baja el precio) */
   euros_km: number | null
   /**
@@ -100,6 +114,8 @@ export interface EstimateResult {
    */
   nivel: 1 | 2 | 3 | 4
   facilidad_venta: number | null
+  /** Por qué esa facilidad (o «sin datos suficientes» si no hay) */
+  facilidad_motivo: string
   resumen: string
   decisiones: Map<string, Decision>
   equipamiento: EquipmentSummary | null
@@ -148,6 +164,24 @@ export function facilidadPorDias(dias: number | null): number | null {
   return dias <= 15 ? 1 : dias <= 30 ? 2 : dias <= 60 ? 3 : dias <= 120 ? 4 : 5
 }
 
+/** Con menos anuncios con fecha fiable no se da facilidad de venta */
+export const MIN_FECHAS_FACILIDAD = 3
+/** Con menos anuncios con fecha fiable, nunca «fácil» (1): como mucho 2 */
+export const MIN_FECHAS_FACIL = 5
+
+/**
+ * Facilidad de venta con los días publicados de los anuncios con fecha fiable (Wallapop). Sin bastantes: null y el motivo
+ * «sin datos suficientes» (nunca se arrastra la de un recálculo anterior).
+ */
+export function facilidadVenta(dias: number | null, n: number): { facilidad: number | null; motivo: string } {
+  if (dias == null || n < MIN_FECHAS_FACILIDAD) {
+    return { facilidad: null, motivo: `Sin datos suficientes: ${n} anuncio(s) de Wallapop con fecha (hacen falta ${MIN_FECHAS_FACILIDAD})` }
+  }
+  let f = facilidadPorDias(dias)!
+  if (f === 1 && n < MIN_FECHAS_FACIL) f = 2
+  return { facilidad: f, motivo: `Días publicado (mediana): ${dias} días en ${n} anuncios activos de Wallapop parecidos` }
+}
+
 function sameBody(t: Target, c: Comparable) {
   return !!t.carroceria && c.carroceria === t.carroceria
 }
@@ -163,9 +197,13 @@ function trimMatches(t: Target, c: Comparable, mode: "exact" | "unknown" | "any"
 export const HIGH_KM = 150000
 export const HIGH_KM_TOLERANCE = 0.2
 
-/** Tolerancia de km: la del nivel (±35.000 / ±50.000) y, con más de 150.000 km, ±20 % de los km del coche en todos los niveles */
-export function kmTolerance(targetKm: number | null | undefined, levelKm: number): number {
-  return targetKm != null && targetKm > HIGH_KM ? Math.round(targetKm * HIGH_KM_TOLERANCE) : levelKm
+/** Si con ±20 % salen menos de MIN_ANTES_DE_AMPLIAR comparables, se amplía a ±25 % (coches de más de 150.000 km) */
+export const HIGH_KM_TOLERANCE_WIDE = 0.25
+export const MIN_ANTES_DE_AMPLIAR = 5
+
+/** Tolerancia de km: la del nivel (±35.000 / ±50.000) y, con más de 150.000 km, ±20 % (o ±25 % ampliada) de los km del coche */
+export function kmTolerance(targetKm: number | null | undefined, levelKm: number, highPct = HIGH_KM_TOLERANCE): number {
+  return targetKm != null && targetKm > HIGH_KM ? Math.round(targetKm * highPct) : levelKm
 }
 
 export function estimate(target: Target, comparables: Comparable[], opts: EstimateOptions = DEFAULT_OPTIONS): EstimateResult {
@@ -178,6 +216,9 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   for (const c of comparables) {
     if (c.otro_modelo) { reject(c, "otro modelo"); continue }
     if (target.combustible && c.combustible && c.combustible !== target.combustible) { reject(c, `otro combustible (${c.combustible})`); continue }
+    // Cambio: solo si se saben los dos (un anuncio que no lo dice no se descarta)
+    if (target.cambio && c.cambio && c.cambio !== target.cambio) { reject(c, `otro cambio (${c.cambio})`); continue }
+    if (c.distorsion) { reject(c, `distorsiona el precio: ${c.distorsion}`); continue }
     if (c.accidentado) { reject(c, "accidentado / piezas / averiado"); continue }
     if (c.renting || c.precio < 1500) { reject(c, "renting o precio por cuota"); continue }
     const dup = `${c.precio}|${c.anio}|${c.km == null ? "?" : Math.round(c.km / 500)}`
@@ -189,13 +230,13 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   // 2) Filtros como con como, ampliando si hacen falta más
   // Potencia: ±5 CV en los niveles estrictos (un cambio de pocos CV suele ser otra generación, p. ej. C 220 d de 194 a 200 CV)
   // y ±10 CV al ampliar
-  const pass = (c: Comparable, years: number, kms: number, trim: "exact" | "unknown" | "any", cvTol = 10): string | null => {
+  const pass = (c: Comparable, years: number, kms: number, trim: "exact" | "unknown" | "any", cvTol = 10, highPct = HIGH_KM_TOLERANCE): string | null => {
     if (trim !== "any" && target.mhev === false && c.mhev) return "motor mild hybrid (otra generación)"
     if (!sameBody(target, c)) return `otra carrocería (${c.carroceria ? BODY_LABELS[c.carroceria] : "desconocida"})`
     if (!trimMatches(target, c, trim)) return `otro acabado (${c.acabado ?? "sin indicar"})`
     if (target.cv && c.cv && Math.abs(c.cv - target.cv) > cvTol) return `otra potencia (${c.cv} CV)`
     if (target.anio && c.anio && Math.abs(c.anio - target.anio) > years) return `otro año (${c.anio})`
-    const kmTol = kmTolerance(target.km, kms)
+    const kmTol = kmTolerance(target.km, kms, highPct)
     if (target.km != null && c.km == null && target.km > HIGH_KM) return "no dice los km (coche con muchos km: hacen falta)"
     if (target.km != null && c.km != null && Math.abs(c.km - target.km) > kmTol) return `km muy distintos (${c.km.toLocaleString("es-ES")})`
     return null
@@ -215,6 +256,9 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   }
   const same = (c: Comparable) => !!equipo && sameExpensiveEquipment(equipo, c.equipamiento, eqOpts.umbralCaro)
 
+  type Pick = { chosen: Comparable[]; nivel: 1 | 2 | 3 | 4; eqNivel: "A" | "B" | "C" | null; reasons: Map<string, string>; excluidos: Comparable[] }
+  /** minStop: con cuántos comparables se deja de ampliar el nivel (4; 5 en la pasada a ±25 %) */
+  const pickLevels = (highPct: number, minStop = 4): Pick => {
   let chosen: Comparable[] = []
   let nivel: 1 | 2 | 3 | 4 = 1
   let eqNivel: "A" | "B" | "C" | null = null
@@ -222,14 +266,14 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   let excluidos: Comparable[] = []
   for (const [lvl, years, kms, trim, cvTol] of levels) {
     reasons = new Map()
-    const ok = clean.filter(c => { const r = pass(c, years, kms, trim, cvTol); if (r) reasons.set(key(c), r); return !r })
+    const ok = clean.filter(c => { const r = pass(c, years, kms, trim, cvTol, highPct); if (r) reasons.set(key(c), r); return !r })
     // Precios por debajo del 60 % de la mediana: casi seguro error o trampa
     const med = weightedPercentile(ok.map(c => ({ v: c.precio, w: 1 })), 0.5)
     const final = med ? ok.filter(c => { if (c.precio < med * 0.6) { reasons.set(key(c), "precio por debajo del 60 % de la mediana"); return false } return true }) : ok
     nivel = lvl
     if (!equipo) {
       chosen = final
-      if (final.length >= 4) break
+      if (final.length >= minStop) break
       continue
     }
     // Nivel A: bastantes con el mismo equipamiento (en los extras caros que conocemos del coche): solo esos, sin ajustes
@@ -247,8 +291,19 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
     }
     chosen = final.filter(c => !excluidos.includes(c))
     eqNivel = lvl <= 2 ? "B" : "C"
-    if (chosen.length >= 4) break
+    if (chosen.length >= minStop) break
   }
+  return { chosen, nivel, eqNivel, reasons, excluidos }
+  }
+  // Con ±20 % de km (coches de más de 150.000 km) salen pocos: se amplía a ±25 % y se dice en el resumen
+  let picked = pickLevels(HIGH_KM_TOLERANCE)
+  let km_ampliado = false
+  if (picked.chosen.length < MIN_ANTES_DE_AMPLIAR && target.km != null && target.km > HIGH_KM) {
+    const wide = pickLevels(HIGH_KM_TOLERANCE_WIDE, MIN_ANTES_DE_AMPLIAR)
+    if (wide.chosen.length > picked.chosen.length) { picked = wide; km_ampliado = true }
+  }
+  const { chosen, nivel, eqNivel, reasons, excluidos } = picked
+  const highPct = km_ampliado ? HIGH_KM_TOLERANCE_WIDE : HIGH_KM_TOLERANCE
   for (const c of clean) if (!chosen.includes(c)) reject(c, reasons.get(key(c)) ?? "no pasa los filtros")
 
   // 3) Pesos: los anuncios que llevan mucho tiempo publicados suelen estar caros; los de equipamiento casi desconocido, también menos
@@ -262,8 +317,11 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   }
   for (const c of excluidos) { const d = decisions.get(key(c)); if (d) decisions.set(key(c), { ...d, ajuste: adjOf(c).total, ajustes: adjOf(c).porExtra }) }
 
-  const dias = chosen.filter(c => c.dias_publicado != null).map(c => ({ v: c.dias_publicado!, w: 1 }))
-  const dias_mediana = weightedPercentile(dias, 0.5)
+  // Días publicado: solo anuncios con fecha fiable (Wallapop), de los parecidos al coche (los que pasan el nivel más amplio
+  // de año, km y potencia), no solo los elegidos para el precio: así hay más datos
+  const conFecha = clean.filter(c => c.fecha_fiable && c.dias_publicado != null && !pass(c, 2, 50000, "any", 10, highPct))
+  const dias_mediana = weightedPercentile(conFecha.map(c => ({ v: c.dias_publicado!, w: 1 })), 0.5)
+  const dias_n = conFecha.length
 
   // 4) Precio: entre el p25 y la mediana, ajustado por los km del coche con la recta, y menos la negociación
   const priceWith = (w: (c: Comparable) => number) => {
@@ -336,20 +394,23 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   const fuentes = ([["wallapop", "Wallapop"], ["autoscout24", "AutoScout24"], ["cochesnet", "coches.net"]] as const)
     .map(([f, name]) => porFuente(f) && `${name} ${porFuente(f)}`).filter(Boolean).join(", ")
   // La tolerancia de km que se ha aplicado de verdad (±20 % de los km si el coche pasa de 150.000)
-  const kmText = (base: number) => `km ±${kmTolerance(target.km, base).toLocaleString("es-ES")}${target.km != null && target.km > HIGH_KM ? " (±20 %)" : ""}`
+  const kmText = (base: number) => `km ±${kmTolerance(target.km, base, highPct).toLocaleString("es-ES")}${target.km != null && target.km > HIGH_KM ? ` (±${Math.round(highPct * 100)} %)` : ""}`
   const criterio = ["", `mismo acabado · ±5 CV, año ±1, ${kmText(35000)}`, `mismo acabado o sin indicar · ±5 CV, año ±1, ${kmText(35000)}`,
     `mismo acabado o sin indicar · ±10 CV, año ±2, ${kmText(50000)}`, `cualquier acabado · ±10 CV, año ±2, ${kmText(50000)}`][nivel]
   const comoQue = [target.carroceria ? BODY_LABELS[target.carroceria] : null, target.acabado && target.acabado !== "base" ? target.acabado : "sin acabado"].filter(Boolean).join(" ")
+  const ampliado = km_ampliado ? ` · ampliado a ±${Math.round(HIGH_KM_TOLERANCE_WIDE * 100)} % km por falta de anuncios` : ""
+  const cambioTxt = target.cambio ? ` · cambio ${target.cambio === "automatico" ? "automático" : "manual"}` : ""
   const resumen = chosen.length
-    ? `${chosen.length} comparables${fuentes ? ` (${fuentes})` : ""} · ${comoQue} · ${criterio} · mediana ${eur(mediana)} · p25 ${eur(p25)} · venta ${eur(precio)} (−${Math.round(opts.negociacion * 100)} % negociación) · confianza ${confianza}`
+    ? `${chosen.length} comparables${fuentes ? ` (${fuentes})` : ""} · ${comoQue}${cambioTxt} · ${criterio}${ampliado} · mediana ${eur(mediana)} · p25 ${eur(p25)} · venta ${eur(precio)} (−${Math.round(opts.negociacion * 100)} % negociación) · confianza ${confianza}`
     : `Sin comparables (${comoQue}) · confianza baja`
   const resumenFinal = equipamiento ? `${resumen}\n${equipamiento.linea}` : resumen
 
   return {
     precio, precio_pedido: pedido != null ? Math.round(pedido) : null, confianza, n: chosen.length,
     p25: p25 != null ? Math.round(p25) : null, mediana: mediana != null ? Math.round(mediana) : null, p75: p75 != null ? Math.round(p75) : null,
-    dias_mediana: dias_mediana != null ? Math.round(dias_mediana) : null, euros_km: slope, nivel,
-    facilidad_venta: facilidadPorDias(dias_mediana), resumen: resumenFinal, decisiones: decisions, equipamiento,
+    dias_mediana: dias_mediana != null ? Math.round(dias_mediana) : null, dias_n, km_ampliado, euros_km: slope, nivel,
+    ...(() => { const f = facilidadVenta(dias_mediana != null ? Math.round(dias_mediana) : null, dias_n); return { facilidad_venta: f.facilidad, facilidad_motivo: f.motivo } })(),
+    resumen: resumenFinal, decisiones: decisions, equipamiento,
   }
 }
 

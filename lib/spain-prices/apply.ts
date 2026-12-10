@@ -24,7 +24,18 @@ export type RecalcCar = ClaudeCarFields & {
   id: string
   beneficio?: number | null
   precio_venta_fuente?: SalePriceSource | null
+  facilidad_venta?: number | null
   facilidad_venta_motivo?: string | null
+}
+
+/**
+ * ¿La facilidad de venta del coche la puso un recálculo? (entonces cada recálculo la vuelve a escribir y nunca se arrastra).
+ * Si la valoró Claude al guardar el coche (con su motivo), se respeta.
+ */
+export function easeFromRecalc(car: Pick<RecalcCar, "facilidad_venta" | "facilidad_venta_motivo">): boolean {
+  const m = car.facilidad_venta_motivo?.trim() ?? ""
+  if (car.facilidad_venta == null && !m) return true
+  return !m || /^(Los comparables llevan|Días publicado|Sin datos suficientes)/i.test(m)
 }
 
 export interface SalePricePlan {
@@ -63,16 +74,21 @@ export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: Impor
     comparables_mediana: res.mediana,
     comparables_p75: res.p75,
     dias_publicado_mediana: res.dias_mediana,
+    // Cuántos anuncios entran en la mediana de días (solo Wallapop: fecha fiable)
+    dias_publicado_n: res.dias_n,
+    // Portales que no se han podido consultar (bloqueo o error): el resultado está incompleto
+    portales_faltan: r.portales_faltan?.length ? r.portales_faltan : null,
     resumen_comparables: res.resumen,
     ajuste_equipamiento: res.equipamiento ?? null,
     avisos_recalculo: r.avisos.length ? r.avisos.join(" · ") : null,
     fecha_recalculo: nowIso,
     updated_at: nowIso,
   }
-  // Facilidad de venta por los días que llevan publicados los comparables (solo si hay bastantes con ese dato)
-  if (res.facilidad_venta != null && res.dias_mediana != null && res.n >= 4) {
+  // Facilidad de venta: la de ESTE recálculo (o vacía con «sin datos suficientes»), nunca la de uno anterior.
+  // La que valoró Claude al guardar el coche se respeta, salvo que ahora haya datos
+  if (easeFromRecalc(car) || res.facilidad_venta != null) {
     stats.facilidad_venta = res.facilidad_venta
-    stats.facilidad_venta_motivo = `Los comparables llevan ${res.dias_mediana} días publicados (mediana de ${res.n} anuncios en España)`
+    stats.facilidad_venta_motivo = res.facilidad_motivo
   }
 
   let carPatch: Record<string, unknown>

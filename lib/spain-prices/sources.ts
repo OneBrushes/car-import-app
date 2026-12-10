@@ -21,7 +21,15 @@ export interface SpainListing {
   cv: number | null
   /** Carrocería según el portal (AutoScout24 la filtra en la búsqueda) */
   carroceria_portal: BodyType | null
+  /**
+   * Días que lleva publicado. Solo es fiable en Wallapop (created_at = fecha real de creación del anuncio): coches.net
+   * reinicia la fecha cuando el concesionario renueva el anuncio, y AutoScout24 no la da.
+   */
   dias_publicado: number | null
+  /** dias_publicado sale de la fecha real de creación (solo Wallapop). Los demás no cuentan para la mediana de días */
+  fecha_fiable?: boolean
+  /** Cambio tal como lo da el portal («Automático», «Semiautomático», «automatic», «manual»…) */
+  cambio_portal?: string | null
   /** Combustible tal como lo da el portal («Diesel», «Diésel», «Gasolina»…) */
   combustible_portal?: string | null
   /** Fotos del anuncio (las primeras, en orden), para el análisis de fotos con IA */
@@ -99,7 +107,9 @@ export function wallapopBroadKeywords(q: CarQuery): string {
 /** Con menos anuncios que esto en las búsquedas concretas de Wallapop, se hace también la amplia */
 export const WALLAPOP_MIN_RESULTS = 25
 
-export function wallapopUrl(keywords: string, anio: number | null, order: "most_relevance" | "price_low_to_high" | "newest" = "most_relevance", nextPage?: string): string {
+export type WallapopOrder = "most_relevance" | "price_low_to_high" | "price_high_to_low" | "newest"
+
+export function wallapopUrl(keywords: string, anio: number | null, order: WallapopOrder = "most_relevance", nextPage?: string): string {
   const p = new URLSearchParams({
     keywords, category_id: "100", latitude: "40.4168", longitude: "-3.7038", distance: "1000000", order_by: order, source: "search_box",
   })
@@ -130,11 +140,31 @@ export function parseWallapop(json: unknown, now = Date.now()): { listings: Spai
       cv: Number.isFinite(Number(ta.horsepower)) ? Number(ta.horsepower) : null,
       carroceria_portal: null,
       combustible_portal: ta.engine ? String(ta.engine) : null,
-      dias_publicado: it.created_at ? Math.max(0, Math.floor((now - Number(it.created_at)) / 86400000)) : null,
+      cambio_portal: ta.gearbox ? String(ta.gearbox) : null,
+      ...wallapopDays(it.created_at, now),
       fotos: (Array.isArray(it.images) ? it.images : []).map((im: any) => im?.urls?.medium ?? im?.urls?.big).filter(Boolean).slice(0, 8),
     })
   }
   return { listings, nextPage: j?.meta?.next_page ?? null }
+}
+
+/** Días publicado de un anuncio de Wallapop por su created_at (milisegundos): la fecha real de creación (fiable) */
+export function wallapopDays(createdAt: unknown, now = Date.now()): { dias_publicado: number | null; fecha_fiable: boolean } {
+  const ms = Number(createdAt)
+  if (!createdAt || !Number.isFinite(ms) || ms <= 0) return { dias_publicado: null, fecha_fiable: false }
+  return { dias_publicado: Math.max(0, Math.floor((now - ms) / 86400000)), fecha_fiable: true }
+}
+
+/**
+ * Variante del coche que la gente escribe en el título («Scirocco R», «Golf GTI», «Leon Cupra», «A3 S3»…): sirve para una
+ * búsqueda extra en Wallapop, que exige todas las palabras. null = la versión no indica ninguna.
+ */
+export function wallapopVariantKeywords(q: Pick<CarQuery, "modelo" | "version">): string | null {
+  const v = ` ${(q.version ?? "").replace(/[()]/g, " ")} `
+  const m = /\s(R|GTI|GTD|GTE|RS ?\d?|S\d|AMG|Cupra|Type R|ST|N|JCW|John Cooper Works|M\d)\s/i.exec(v)
+  if (!m) return null
+  const modelo = q.modelo.replace(/^clase\s+/i, "").replace(/(sportback|coupe|coupé|estate|avant|touring|variant)/gi, "").trim()
+  return `${modelo} ${m[1]}`.replace(/\s+/g, " ").trim().toLowerCase()
 }
 
 // --- AutoScout24.es --------------------------------------------------------------------------------------------------------
@@ -198,7 +228,10 @@ export function parseAs24(html: string, bodyFilter: BodyType | null): { listings
       cv: cv ? Number(cv[1]) : kw ? Math.round(Number(kw[1]) * 1.35962) : null,
       combustible_portal: l.vehicle?.fuel ?? null,
       carroceria_portal: bodyFilter && AS24_BODY[bodyFilter] && AS24_BODY_REVERSE[AS24_BODY[bodyFilter]!] ? bodyFilter : null,
+      // AutoScout24 no da la fecha del anuncio
       dias_publicado: null,
+      fecha_fiable: false,
+      cambio_portal: l.vehicle?.transmission ?? (l.vehicleDetails ?? []).find((d: any) => d?.iconName === "gearbox")?.data ?? null,
       fotos: (Array.isArray(l.images) ? l.images : []).filter((u: unknown) => typeof u === "string").slice(0, 8),
     })
   }
@@ -262,8 +295,11 @@ export function parseCochesNet(html: string, now = Date.now()): { listings: Spai
       km: it.km != null ? Number(it.km) : null,
       cv: it.hp ? Number(it.hp) : null,
       carroceria_portal: CN_BODY[Number(it.bodyTypeId)] ?? null,
+      // Poco fiable: coches.net reinicia la fecha cuando el concesionario renueva el anuncio (no entra en la mediana de días)
       dias_publicado: Number.isFinite(created) ? Math.max(0, Math.round((now - created) / 86400_000)) : null,
+      fecha_fiable: false,
       combustible_portal: it.fuelType ?? null,
+      cambio_portal: it.transmission ?? it.transmissionType ?? it.gearbox ?? null,
     }
   })
   return { listings, modeloReconocido: modelId !== 0 }

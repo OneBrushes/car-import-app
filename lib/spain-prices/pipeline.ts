@@ -2,14 +2,14 @@
 // Lo usan el Worker (cola, botón, cron) y el script de prueba local. Las peticiones y la IA llegan inyectadas
 // (con su ritmo, su caché y el registro del gasto), así esto no depende de dónde se ejecute.
 import { classifyPrompt } from "./ai"
-import { classifyFuel, classifyText, isMhev, listingFuel, mergeClassification, modelMatcher, type Classification, type BodyType } from "./classify"
+import { classifyFuel, classifyGearbox, classifyText, distortionReason, isMhev, listingFuel, mergeClassification, modelMatcher, normalizeGearbox, type Classification, type BodyType } from "./classify"
 import {
   caros, combineReadings, comparableEquipment, equipmentFromAs24Detail, photoRule, readEquipment, type EquipmentReading, type EquipmentTarget, type ExtraId,
 } from "./equipment"
 import { applyPhotosToComparable, pickPhotos, sizedPhotoUrl, type PhotoExtras } from "./photos-ai"
 import { estimate, DEFAULT_OPTIONS, type Comparable, type EstimateOptions, type EstimateResult, type Target } from "./estimate"
 import {
-  WALLAPOP_HEADERS, WALLAPOP_MIN_RESULTS, wallapopBroadKeywords, as24ModelSlugs, as24Url, bestCochesNetSlug, cochesNetMakeUrl, cochesNetModelSlugs, cochesNetPaths, cochesNetUrl, parseAs24, parseCochesNet, parseWallapop, wallapopKeywords, wallapopUrl, type CarQuery, type SpainListing,
+  WALLAPOP_HEADERS, WALLAPOP_MIN_RESULTS, wallapopBroadKeywords, wallapopVariantKeywords, type WallapopOrder, as24ModelSlugs, as24Url, bestCochesNetSlug, cochesNetMakeUrl, cochesNetModelSlugs, cochesNetPaths, cochesNetUrl, parseAs24, parseCochesNet, parseWallapop, wallapopKeywords, wallapopUrl, type CarQuery, type SpainListing,
 } from "./sources"
 
 export interface CarInput {
@@ -77,14 +77,23 @@ export interface PipelineResult {
   result: EstimateResult
   peticiones: number
   avisos: string[]
+  /** Portales que no se han podido consultar (bloqueo, error): el resultado está incompleto y la confianza queda en «baja» */
+  portales_faltan: string[]
 }
 
 const MAX_WALLAPOP_PAGES = 2
+/** Búsqueda extra en Wallapop cuando hay pocos anuncios con la potencia del coche (p. ej. un Scirocco R entre muchos 1.4 TSI) */
+const MAX_WALLAPOP_EXTRA_PAGES = 2
+/** Con menos anuncios de Wallapop con la potencia del coche (±10 CV) se hace la búsqueda extra */
+export const MIN_WALLAPOP_SAME_POWER = 8
+/** Pausa mínima entre peticiones a Wallapop que no vienen de la caché (además del ritmo de quien llama) */
+const WALLAPOP_PAUSE_MS = 1200
 const MAX_AS24_PAGES = 2
 const AI_PARALLEL = 5
 
 export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: EstimateOptions = DEFAULT_OPTIONS): Promise<PipelineResult> {
   const avisos: string[] = []
+  const portales_faltan = new Set<string>()
   let peticiones = 0
   let aiFailed = !deps.classifyAI
   const log = deps.log ?? (() => { })
@@ -117,14 +126,15 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
   }
   const target = {
     carroceria: (car.carroceria as BodyType | null) || cls.carroceria,
-    acabado: car.acabado || cls.acabado || "base",
+    // Lo guardado manda, salvo «base» si la versión dice otra cosa (p. ej. «R 2.0 TSI DSG» → R)
+    acabado: (car.acabado && car.acabado !== "base" ? car.acabado : cls.acabado || car.acabado) || "base",
     cv: car.potencia_cv ?? cls.cv,
     combustible: classifyFuel(car.version) ?? classifyFuel(car.combustible),
     mhev: isMhev(car.version),
     anio: car.anio,
     km: car.km,
     traccion: cls.traccion,
-    cambio: cls.cambio,
+    cambio: cls.cambio ?? classifyGearbox(car.version ?? ""),
     clasificacion: cls.fuente,
     equipo: car.equipo ?? null,
   }
@@ -135,6 +145,22 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
 
   // 2) Wallapop
   const listings: SpainListing[] = []
+  const wallapopIds = new Set<string>()
+  let lastWallapop = 0
+  /** Una página de Wallapop: sin repetir anuncios y con pausa entre peticiones que no salen de la caché */
+  const wallapopPage = async (kw: string, order: WallapopOrder, next?: string) => {
+    const url = wallapopUrl(kw, q.anio, order, next)
+    const cached = await deps.pageCache?.get(url)
+    if (!cached) {
+      const wait = lastWallapop + WALLAPOP_PAUSE_MS - Date.now()
+      if (wait > 0) await new Promise(r => setTimeout(r, wait))
+    }
+    const res = await getPage(url, WALLAPOP_HEADERS, text => { const w = parseWallapop(JSON.parse(text)); return { listings: w.listings, next: w.nextPage, pages: 0 } })
+    if (!res.cached) lastWallapop = Date.now()
+    let nuevos = 0
+    for (const l of res.page?.listings ?? []) if (!wallapopIds.has(l.anuncio_id)) { wallapopIds.add(l.anuncio_id); listings.push(l); nuevos++ }
+    return { ...res, nuevos }
+  }
   // Búsquedas concretas y, si traen poco, la amplia (marca y modelo): Wallapop exige todas las palabras en el anuncio
   const keywords = wallapopKeywords(q)
   const broad = wallapopBroadKeywords(q)
@@ -146,15 +172,32 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
     const kw = keywords[k]
     let next: string | undefined
     for (let page = 0; page < MAX_WALLAPOP_PAGES; page++) {
-      const url = wallapopUrl(kw, q.anio, "most_relevance", next)
-      const res = await getPage(url, WALLAPOP_HEADERS, text => { const w = parseWallapop(JSON.parse(text)); return { listings: w.listings, next: w.nextPage, pages: 0 } })
-      if (res.status !== 200) { avisos.push(`Wallapop respondió ${res.status || "sin conexión"}`); break }
-      if (!res.page) { avisos.push("Wallapop: respuesta no válida"); break }
-      listings.push(...res.page.listings)
+      const res = await wallapopPage(kw, "most_relevance", next)
+      if (res.status !== 200) { avisos.push(`Wallapop respondió ${res.status || "sin conexión"}`); portales_faltan.add("Wallapop"); break }
+      if (!res.page) { avisos.push("Wallapop: respuesta no válida"); portales_faltan.add("Wallapop"); break }
       log(`Wallapop «${kw}» p${page + 1}: ${res.page.listings.length}${res.cached ? " (caché)" : ""}`)
       if (!res.page.next || !res.page.listings.length) break
       next = res.page.next
     }
+  }
+  // 2 bis) Pocos anuncios con la potencia del coche: búsqueda extra (la variante, «scirocco r», o la amplia). Si el coche tiene
+  // más potencia que la mayoría de lo encontrado (una versión R, GTI, RS…), de más caro a más barato: así salen primero
+  const samePower = () => listings.filter(l => target.cv && l.cv && Math.abs(l.cv - target.cv) <= 10).length
+  if (target.cv && !portales_faltan.has("Wallapop") && samePower() < MIN_WALLAPOP_SAME_POWER) {
+    const cvs = listings.map(l => l.cv).filter((n): n is number => n != null).sort((a, b) => a - b)
+    const cvMediana = cvs.length ? cvs[Math.floor(cvs.length / 2)] : null
+    const order: WallapopOrder = cvMediana != null && target.cv > cvMediana + 10 ? "price_high_to_low" : "most_relevance"
+    const kw = wallapopVariantKeywords(q) ?? broad
+    const antes = samePower()
+    let next: string | undefined
+    for (let page = 0; page < MAX_WALLAPOP_EXTRA_PAGES; page++) {
+      const res = await wallapopPage(kw, order, next)
+      if (res.status !== 200 || !res.page) break
+      log(`Wallapop extra «${kw}» (${order}) p${page + 1}: ${res.page.listings.length}, ${res.nuevos} nuevos${res.cached ? " (caché)" : ""}`)
+      if (!res.page.next || !res.page.listings.length) break
+      next = res.page.next
+    }
+    log(`Wallapop: ${antes} → ${samePower()} anuncios con ${target.cv} CV (±10) tras la búsqueda extra`)
   }
 
   // 3) AutoScout24.es (filtrado por carrocería en el propio portal)
@@ -163,7 +206,7 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
     const parseAs = (text: string) => { const a = parseAs24(text, target.carroceria); return a && { listings: a.listings, next: null, pages: a.pages } }
     const first = await getPage(as24Url(path, q), { Accept: "text/html" }, parseAs)
     if (first.status === 404) continue
-    if (first.status !== 200) { avisos.push(`AutoScout24 respondió ${first.status || "sin conexión"}`); break }
+    if (first.status !== 200) { avisos.push(`AutoScout24 respondió ${first.status || "sin conexión"}`); portales_faltan.add("AutoScout24"); break }
     if (!first.page) continue
     as24Found = true
     listings.push(...first.page.listings)
@@ -179,7 +222,7 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
 
   // 3 bis) coches.net: solo con el botón de un coche, una página (35 anuncios, año ±2). Si bloquea, se deja fuera hoy
   if (deps.cochesNet) {
-    if (await deps.cochesNet.blocked()) avisos.push("coches.net bloqueó una consulta hoy: se deja fuera hasta mañana")
+    if (await deps.cochesNet.blocked()) { avisos.push("coches.net bloqueó una consulta hoy: se deja fuera hasta mañana"); portales_faltan.add("coches.net") }
     else {
       let cnFound = false
       for (const path of cochesNetPaths(q)) {
@@ -189,11 +232,12 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
         })
         if (res.status === 403 || res.status === 429 || (res.status === 200 && !res.page)) {
           avisos.push("coches.net ha bloqueado la consulta: se deja fuera hasta mañana")
+          portales_faltan.add("coches.net")
           await deps.cochesNet.markBlocked()
           break
         }
         if (res.status === 404) continue
-        if (res.status !== 200 || !res.page) { avisos.push(`coches.net respondió ${res.status || "sin conexión"}`); break }
+        if (res.status !== 200 || !res.page) { avisos.push(`coches.net respondió ${res.status || "sin conexión"}`); portales_faltan.add("coches.net"); break }
         if (!res.page.pages) continue // no ha reconocido el modelo de la URL: siguiente ruta
         cnFound = true
         listings.push(...res.page.listings)
@@ -217,6 +261,7 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
             log(`coches.net ${path} (por la página de la marca): ${res.page.listings.length}${res.cached ? " (caché)" : ""}`)
           } else if (res.status === 403 || res.status === 429 || (res.status === 200 && !res.page)) {
             avisos.push("coches.net ha bloqueado la consulta: se deja fuera hasta mañana")
+            portales_faltan.add("coches.net")
             await deps.cochesNet.markBlocked()
           }
         }
@@ -258,7 +303,10 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
     const reading = readEquipment({ texto: [l.titulo, l.version, l.descripcion].filter(Boolean).join("\n"), inferirAusenciaDesde: opts.equipo?.minListaProbable ?? 8 })
     textReadings.set(`${l.fuente}:${l.anuncio_id}`, reading)
     const equipamiento = comparableEquipment(reading)
-    return { ...l, carroceria: carroceria ?? c.carroceria, acabado: c.acabado, accidentado: c.accidentado, renting: c.renting, cv: l.cv ?? c.cv, clasificacion_fuente: c.fuente, otro_modelo, combustible, mhev, equipamiento }
+    // Cambio: el del portal (Wallapop «Semiautomático» = DSG) o, si no lo da, el del título y la versión
+    const cambio = normalizeGearbox(l.cambio_portal) ?? classifyGearbox(head)
+    const distorsion = distortionReason(l.titulo, l.version, l.descripcion)
+    return { ...l, carroceria: carroceria ?? c.carroceria, acabado: c.acabado, accidentado: c.accidentado, renting: c.renting, cv: l.cv ?? c.cv, clasificacion_fuente: c.fuente, otro_modelo, combustible, mhev, equipamiento, cambio, distorsion }
   }
   const comparables: Comparable[] = new Array(unique.length)
   let next = 0
@@ -331,5 +379,12 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
   }
 
   const result = estimate(target, comparables, { ...opts, sinIA: aiFailed })
-  return { target, comparables, result, peticiones, avisos }
+  // Algún portal no se ha podido consultar: el resultado está incompleto → confianza baja
+  const faltan = [...portales_faltan]
+  if (faltan.length && result.precio != null && result.confianza !== "baja") {
+    result.confianza = "baja"
+    result.resumen = result.resumen.replace(/confianza (alta|media)/, "confianza baja")
+  }
+  if (faltan.length) result.resumen = `${result.resumen}\n⚠️ Resultado incompleto: faltó ${faltan.join(" y ")}`
+  return { target, comparables, result, peticiones, avisos, portales_faltan: faltan }
 }

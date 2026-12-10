@@ -86,6 +86,8 @@ const TRIMS: [RegExp, string][] = [
   [/\bgtd\b/, "GTD"],
   [/\bgte\b/, "GTE"],
   [/\br ?line\b|\brline\b/, "R-Line"],
+  // Golf R, Scirocco R, T-Roc R…: la versión deportiva (después de R-Line, que se detecta antes)
+  [/\b(golf|scirocco|t ?roc|tiguan|arteon|touareg|passat|leon|cupra)( 2\.0| tsi)* r\b|\br 2\.0\b|\b\d{3} r\b|^ r\b/, "R"],
   [/\bhighline\b/, "Highline"],
   [/\bcomfortline\b/, "Comfortline"],
   [/\btrendline\b/, "Trendline"],
@@ -126,6 +128,46 @@ export function classifyGearbox(text: string): Classification["cambio"] {
   const t = norm(text)
   if (/\b(automatic[oa]?|automatik|aut|auto|dsg|s ?tronic|steptronic|tiptronic|[0-9]g ?tronic|dct|edc|eat\d?|cvt|pdk|powershift|geartronic)\b/.test(t)) return "automatico"
   if (/\b(manual|schaltgetriebe|6v|5v)\b/.test(t)) return "manual"
+  return null
+}
+
+/**
+ * Cambio que da el portal, en los dos valores que se comparan: «automatico» o «manual».
+ * Wallapop: «Automático», «Semiautomático» (así llama a los DSG / doble embrague) o, en inglés, «Automatic», «Semi-automatic».
+ * AutoScout24: «automatic» / «manual». También DSG, S tronic, PDK, tiptronic, Automatik… null = no se sabe.
+ */
+export function normalizeGearbox(value: string | null | undefined): Classification["cambio"] {
+  if (!value) return null
+  const t = norm(String(value)).replace(/\bsemi ?/g, "semi")
+  if (/\b(semiautomatic[oa]?|semiautomatik|automatic[oa]?|automatik|automat|auto|dsg|s ?tronic|tiptronic|steptronic|pdk|dct|cvt|edc)\b/.test(t)) return "automatico"
+  if (/\b(manual|schaltgetriebe|handschaltung|mecanico)\b/.test(t)) return "manual"
+  return null
+}
+
+// --- Anuncios que distorsionan el precio (título y descripción) ---------------------------------------------------------
+
+const RHD = /\b(volante a la derecha|conduccion (a|por) la derecha|rhd|right hand drive|importad[oa] (de|desde) (uk|inglaterra|reino unido|gran bretana)|reino unido|matricula (inglesa|britanica)|matriculado en (uk|inglaterra|reino unido))\b/
+const MODIFIED = /\b(roscadas?|suspension roscada|coilovers?|reprogramad[oa]|reprogramacion|repro|stage ?[123]|etapa ?[123]|chip(eado)?|centralita modificada|dow?npipes?|decat|sin catalizador|escape (completo )?(remus|milltek|akrapovic|scorpion|supersprint|capristo|armytrix|bastuck|eisenmann|ragazzon|magnaflow|cobra))\b/
+/** Escapes de posventa (aunque no diga «escape») */
+const EXHAUST_BRANDS = /\b(remus|milltek|akrapovic|scorpion exhaust|supersprint|capristo|armytrix|bastuck|eisenmann|ragazzon|magnaflow)\b/
+/** «chip» que no es de potencia */
+const CHIP_OK = /\b(chip (de |en )?(las? )?llaves?|llaves? (con )?chip)\b/
+/** Escape Akrapovic que monta la marca de fábrica (Golf R Performance, BMW M Performance…): no es una modificación */
+const FACTORY_EXHAUST = /\b(akrapovic|escape) (de serie|de fabrica|original|oficial)\b|\b(de serie|de fabrica|original de fabrica|opcional de fabrica)\b.{0,30}\bakrapovic\b|\bperformance pack\b.{0,30}\bakrapovic\b/
+
+/**
+ * Por qué un anuncio distorsiona el precio y no sirve de comparable (null = sirve): volante a la derecha / importado del
+ * Reino Unido, o coche modificado (suspensión roscada, reprogramación, stage 1/2, chip, downpipe, escape de posventa).
+ * El motivo cita la palabra encontrada para poder revisarlo.
+ */
+export function distortionReason(...texts: (string | null | undefined)[]): string | null {
+  const t = norm(texts.filter(Boolean).join(" \n "))
+  const rhd = RHD.exec(t)
+  if (rhd) return `volante a la derecha / importado de Reino Unido («${rhd[1]}»)`
+  const mod = MODIFIED.exec(t)
+  if (mod && !(/^chip/.test(mod[1]) && CHIP_OK.test(t)) && !(/akrapovic/.test(mod[1]) && FACTORY_EXHAUST.test(t))) return `coche modificado («${mod[1]}»)`
+  const ex = EXHAUST_BRANDS.exec(t)
+  if (ex && !(ex[1] === "akrapovic" && FACTORY_EXHAUST.test(t))) return `coche modificado (escape «${ex[1]}»)`
   return null
 }
 
@@ -206,7 +248,7 @@ export function modelMatcher(marca: string, modelo: string, version: string | nu
   return (text: string) => {
     const t = norm(text)
     if (serie) return serie.test(t)
-    return core.every(w => new RegExp(`\\b${escape(w)}\\b`).test(t))
+    return core.every(w => new RegExp(`\\b${escape(w)}(r|s|rs|gti|gtd|gte)?\\b`).test(t))
   }
 }
 

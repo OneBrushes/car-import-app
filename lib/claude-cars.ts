@@ -184,7 +184,11 @@ export interface ClaudeCarFields {
     comparables_p25?: number | null
     comparables_mediana?: number | null
     comparables_p75?: number | null
+    /** Días publicado (mediana) de los anuncios activos de Wallapop parecidos (la única fecha fiable) y cuántos entran */
     dias_publicado_mediana?: number | null
+    dias_publicado_n?: number | null
+    /** Portales que no se pudieron consultar en el último recálculo (resultado incompleto) */
+    portales_faltan?: string[] | null
     resumen_comparables?: string | null
     avisos_recalculo?: string | null
     fecha_recalculo?: string | null
