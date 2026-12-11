@@ -2,7 +2,7 @@
 // y coches.net (JSON de la página de resultados; solo con el botón de un coche, porque bloquea si se le pide mucho).
 // Aquí solo se construyen las URLs y se leen las respuestas (funciones puras, con tests). Las peticiones las hace quien
 // llama, con ritmo de ~1 por segundo y caché de 24 h.
-import type { BodyType } from "./classify"
+import { amgVariant, type BodyType } from "./classify"
 
 export type SourceName = "wallapop" | "autoscout24" | "cochesnet"
 
@@ -69,6 +69,9 @@ const BODY_KEYWORD: Partial<Record<BodyType, string>> = { familiar: "familiar", 
 
 /** Palabras para buscar en Wallapop: marca + modelo + motor (+ carrocería si no es la de serie) */
 export function wallapopKeywords(q: CarQuery): string[] {
+  // Mercedes-AMG: la gente escribe «A35 AMG» o «A 35 AMG» (Wallapop no los junta): las dos
+  const amg = amgVariant(q.marca, q.modelo, q.version)
+  if (amg) return [`mercedes ${amg.clase}${amg.num} amg`, `mercedes ${amg.clase} ${amg.num} amg`]
   const marca = q.marca.replace(/-benz/i, "").trim()
   const modelo = q.modelo.replace(/^clase\s+/i, "").replace(/\b(sportback|coupe|coupé|estate|avant|touring|variant)\b/gi, "").trim()
   const engine = engineToken(q.version)
@@ -159,7 +162,9 @@ export function wallapopDays(createdAt: unknown, now = Date.now()): { dias_publi
  * Variante del coche que la gente escribe en el título («Scirocco R», «Golf GTI», «Leon Cupra», «A3 S3»…): sirve para una
  * búsqueda extra en Wallapop, que exige todas las palabras. null = la versión no indica ninguna.
  */
-export function wallapopVariantKeywords(q: Pick<CarQuery, "modelo" | "version">): string | null {
+export function wallapopVariantKeywords(q: Pick<CarQuery, "modelo" | "version"> & { marca?: string }): string | null {
+  const amg = amgVariant(q.marca ?? "", q.modelo, q.version)
+  if (amg) return `${amg.clase}${amg.num} amg`
   const v = ` ${(q.version ?? "").replace(/[()]/g, " ")} `
   const m = /\s(R|GTI|GTD|GTE|RS ?\d?|S\d|AMG|Cupra|Type R|ST|N|JCW|John Cooper Works|M\d)\s/i.exec(v)
   if (!m) return null
@@ -178,6 +183,9 @@ export function as24ModelSlugs(q: CarQuery): string[] {
   const make = slug(q.marca === "Mercedes" ? "Mercedes-Benz" : q.marca)
   const out: string[] = []
   const engine = engineToken(q.version)
+  // Mercedes-AMG: A 35 → a-35-amg, C 63 → c-63-amg, GLC 63 → glc-63-amg (la página de «clase-a» no existe)
+  const amg = amgVariant(q.marca, q.modelo, q.version)
+  if (amg) out.push(`${make}/${amg.clase}-${amg.num}-amg`)
   const merc = engine && /^([A-Z]{1,3}) (\d{3})/.exec(engine) // C 220 → c-220
   if (merc) out.push(`${make}/${slug(`${merc[1]}-${merc[2]}`)}`)
   const bmw = q.version && /\b(\d{3})[dixe]\b/.exec(q.version) // 320d → 320

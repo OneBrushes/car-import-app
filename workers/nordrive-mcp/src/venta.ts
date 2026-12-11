@@ -274,12 +274,16 @@ export async function recalcCar(
     const ins = await client.from("comparables_espana").insert(plan.comparables)
     if (ins.error) throw new Error(`comparables_espana: ${ins.error.message}`)
   }
-  let upd = await client.from(CARS_TABLE).update(plan.carPatch).eq("id", car.id)
-  // Sin el SQL 2026-12_dias_publicado.sql aún no existen dias_publicado_n ni portales_faltan: se guarda lo demás
-  if (upd.error && /dias_publicado_n|portales_faltan/.test(upd.error.message)) {
-    const { dias_publicado_n: _n, portales_faltan: _p, ...rest } = plan.carPatch
-    console.warn("Falta ejecutar supabase/2026-12_dias_publicado.sql: se guarda sin dias_publicado_n ni portales_faltan")
-    upd = await client.from(CARS_TABLE).update(rest).eq("id", car.id)
+  // Columnas de SQL recientes (2026-12_dias_publicado.sql, 2026-12_facilidad_fuente.sql): si aún no existen, se guarda lo demás
+  const OPCIONALES = ["dias_publicado_n", "portales_faltan", "facilidad_venta_fuente"]
+  let patch = { ...plan.carPatch }
+  let upd = await client.from(CARS_TABLE).update(patch).eq("id", car.id)
+  for (let i = 0; i < OPCIONALES.length && upd.error; i++) {
+    const falta = OPCIONALES.filter(c => c in patch && upd.error!.message.includes(c))
+    if (!falta.length) break
+    console.warn(`Falta ejecutar el SQL de ${falta.join(", ")}: se guarda sin esas columnas`)
+    patch = Object.fromEntries(Object.entries(patch).filter(([k]) => !falta.includes(k)))
+    upd = await client.from(CARS_TABLE).update(patch).eq("id", car.id)
   }
   if (upd.error) throw new Error(upd.error.message)
   const hist = await client.from("precio_venta_historial").insert(plan.historial)

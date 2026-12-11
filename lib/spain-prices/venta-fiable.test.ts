@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest"
 import { classifyTrim, distortionReason, modelMatcher, normalizeGearbox } from "./classify"
 import { estimate, facilidadVenta, HIGH_KM_TOLERANCE, kmTolerance, type Comparable, type EstimateResult, type Target } from "./estimate"
 import { parseAs24, parseCochesNet, parseWallapop, wallapopDays, wallapopVariantKeywords } from "./sources"
-import { easeFromRecalc, planSalePrice, type RecalcCar } from "./apply"
+import { planSalePrice, type RecalcCar } from "./apply"
 import { runPipeline } from "./pipeline"
 import type { PipelineResult } from "./pipeline"
 import { DEFAULT_IMPORT_COST_SETTINGS } from "../import-costs"
@@ -180,25 +180,38 @@ function pipeline(extra: Partial<EstimateResult> = {}, portales_faltan: string[]
   }
 }
 
-describe("la facilidad de venta no se arrastra de un recálculo anterior", () => {
-  it("sin días en el recálculo nuevo: se vacía con «sin datos suficientes» (no queda la de antes)", () => {
+describe("facilidad de venta en el recálculo", () => {
+  const conDatos = { dias_mediana: 90, dias_n: 7, facilidad_venta: 4, facilidad_motivo: "Días publicado (mediana): 90 días en 7 anuncios activos de Wallapop parecidos" }
+
+  it("sin datos: deja la que había (de un recálculo anterior) y el resumen lo dice", () => {
     const plan = planSalePrice(car, pipeline(), DEFAULT_IMPORT_COST_SETTINGS, "boton")
-    expect(plan.carPatch.facilidad_venta).toBeNull()
-    expect(plan.carPatch.facilidad_venta_motivo).toMatch(/^Sin datos suficientes/)
+    expect(plan.carPatch.facilidad_venta).toBeUndefined()
+    expect(plan.carPatch.facilidad_venta_motivo).toBeUndefined()
+    expect(plan.carPatch.resumen_comparables).toBe("5 comparables\nDías publicado: sin datos suficientes")
     expect(plan.carPatch).toMatchObject({ dias_publicado_mediana: null, dias_publicado_n: 0 })
   })
 
-  it("con días nuevos: la del recálculo nuevo", () => {
-    const plan = planSalePrice(car, pipeline({ dias_mediana: 90, dias_n: 7, facilidad_venta: 4, facilidad_motivo: "Días publicado (mediana): 90 días en 7 anuncios activos de Wallapop parecidos" }), DEFAULT_IMPORT_COST_SETTINGS, "boton")
-    expect(plan.carPatch).toMatchObject({ facilidad_venta: 4, dias_publicado_mediana: 90, dias_publicado_n: 7 })
-  })
-
-  it("la que valoró Claude al guardar el coche se respeta si el recálculo no trae datos", () => {
-    const claude = { ...car, facilidad_venta: 2, facilidad_venta_motivo: "Modelo muy buscado, color gris" }
-    expect(easeFromRecalc(claude)).toBe(false)
+  it("sin datos: deja la de Claude (caso del A35: tenía 3 y quedaba vacía)", () => {
+    const claude = { ...car, facilidad_venta: 3, facilidad_venta_motivo: "A35 con techo panorámico pero 142.000 km", facilidad_venta_fuente: "claude" as const }
     const plan = planSalePrice(claude, pipeline(), DEFAULT_IMPORT_COST_SETTINGS, "boton")
     expect(plan.carPatch.facilidad_venta).toBeUndefined()
-    expect(plan.carPatch.facilidad_venta_motivo).toBeUndefined()
+    expect(plan.carPatch.facilidad_venta_fuente).toBeUndefined()
+    expect(plan.carPatch.resumen_comparables).toContain("Días publicado: sin datos suficientes")
+  })
+
+  it("sin datos y sin facilidad anterior: vacía con «sin datos suficientes»", () => {
+    const plan = planSalePrice({ ...car, facilidad_venta: null, facilidad_venta_motivo: null }, pipeline(), DEFAULT_IMPORT_COST_SETTINGS, "boton")
+    expect(plan.carPatch.facilidad_venta).toBeNull()
+    expect(plan.carPatch.facilidad_venta_motivo).toMatch(/^Sin datos suficientes/)
+    expect(plan.carPatch.facilidad_venta_fuente).toBeNull()
+  })
+
+  it("con datos: la del recálculo, aunque la anterior fuera de Claude o manual", () => {
+    for (const fuente of ["claude", "manual", "recalculo"] as const) {
+      const plan = planSalePrice({ ...car, facilidad_venta: 2, facilidad_venta_motivo: "Modelo muy buscado", facilidad_venta_fuente: fuente }, pipeline(conDatos), DEFAULT_IMPORT_COST_SETTINGS, "boton")
+      expect(plan.carPatch).toMatchObject({ facilidad_venta: 4, facilidad_venta_fuente: "recalculo", dias_publicado_mediana: 90, dias_publicado_n: 7 })
+      expect(plan.carPatch.resumen_comparables).toBe("5 comparables")
+    }
   })
 
   it("precio manual: solo se actualiza la propuesta", () => {
@@ -238,10 +251,11 @@ describe("pipeline", () => {
     }
     const blocked: string[] = []
     const r = await runPipeline(car, { fetchText, cochesNet: { blocked: async () => false, markBlocked: async () => { blocked.push("x") } } })
-    expect(r.portales_faltan).toEqual(["coches.net"])
+    // AutoScout24 da 404 (no encuentra el modelo): también cuenta como portal que falta
+    expect(r.portales_faltan).toEqual(["AutoScout24", "coches.net"])
     expect(r.result.n).toBeGreaterThanOrEqual(8)
     expect(r.result.confianza).toBe("baja")
-    expect(r.result.resumen).toContain("Resultado incompleto: faltó coches.net")
+    expect(r.result.resumen).toContain("Resultado incompleto: faltó AutoScout24 y coches.net")
     expect(blocked).toHaveLength(1)
   }, 30000)
 

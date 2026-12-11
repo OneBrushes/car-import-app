@@ -25,6 +25,10 @@ export interface Classification {
 
 const norm = (s: string) => ` ${s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9.+&]+/g, " ").replace(/\s+/g, " ").trim()} `
 
+/** Clases de Mercedes con versiones AMG «de verdad» (A 35, A 45, C 43, C 63, GLC 63…; no el paquete AMG Line) */
+const AMG_CLASSES = "a|b|c|e|s|g|cla|cls|gla|glb|glc|gle|gls|sl|slc"
+const AMG_NUMS = "35|43|45|53|55|63|65"
+
 // --- Carrocería ---------------------------------------------------------------------------------------------------------
 
 /** Modelos que son SUV (o todoterreno) de serie */
@@ -70,6 +74,8 @@ export function classifyBody(text: string): BodyType | null {
 /** [patrón, acabado normalizado]. El orden importa: los más concretos primero */
 const TRIMS: [RegExp, string][] = [
   [/\bamg ?line\b|\bamg ?paket\b|\bamg sport\b/, "AMG Line"],
+  // Mercedes-AMG de verdad (A 35, C 63 S, GLC 63…): el acabado es «AMG», no «base» aunque no diga más
+  [new RegExp(`\\bmercedes ?amg\\b|\\bamg (${AMG_CLASSES}) ?(${AMG_NUMS})\\b|\\b(${AMG_CLASSES}) ?(${AMG_NUMS}) (s )?(amg|4matic)`), "AMG"],
   [/\bavantgarde\b/, "Avantgarde"],
   [/\bexclusive\b/, "Exclusive"],
   [/\bprogressive\b/, "Progressive"],
@@ -229,7 +235,30 @@ export function normalizeAiTrim(raw: string): string | null {
  * ¿El anuncio es del mismo modelo? Evita mezclar un Clase C con un CLA o un Clase E (la búsqueda de Wallapop devuelve de todo).
  * Mercedes: clase + cilindrada («C 220», «Clase C … 220»). Resto: las palabras del modelo sin la carrocería («q3», «golf», «serie 3»).
  */
+/**
+ * Variante Mercedes-AMG del coche: «Mercedes-AMG A 35 4MATIC» → { clase: "a", num: "35" }. Si la versión no dice la clase
+ * («Mercedes-AMG 35 4MATIC+»), se toma del modelo («Clase A»). null = no es un Mercedes-AMG.
+ */
+export function amgVariant(marca: string, modelo: string, version: string | null): { clase: string; num: string } | null {
+  if (!/mercedes|amg/i.test(`${marca} ${modelo}`)) return null
+  const v = norm(`${modelo} ${version ?? ""}`)
+  if (!/\bamg\b/.test(v)) return null
+  const m = new RegExp(`\\b(${AMG_CLASSES}) ?(${AMG_NUMS})\\b`).exec(v)
+  if (m) return { clase: m[1], num: m[2] }
+  const n = new RegExp(`\\bamg (${AMG_NUMS})\\b`).exec(v)
+  const cls = new RegExp(`\\bclase (${AMG_CLASSES})\\b`).exec(norm(modelo))
+  return n && cls ? { clase: cls[1], num: n[1] } : null
+}
+
 export function modelMatcher(marca: string, modelo: string, version: string | null): (text: string) => boolean {
+  // Mercedes-AMG: «A35», «A 35», «Clase A … AMG 35» (pero no un CLA 35 ni un A 200)
+  const amg = amgVariant(marca, modelo, version)
+  if (amg) {
+    const direct = new RegExp(`\\b${amg.clase} ?${amg.num}\\b`)
+    const byClass = new RegExp(`\\b(clase ${amg.clase}|${amg.clase} klasse)\\b`)
+    const byNum = new RegExp(`\\b${amg.num}\\b`)
+    return (text: string) => { const t = norm(text); return direct.test(t) || (byClass.test(t) && byNum.test(t)) }
+  }
   const v = norm(`${modelo} ${version ?? ""}`)
   const merc = /\b([a-z]{1,3}) ?(\d{3})\b/.exec(v)
   if (/mercedes/i.test(marca) && merc) {

@@ -258,13 +258,17 @@ async function autoHaciendaValue(client: SupabaseClient, car: Partial<ClaudeCar>
 const NEWER_COLUMNS = [
     "facilidad_venta", "facilidad_venta_motivo", "valor_hacienda_origen", "valor_hacienda_version", "verificar_version",
     "viaje_ciudad_origen", "viaje_km", "viaje_horas", "viaje_coste_ruta", "viaje_extras", "viaje_detalle", "retirado_en",
-    "carroceria", "acabado", "precio_venta_fuente",
+    "carroceria", "acabado", "precio_venta_fuente", "facilidad_venta_fuente",
 ]
 
 /** Guarda la fila; si falla porque aún no se ha ejecutado el SQL de alguna columna nueva, la guarda sin ellas */
 async function saveTolerant<T extends { error: { message: string } | null }>(row: Record<string, unknown>, run: (r: Record<string, unknown>) => PromiseLike<T>): Promise<T> {
     const first = await run(row)
     if (!first.error || !NEWER_COLUMNS.some(c => first.error!.message.includes(c))) return first
+    // Primero sin solo la que falta (p. ej. facilidad_venta_fuente) y, si sigue fallando, sin ninguna de las nuevas
+    const missing = NEWER_COLUMNS.filter(c => first.error!.message.includes(c))
+    const second = await run(Object.fromEntries(Object.entries(row).filter(([k]) => !missing.includes(k))))
+    if (!second.error || !NEWER_COLUMNS.some(c => second.error!.message.includes(c))) return second
     return run(Object.fromEntries(Object.entries(row).filter(([k]) => !NEWER_COLUMNS.includes(k))))
 }
 
@@ -415,6 +419,8 @@ export function buildServer(env: Env): McpServer {
             if (viaje != null && (incoming.viaje_coste_ruta !== undefined || incoming.viaje_extras !== undefined)) incoming.transporte = viaje
             const merged = { ...(existing.data ?? {}), ...incoming } as ClaudeCarFields
             const manualEq = manualEquipment(existing.data?.equipamiento_manual, equipamiento)
+            // La facilidad que da Claude queda marcada como suya: un recálculo ya no la puede sobrescribir
+            if (incoming.facilidad_venta !== undefined) incoming.facilidad_venta_fuente = incoming.facilidad_venta == null ? null : "claude"
             const row = { ...incoming, ...computeClaudeCar(merged, settings), ...(manualEq ? { equipamiento_manual: manualEq } : {}), updated_at: new Date().toISOString() }
             const saved = await saveTolerant(row, r => existing.data
                 ? client.from(CARS_TABLE).update(r).eq("id", existing.data.id).select("*").single()
@@ -573,6 +579,7 @@ export function buildServer(env: Env): McpServer {
                 if (auto) { Object.assign(patch, auto.fields); if (auto.note) notes.push(auto.note) }
             }
             let row: Record<string, unknown> = { ...patch, updated_at: new Date().toISOString() }
+            if ("facilidad_venta" in patch) row.facilidad_venta_fuente = patch.facilidad_venta == null ? null : "claude"
             const manualEq = manualEquipment(current.data.equipamiento_manual, equipamiento)
             if (manualEq) row.equipamiento_manual = manualEq
             // Vendido / retirado: se guarda cuándo (al salir de ese estado se borra)

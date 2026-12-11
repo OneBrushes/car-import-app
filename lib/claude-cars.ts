@@ -172,6 +172,8 @@ export interface ClaudeCarFields {
     facilidad_venta?: number | null
     /** Por qué se vende fácil o difícil (demanda, color, cambio manual, precio de mercado…) */
     facilidad_venta_motivo?: string | null
+    /** De dónde viene la facilidad: claude (al guardar), manual (en la app) o recalculo. Solo un recálculo pisa a otro recálculo */
+    facilidad_venta_fuente?: "claude" | "manual" | "recalculo" | null
     notas?: string | null
     /** Precio de venta en España con comparables (lib/spain-prices) */
     carroceria?: string | null

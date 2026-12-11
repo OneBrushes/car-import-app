@@ -26,16 +26,18 @@ export type RecalcCar = ClaudeCarFields & {
   precio_venta_fuente?: SalePriceSource | null
   facilidad_venta?: number | null
   facilidad_venta_motivo?: string | null
+  /** De dónde viene la facilidad: la valoró Claude al guardar, la puso el usuario a mano o la calculó un recálculo */
+  facilidad_venta_fuente?: EaseSource | null
 }
 
+export type EaseSource = "claude" | "manual" | "recalculo"
+
 /**
- * ¿La facilidad de venta del coche la puso un recálculo? (entonces cada recálculo la vuelve a escribir y nunca se arrastra).
- * Si la valoró Claude al guardar el coche (con su motivo), se respeta.
+ * ¿Escribe el recálculo la facilidad de venta? Con datos (días publicado de Wallapop), siempre: venga de donde venga la
+ * anterior. Sin datos, solo si el coche no tenía ninguna: la que hubiera (de Claude, manual o de otro recálculo) se queda.
  */
-export function easeFromRecalc(car: Pick<RecalcCar, "facilidad_venta" | "facilidad_venta_motivo">): boolean {
-  const m = car.facilidad_venta_motivo?.trim() ?? ""
-  if (car.facilidad_venta == null && !m) return true
-  return !m || /^(Los comparables llevan|Días publicado|Sin datos suficientes)/i.test(m)
+export function recalcWritesEase(car: Pick<RecalcCar, "facilidad_venta">, nueva: number | null): boolean {
+  return nueva != null || car.facilidad_venta == null
 }
 
 export interface SalePricePlan {
@@ -84,11 +86,14 @@ export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: Impor
     fecha_recalculo: nowIso,
     updated_at: nowIso,
   }
-  // Facilidad de venta: la de ESTE recálculo (o vacía con «sin datos suficientes»), nunca la de uno anterior.
-  // La que valoró Claude al guardar el coche se respeta, salvo que ahora haya datos
-  if (easeFromRecalc(car) || res.facilidad_venta != null) {
+  // Facilidad de venta: con datos, la de ESTE recálculo (pisa a la anterior, sea de quien sea). Sin datos, se queda la que
+  // hubiera (de Claude al guardar, manual o de un recálculo anterior) y el resumen lo dice
+  if (recalcWritesEase(car, res.facilidad_venta)) {
     stats.facilidad_venta = res.facilidad_venta
     stats.facilidad_venta_motivo = res.facilidad_motivo
+    stats.facilidad_venta_fuente = res.facilidad_venta != null ? "recalculo" : null
+  } else if (res.facilidad_venta == null) {
+    stats.resumen_comparables = `${res.resumen}\nDías publicado: sin datos suficientes`
   }
 
   let carPatch: Record<string, unknown>

@@ -72,7 +72,10 @@ function SaleEaseMeter({ car, onPatch }: { car: ClaudeCar; onPatch: (changes: Pa
   const save = async (n: number) => {
     const value = n === level ? null : n
     onPatch({ facilidad_venta: value })
-    const { error } = await supabase.from("coches_claude").update({ facilidad_venta: value, updated_at: new Date().toISOString() }).eq("id", car.id)
+    // La puesta a mano queda marcada como «manual»: ningún recálculo la sobrescribe (sin el SQL de la fuente, se guarda sin ella)
+    const base = { facilidad_venta: value, updated_at: new Date().toISOString() }
+    let { error } = await supabase.from("coches_claude").update({ ...base, facilidad_venta_fuente: value == null ? null : "manual" }).eq("id", car.id)
+    if (error?.message.includes("facilidad_venta_fuente")) ({ error } = await supabase.from("coches_claude").update(base).eq("id", car.id))
     if (error) {
       onPatch({ facilidad_venta: level })
       toast.error(error.message.includes("facilidad_venta")

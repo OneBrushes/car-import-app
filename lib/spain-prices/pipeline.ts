@@ -218,7 +218,8 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
     }
     break
   }
-  if (!as24Found) avisos.push("AutoScout24: no se ha encontrado el modelo")
+  // Sin el modelo el portal no aporta nada: cuenta como portal que falta (baja la confianza), igual que un bloqueo
+  if (!as24Found && !portales_faltan.has("AutoScout24")) { avisos.push("AutoScout24: no se ha encontrado el modelo"); portales_faltan.add("AutoScout24") }
 
   // 3 bis) coches.net: solo con el botón de un coche, una página (35 anuncios, año ±2). Si bloquea, se deja fuera hoy
   if (deps.cochesNet) {
@@ -267,6 +268,7 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
         }
       }
       if (!cnFound && !avisos.some(a => a.startsWith("coches.net"))) avisos.push("coches.net: no se ha encontrado el modelo")
+      if (!cnFound) portales_faltan.add("coches.net")
     }
   }
 
@@ -316,6 +318,11 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
       comparables[i] = await classifyOne(unique[i])
     }
   }))
+  // Wallapop ha respondido pero ningún anuncio es del modelo (las búsquedas no lo han encontrado): también falta
+  if (!portales_faltan.has("Wallapop") && !comparables.some(c => c.fuente === "wallapop" && !c.otro_modelo)) {
+    avisos.push("Wallapop: ningún anuncio del modelo")
+    portales_faltan.add("Wallapop")
+  }
   if (aiFailed && deps.classifyAI) avisos.push("La IA no ha respondido: se ha clasificado solo con reglas de texto")
 
   // 5) Equipamiento de los comparables: lo que ya se leyó de su ficha (caché) y, de los usados de AutoScout24.es a los que les
