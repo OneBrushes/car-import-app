@@ -151,11 +151,26 @@ export async function saveSummary(client: SupabaseClient, row: SummaryRow, now =
     if (error) console.error("revisiones:", error.message)
 }
 
-/** Coches en estados revisables (todos: el orden y la tanda los decide nextWorkerBatch) */
+/**
+ * Columnas para elegir la tanda (nextWorkerBatch: url, estado, última comprobación y beneficio) y para la lista de mobile.de.
+ * Leer la fila entera de los ~480 coches activos en cada tanda eran ~4 MB (×30 tandas cada mañana)
+ */
+export const REVIEW_LIST_COLUMNS = "id, url, estado, anuncio_ultima_comprobacion, beneficio, precio_alemania, marca, modelo, anio"
+
+/** Coches en estados revisables, solo con las columnas para elegir la tanda (el orden y la tanda los decide nextWorkerBatch) */
 export async function reviewableCars(client: SupabaseClient): Promise<CarRow[]> {
-    const { data, error } = await client.from(CARS_TABLE).select("*").in("estado", [...REVIEWED_CAR_STATES])
+    const { data, error } = await client.from(CARS_TABLE).select(REVIEW_LIST_COLUMNS).in("estado", [...REVIEWED_CAR_STATES])
     if (error) throw new Error(error.message)
-    return (data ?? []) as CarRow[]
+    return (data ?? []) as unknown as CarRow[]
+}
+
+/** La fila entera de los coches de la tanda (la revisión recalcula coste y beneficio si cambia el precio), en el mismo orden */
+export async function fullCars(client: SupabaseClient, ids: string[]): Promise<CarRow[]> {
+    if (!ids.length) return []
+    const { data, error } = await client.from(CARS_TABLE).select("*").in("id", ids)
+    if (error) throw new Error(error.message)
+    const byId = new Map(((data ?? []) as CarRow[]).map(c => [c.id, c]))
+    return ids.map(id => byId.get(id)).filter((c): c is CarRow => !!c)
 }
 
 export type ReviewResult = AppliedReview & { diagnostico: Record<string, unknown> }
@@ -198,7 +213,8 @@ export async function runDailyBatch(client: SupabaseClient, settings: ImportCost
     const pending = nextWorkerBatch(all, Infinity, now)
     if (!pending.length) return { revisados: 0, quedan: 0, results: [] as ReviewResult[] }
     // Las pausas de 3–5 s no gastan CPU; 15 coches son ~1 min de reloj
-    const results = await reviewCars(client, pending.slice(0, RUN_BATCH), settings, { simular: false, origen: "cron", maxFetches: RUN_BATCH, env })
+    const batch = await fullCars(client, pending.slice(0, RUN_BATCH).map(c => c.id))
+    const results = await reviewCars(client, batch, settings, { simular: false, origen: "cron", maxFetches: RUN_BATCH, env })
     const quedan = pending.length - results.length
     const resumen = summarizeReviews(results)
     await saveSummary(client, {

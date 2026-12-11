@@ -7,6 +7,7 @@ import {
   AlertTriangle, ArrowRightLeft, ArrowUpDown, SlidersHorizontal, TrendingDown, Bookmark, Bot, ClipboardPaste, ChevronDown, ChevronUp, Clock, ExternalLink, History, ImageDown, Images, Loader2, MessageSquare, RefreshCw, ShieldCheck, Star, Trash2, Undo2, XCircle,
 } from "lucide-react"
 import { PhotoViewer } from "@/components/photo-viewer"
+import { applyRealtimeBatch, mergeResync, toRealtimeEvent, type RealtimeEvent } from "@/lib/claude-cars-realtime"
 import { ClaudeReviewPanel } from "@/components/claude-review-panel"
 import { ClaudeSearchPanel } from "@/components/claude-search-panel"
 import { SalePriceReview, SalePriceValue, SpainComparables, ventaApi } from "@/components/spain-comparables"
@@ -205,6 +206,13 @@ const STATE_STYLES: Record<ClaudeCarState, string> = {
 const STATE_ICONS: Partial<Record<ClaudeCarState, string>> = { retirado: "🏷️", negociacion: "💬", reservado: "🤝" }
 const stateLabel = (s: ClaudeCarState) => (STATE_ICONS[s] ? `${STATE_ICONS[s]} ${CLAUDE_CAR_STATE_LABELS[s]}` : CLAUDE_CAR_STATE_LABELS[s])
 
+/** Cada cuánto se aplican los avisos en tiempo real acumulados */
+const REALTIME_FLUSH_MS = 1500
+/** Margen para el reloj del móvil frente al del servidor al pedir «lo cambiado desde…» */
+const RESYNC_MARGIN_MS = 2 * 60_000
+/** Con la pestaña oculta más de esto, al volver se piden los cambios (la conexión puede haberse dormido) */
+const RESYNC_HIDDEN_MS = 60_000
+
 export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
   const { user } = useAuth()
   const [cars, setCars] = useState<ClaudeCar[]>([])
@@ -214,10 +222,15 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
   const [logs, setLogs] = useState<McpLog[] | null>(null)
   const [showLogs, setShowLogs] = useState(false)
 
+  // Hora (del servidor, aproximada) de la última sincronización: tras un corte se piden solo los coches cambiados desde entonces
+  const lastSync = useRef<number | null>(null)
+  const markSynced = () => { lastSync.current = Date.now() - RESYNC_MARGIN_MS }
+
   const load = useCallback(async () => {
+    markSynced()
     let res = await supabase.from("coches_claude").select("*, contactos:contactos_claude(*)").order("created_at", { ascending: false })
     if (res.error) res = await supabase.from("coches_claude").select("*").order("created_at", { ascending: false })
-    if (res.error) toast.error("No se pudieron cargar los coches de Claude: " + res.error.message)
+    if (res.error) { lastSync.current = null; toast.error("No se pudieron cargar los coches de Claude: " + res.error.message) }
     else setCars(((res.data as ClaudeCar[]) ?? []).map(car => {
       const contactos = sortContacts(car.contactos as ClaudeContact[] | undefined)
       return { ...car, contactos, ultimo_contacto: contactos.at(-1)?.fecha ?? null }
@@ -225,25 +238,83 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
     setLoading(false)
   }, [])
 
+  /** Tras un corte (o al volver a la pestaña): solo lo cambiado desde la última sincronización, en una sola tanda */
+  const resyncing = useRef(false)
+  const resync = useCallback(async () => {
+    if (lastSync.current == null) return load()
+    if (resyncing.current) return
+    resyncing.current = true
+    const since = new Date(lastSync.current).toISOString()
+    markSynced()
+    try {
+      const [changed, ids, contactos] = await Promise.all([
+        supabase.from("coches_claude").select("*, contactos:contactos_claude(*)").gte("updated_at", since),
+        // Solo los ids (unos 40 KB): para quitar los coches borrados durante el corte
+        supabase.from("coches_claude").select("id"),
+        supabase.from("contactos_claude").select("*").gte("created_at", since),
+      ])
+      if (changed.error || ids.error) { lastSync.current = null; return load() }
+      setCars(prev => mergeResync(prev, (changed.data ?? []) as ClaudeCar[], (ids.data ?? []).map(r => r.id as string), (contactos.data ?? []) as ClaudeContact[]))
+    } finally {
+      resyncing.current = false
+    }
+  }, [load])
+
   const loadLogs = useCallback(async () => {
     const { data } = await supabase.from("mcp_logs").select("*").order("created_at", { ascending: false }).limit(40)
     setLogs((data as McpLog[]) ?? [])
   }, [])
+  const showLogsRef = useRef(showLogs)
+  showLogsRef.current = showLogs
+
+  // Avisos en tiempo real: se juntan y se aplican de golpe cada 1,5 s (con 150 cambios seguidos la app no se queda pillada)
+  const queue = useRef<RealtimeEvent[]>([])
+  const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const flush = useCallback(() => {
+    flushTimer.current = null
+    const events = queue.current
+    queue.current = []
+    if (!events.length) return
+    setCars(prev => applyRealtimeBatch(prev, events))
+    if (showLogsRef.current && events.some(e => e.table === "coches_claude")) loadLogs()
+  }, [loadLogs])
+  const enqueue = useCallback((ev: RealtimeEvent | null) => {
+    if (!ev) return
+    queue.current.push(ev)
+    flushTimer.current ??= setTimeout(flush, REALTIME_FLUSH_MS)
+  }, [flush])
 
   useEffect(() => {
     if (!isActive || !user) return
-    load()
-    // Los coches aparecen solos mientras Claude los va guardando
+    // La primera vez, todos; al volver a la pestaña, solo lo cambiado mientras no se veía
+    if (lastSync.current == null) load()
+    else resync()
+    // Los coches aparecen solos mientras Claude los va guardando: se cambia solo la fila del aviso, sin volver a descargar todo
+    let cortado = false
     const channel = supabase
       .channel("coches_claude_changes")
-      .on("postgres_changes", { event: "*", schema: "public", table: "coches_claude" }, () => {
-        load()
-        if (showLogs) loadLogs()
+      .on("postgres_changes", { event: "*", schema: "public", table: "coches_claude" }, p => enqueue(toRealtimeEvent("coches_claude", p)))
+      .on("postgres_changes", { event: "*", schema: "public", table: "contactos_claude" }, p => enqueue(toRealtimeEvent("contactos_claude", p)))
+      .subscribe(status => {
+        if (status === "SUBSCRIBED") {
+          // Ha vuelto la conexión (p. ej. el móvil estaba bloqueado): una sola recarga de lo cambiado
+          if (cortado) { cortado = false; resync() }
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT" || status === "CLOSED") cortado = true
       })
-      .on("postgres_changes", { event: "*", schema: "public", table: "contactos_claude" }, () => load())
-      .subscribe()
-    return () => { channel.unsubscribe() }
-  }, [isActive, user, load, loadLogs, showLogs])
+    // Con la pantalla apagada el navegador puede dormir la conexión sin avisar: al volver tras un rato, lo cambiado
+    let hiddenAt: number | null = null
+    const onVisibility = () => {
+      if (document.hidden) { hiddenAt = Date.now(); return }
+      if (hiddenAt != null && Date.now() - hiddenAt > RESYNC_HIDDEN_MS) resync()
+      hiddenAt = null
+    }
+    document.addEventListener("visibilitychange", onVisibility)
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility)
+      channel.unsubscribe()
+      if (flushTimer.current) { clearTimeout(flushTimer.current); flush() }
+    }
+  }, [isActive, user, load, resync, enqueue, flush])
 
   useEffect(() => { if (showLogs) loadLogs() }, [showLogs, loadLogs])
 
