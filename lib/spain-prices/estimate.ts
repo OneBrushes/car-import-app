@@ -114,8 +114,10 @@ export interface EstimateResult {
    */
   nivel: 1 | 2 | 3 | 4
   facilidad_venta: number | null
-  /** Por qué esa facilidad (o «sin datos suficientes» si no hay) */
+  /** Por qué esa facilidad */
   facilidad_motivo: string
+  /** La facilidad sale de pocos datos (menos de 3 anuncios de Wallapop con fecha): no pisa la de Claude ni la manual */
+  facilidad_estimada?: boolean
   resumen: string
   decisiones: Map<string, Decision>
   equipamiento: EquipmentSummary | null
@@ -164,22 +166,35 @@ export function facilidadPorDias(dias: number | null): number | null {
   return dias <= 15 ? 1 : dias <= 30 ? 2 : dias <= 60 ? 3 : dias <= 120 ? 4 : 5
 }
 
-/** Con menos anuncios con fecha fiable no se da facilidad de venta */
+/** Con menos anuncios con fecha fiable la facilidad es solo una estimación */
 export const MIN_FECHAS_FACILIDAD = 3
 /** Con menos anuncios con fecha fiable, nunca «fácil» (1): como mucho 2 */
 export const MIN_FECHAS_FACIL = 5
+/** Sin fechas: con al menos tantos coches parecidos a la venta hay mercado (3, normal); con menos, mercado pequeño (4) */
+export const MIN_PARECIDOS_MERCADO = 3
 
 /**
- * Facilidad de venta con los días publicados de los anuncios con fecha fiable (Wallapop). Sin bastantes: null y el motivo
- * «sin datos suficientes» (nunca se arrastra la de un recálculo anterior).
+ * Facilidad de venta con los días publicados de los anuncios con fecha fiable (Wallapop).
+ * - 3 o más con fecha: la mediana de días (fiable).
+ * - 1 o 2 con fecha: estimada con su mediana, pero nunca 1 ni 5 (entre 2 y 4).
+ * - Ninguno: estimada por cuántos coches parecidos hay a la venta en España (3 si hay mercado, 4 si casi no hay).
+ * Las estimadas llevan estimada = true: no pisan una facilidad de Claude o puesta a mano (lib/spain-prices/apply.ts).
  */
-export function facilidadVenta(dias: number | null, n: number): { facilidad: number | null; motivo: string } {
-  if (dias == null || n < MIN_FECHAS_FACILIDAD) {
-    return { facilidad: null, motivo: `Sin datos suficientes: ${n} anuncio(s) de Wallapop con fecha (hacen falta ${MIN_FECHAS_FACILIDAD})` }
+export function facilidadVenta(dias: number | null, n: number, parecidos = 0): { facilidad: number; motivo: string; estimada: boolean } {
+  if (dias != null && n >= MIN_FECHAS_FACILIDAD) {
+    let f = facilidadPorDias(dias)!
+    if (f === 1 && n < MIN_FECHAS_FACIL) f = 2
+    return { facilidad: f, estimada: false, motivo: `Días publicado (mediana): ${dias} días en ${n} anuncios activos de Wallapop parecidos` }
   }
-  let f = facilidadPorDias(dias)!
-  if (f === 1 && n < MIN_FECHAS_FACIL) f = 2
-  return { facilidad: f, motivo: `Días publicado (mediana): ${dias} días en ${n} anuncios activos de Wallapop parecidos` }
+  if (dias != null && n > 0) {
+    const f = Math.min(4, Math.max(2, facilidadPorDias(dias)!))
+    return { facilidad: f, estimada: true, motivo: `Estimada con pocos datos: ${dias} días publicado (mediana) en ${n} anuncio(s) de Wallapop parecidos (con ${MIN_FECHAS_FACILIDAD} o más sería fiable)` }
+  }
+  const hay = parecidos >= MIN_PARECIDOS_MERCADO
+  return {
+    facilidad: hay ? 3 : 4, estimada: true,
+    motivo: `Estimada con pocos datos: sin fechas de Wallapop; ${parecidos} anuncio(s) parecido(s) a la venta en España (${hay ? "hay mercado" : "mercado pequeño"})`,
+  }
 }
 
 function sameBody(t: Target, c: Comparable) {
@@ -322,6 +337,8 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   const conFecha = clean.filter(c => c.fecha_fiable && c.dias_publicado != null && !pass(c, 2, 50000, "any", 10, highPct))
   const dias_mediana = weightedPercentile(conFecha.map(c => ({ v: c.dias_publicado!, w: 1 })), 0.5)
   const dias_n = conFecha.length
+  // Sin bastantes fechas, la facilidad se estima por cuántos coches parecidos hay a la venta (todos los portales, sin duplicados)
+  const parecidos = clean.filter(c => !pass(c, 2, 50000, "any", 10, highPct)).length
 
   // 4) Precio: entre el p25 y la mediana, ajustado por los km del coche con la recta, y menos la negociación
   const priceWith = (w: (c: Comparable) => number) => {
@@ -409,7 +426,7 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
     precio, precio_pedido: pedido != null ? Math.round(pedido) : null, confianza, n: chosen.length,
     p25: p25 != null ? Math.round(p25) : null, mediana: mediana != null ? Math.round(mediana) : null, p75: p75 != null ? Math.round(p75) : null,
     dias_mediana: dias_mediana != null ? Math.round(dias_mediana) : null, dias_n, km_ampliado, euros_km: slope, nivel,
-    ...(() => { const f = facilidadVenta(dias_mediana != null ? Math.round(dias_mediana) : null, dias_n); return { facilidad_venta: f.facilidad, facilidad_motivo: f.motivo } })(),
+    ...(() => { const f = facilidadVenta(dias_mediana != null ? Math.round(dias_mediana) : null, dias_n, parecidos); return { facilidad_venta: f.facilidad, facilidad_motivo: f.motivo, facilidad_estimada: f.estimada } })(),
     resumen: resumenFinal, decisiones: decisions, equipamiento,
   }
 }

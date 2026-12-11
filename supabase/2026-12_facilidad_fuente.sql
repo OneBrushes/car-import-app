@@ -21,7 +21,7 @@ alter table public.coches_claude add column if not exists facilidad_venta_fuente
 update public.coches_claude
 set facilidad_venta_fuente = case
   when coalesce(btrim(facilidad_venta_motivo), '') = ''
-    or facilidad_venta_motivo ~* '^(Los comparables llevan|Días publicado|Sin datos suficientes)' then 'recalculo'
+    or facilidad_venta_motivo ~* '^(Los comparables llevan|Días publicado|Sin datos suficientes|Estimada con pocos datos)' then 'recalculo'
   else 'claude'
 end
 where facilidad_venta is not null and facilidad_venta_fuente is null;

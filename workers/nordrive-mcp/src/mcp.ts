@@ -261,14 +261,22 @@ const NEWER_COLUMNS = [
     "carroceria", "acabado", "precio_venta_fuente", "facilidad_venta_fuente",
 ]
 
+/**
+ * ¿Nombra el error de Supabase esta columna? Con el nombre entero: «facilidad_venta_fuente» no cuenta como «facilidad_venta»
+ * (si no, al faltar la fuente se quitaba también la facilidad y Claude no podía ponerla)
+ */
+export function errorNamesColumn(message: string, col: string): boolean {
+    return new RegExp(`(^|[^A-Za-z0-9_])${col}($|[^A-Za-z0-9_])`).test(message)
+}
+
 /** Guarda la fila; si falla porque aún no se ha ejecutado el SQL de alguna columna nueva, la guarda sin ellas */
 async function saveTolerant<T extends { error: { message: string } | null }>(row: Record<string, unknown>, run: (r: Record<string, unknown>) => PromiseLike<T>): Promise<T> {
     const first = await run(row)
-    if (!first.error || !NEWER_COLUMNS.some(c => first.error!.message.includes(c))) return first
+    if (!first.error || !NEWER_COLUMNS.some(c => errorNamesColumn(first.error!.message, c))) return first
     // Primero sin solo la que falta (p. ej. facilidad_venta_fuente) y, si sigue fallando, sin ninguna de las nuevas
-    const missing = NEWER_COLUMNS.filter(c => first.error!.message.includes(c))
+    const missing = NEWER_COLUMNS.filter(c => errorNamesColumn(first.error!.message, c))
     const second = await run(Object.fromEntries(Object.entries(row).filter(([k]) => !missing.includes(k))))
-    if (!second.error || !NEWER_COLUMNS.some(c => second.error!.message.includes(c))) return second
+    if (!second.error || !NEWER_COLUMNS.some(c => errorNamesColumn(second.error!.message, c))) return second
     return run(Object.fromEntries(Object.entries(row).filter(([k]) => !NEWER_COLUMNS.includes(k))))
 }
 
@@ -419,7 +427,7 @@ export function buildServer(env: Env): McpServer {
             if (viaje != null && (incoming.viaje_coste_ruta !== undefined || incoming.viaje_extras !== undefined)) incoming.transporte = viaje
             const merged = { ...(existing.data ?? {}), ...incoming } as ClaudeCarFields
             const manualEq = manualEquipment(existing.data?.equipamiento_manual, equipamiento)
-            // La facilidad que da Claude queda marcada como suya: un recálculo ya no la puede sobrescribir
+            // La facilidad que da Claude queda marcada como suya: un recálculo solo la cambia con datos fiables (no con una estimada)
             if (incoming.facilidad_venta !== undefined) incoming.facilidad_venta_fuente = incoming.facilidad_venta == null ? null : "claude"
             const row = { ...incoming, ...computeClaudeCar(merged, settings), ...(manualEq ? { equipamiento_manual: manualEq } : {}), updated_at: new Date().toISOString() }
             const saved = await saveTolerant(row, r => existing.data

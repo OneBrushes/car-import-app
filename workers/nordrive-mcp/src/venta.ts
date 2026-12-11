@@ -279,7 +279,7 @@ export async function recalcCar(
   let patch = { ...plan.carPatch }
   let upd = await client.from(CARS_TABLE).update(patch).eq("id", car.id)
   for (let i = 0; i < OPCIONALES.length && upd.error; i++) {
-    const falta = OPCIONALES.filter(c => c in patch && upd.error!.message.includes(c))
+    const falta = OPCIONALES.filter(c => c in patch && new RegExp(`(^|[^A-Za-z0-9_])${c}($|[^A-Za-z0-9_])`).test(upd.error!.message))
     if (!falta.length) break
     console.warn(`Falta ejecutar el SQL de ${falta.join(", ")}: se guarda sin esas columnas`)
     patch = Object.fromEntries(Object.entries(patch).filter(([k]) => !falta.includes(k)))

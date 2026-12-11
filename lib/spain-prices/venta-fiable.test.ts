@@ -149,13 +149,25 @@ describe("días publicado y facilidad de venta", () => {
     expect(r.dias_n).toBe(3)
   })
 
-  it("sin bastantes fechas fiables: sin facilidad y «sin datos suficientes»", () => {
-    expect(facilidadVenta(null, 0)).toMatchObject({ facilidad: null, motivo: expect.stringMatching(/^Sin datos suficientes/) })
-    expect(facilidadVenta(4, 2).facilidad).toBeNull()
+  it("con pocos datos también da una facilidad, estimada", () => {
+    // 1 o 2 anuncios con fecha: su mediana, pero entre 2 y 4
+    expect(facilidadVenta(4, 2)).toMatchObject({ facilidad: 2, estimada: true, motivo: expect.stringMatching(/^Estimada con pocos datos: 4 días/) })
+    expect(facilidadVenta(200, 1)).toMatchObject({ facilidad: 4, estimada: true })
+    expect(facilidadVenta(40, 2)).toMatchObject({ facilidad: 3, estimada: true })
+    // Ninguno con fecha: por cuántos parecidos hay a la venta
+    expect(facilidadVenta(null, 0, 12)).toMatchObject({ facilidad: 3, estimada: true, motivo: expect.stringContaining("12 anuncio(s) parecido(s) a la venta en España (hay mercado)") })
+    expect(facilidadVenta(null, 0, 1)).toMatchObject({ facilidad: 4, estimada: true, motivo: expect.stringContaining("mercado pequeño") })
+    expect(facilidadVenta(null, 0)).toMatchObject({ facilidad: 4, estimada: true })
+  })
+
+  it("estimate da siempre facilidad aunque no haya fechas (sin fecha fiable = estimada)", () => {
+    const r = estimate(target, [comp({ precio: 16000 }), comp({ precio: 16500 }), comp({ precio: 17000 })].map(c => ({ ...c, fecha_fiable: false, dias_publicado: null })))
+    expect(r.facilidad_venta).not.toBeNull()
+    expect(r.facilidad_estimada).toBe(true)
   })
 
   it("nunca «fácil» (1) con menos de 5 anuncios con fecha fiable", () => {
-    expect(facilidadVenta(4, 4).facilidad).toBe(2)
+    expect(facilidadVenta(4, 4)).toMatchObject({ facilidad: 2, estimada: false })
     expect(facilidadVenta(4, 5).facilidad).toBe(1)
     expect(facilidadVenta(90, 6)).toMatchObject({ facilidad: 4, motivo: "Días publicado (mediana): 90 días en 6 anuncios activos de Wallapop parecidos" })
   })
@@ -187,7 +199,7 @@ describe("facilidad de venta en el recálculo", () => {
     const plan = planSalePrice(car, pipeline(), DEFAULT_IMPORT_COST_SETTINGS, "boton")
     expect(plan.carPatch.facilidad_venta).toBeUndefined()
     expect(plan.carPatch.facilidad_venta_motivo).toBeUndefined()
-    expect(plan.carPatch.resumen_comparables).toBe("5 comparables\nDías publicado: sin datos suficientes")
+    expect(plan.carPatch.resumen_comparables).toBe("5 comparables\nDías publicado: pocos datos (0 anuncio(s) de Wallapop con fecha); se queda la facilidad anterior")
     expect(plan.carPatch).toMatchObject({ dias_publicado_mediana: null, dias_publicado_n: 0 })
   })
 
@@ -196,7 +208,29 @@ describe("facilidad de venta en el recálculo", () => {
     const plan = planSalePrice(claude, pipeline(), DEFAULT_IMPORT_COST_SETTINGS, "boton")
     expect(plan.carPatch.facilidad_venta).toBeUndefined()
     expect(plan.carPatch.facilidad_venta_fuente).toBeUndefined()
-    expect(plan.carPatch.resumen_comparables).toContain("Días publicado: sin datos suficientes")
+    expect(plan.carPatch.resumen_comparables).toContain("se queda la facilidad anterior")
+  })
+
+  const estimada = { dias_mediana: 200, dias_n: 1, facilidad_venta: 4, facilidad_estimada: true, facilidad_motivo: "Estimada con pocos datos: 200 días publicado (mediana) en 1 anuncio(s) de Wallapop parecidos (con 3 o más sería fiable)" }
+
+  it("pocos datos: la estimada no pisa la de Claude ni la manual (con o sin columna de fuente)", () => {
+    const casos = [
+      { facilidad_venta_fuente: "claude" as const, facilidad_venta_motivo: "Modelo muy buscado" },
+      { facilidad_venta_fuente: "manual" as const, facilidad_venta_motivo: "Los comparables llevan 4 días" },
+      { facilidad_venta_motivo: "A35 con techo panorámico pero 142.000 km" }, // sin el SQL de la fuente: se mira el motivo
+    ]
+    for (const c of casos) {
+      const plan = planSalePrice({ ...car, facilidad_venta: 2, ...c }, pipeline(estimada), DEFAULT_IMPORT_COST_SETTINGS, "boton")
+      expect(plan.carPatch.facilidad_venta).toBeUndefined()
+      expect(plan.carPatch.resumen_comparables).toContain("pocos datos (1 anuncio(s) de Wallapop con fecha); se queda la facilidad anterior")
+    }
+  })
+
+  it("pocos datos: la estimada sustituye a la de otro recálculo y rellena la que falta", () => {
+    for (const c of [{ facilidad_venta: 1 }, { facilidad_venta: 1, facilidad_venta_fuente: "recalculo" as const }, { facilidad_venta: null, facilidad_venta_motivo: "Modelo muy buscado" }]) {
+      const plan = planSalePrice({ ...car, ...c }, pipeline(estimada), DEFAULT_IMPORT_COST_SETTINGS, "boton")
+      expect(plan.carPatch).toMatchObject({ facilidad_venta: 4, facilidad_venta_fuente: "recalculo", facilidad_venta_motivo: expect.stringMatching(/^Estimada con pocos datos/) })
+    }
   })
 
   it("sin datos y sin facilidad anterior: vacía con «sin datos suficientes»", () => {

@@ -32,12 +32,28 @@ export type RecalcCar = ClaudeCarFields & {
 
 export type EaseSource = "claude" | "manual" | "recalculo"
 
+/** Motivos que escribe el recálculo (para saber de dónde viene una facilidad si aún no existe facilidad_venta_fuente) */
+const RECALC_EASE_MOTIVO = /^(Los comparables llevan|Días publicado|Sin datos suficientes|Estimada con pocos datos)/
+
+/** ¿La facilidad que tiene el coche la puso un recálculo (y no Claude ni el usuario)? */
+export function easeFromRecalc(car: Pick<RecalcCar, "facilidad_venta_motivo" | "facilidad_venta_fuente">): boolean {
+  if (car.facilidad_venta_fuente) return car.facilidad_venta_fuente === "recalculo"
+  return RECALC_EASE_MOTIVO.test(car.facilidad_venta_motivo?.trim() ?? "")
+}
+
 /**
- * ¿Escribe el recálculo la facilidad de venta? Con datos (días publicado de Wallapop), siempre: venga de donde venga la
- * anterior. Sin datos, solo si el coche no tenía ninguna: la que hubiera (de Claude, manual o de otro recálculo) se queda.
+ * ¿Escribe el recálculo la facilidad de venta?
+ * - Con datos fiables (3+ anuncios de Wallapop con fecha): siempre, venga de donde venga la anterior.
+ * - Estimada con pocos datos: si el coche no tenía ninguna o la anterior era de otro recálculo; la de Claude o la manual se queda.
+ * - Sin ninguna (no debería pasar): solo si el coche no tenía.
  */
-export function recalcWritesEase(car: Pick<RecalcCar, "facilidad_venta">, nueva: number | null): boolean {
-  return nueva != null || car.facilidad_venta == null
+export function recalcWritesEase(
+  car: Pick<RecalcCar, "facilidad_venta" | "facilidad_venta_motivo" | "facilidad_venta_fuente">,
+  nueva: number | null, estimada = false,
+): boolean {
+  if (car.facilidad_venta == null) return true
+  if (nueva == null) return false
+  return !estimada || easeFromRecalc(car)
 }
 
 export interface SalePricePlan {
@@ -86,14 +102,14 @@ export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: Impor
     fecha_recalculo: nowIso,
     updated_at: nowIso,
   }
-  // Facilidad de venta: con datos, la de ESTE recálculo (pisa a la anterior, sea de quien sea). Sin datos, se queda la que
-  // hubiera (de Claude al guardar, manual o de un recálculo anterior) y el resumen lo dice
-  if (recalcWritesEase(car, res.facilidad_venta)) {
+  // Facilidad de venta: con datos fiables, la de ESTE recálculo (pisa a la anterior, sea de quien sea). Con pocos datos, una
+  // estimada, salvo que haya una de Claude o manual: esa se queda y el resumen lo dice
+  if (recalcWritesEase(car, res.facilidad_venta, res.facilidad_estimada)) {
     stats.facilidad_venta = res.facilidad_venta
     stats.facilidad_venta_motivo = res.facilidad_motivo
     stats.facilidad_venta_fuente = res.facilidad_venta != null ? "recalculo" : null
-  } else if (res.facilidad_venta == null) {
-    stats.resumen_comparables = `${res.resumen}\nDías publicado: sin datos suficientes`
+  } else {
+    stats.resumen_comparables = `${res.resumen}\nDías publicado: pocos datos (${res.dias_n} anuncio(s) de Wallapop con fecha); se queda la facilidad anterior`
   }
 
   let carPatch: Record<string, unknown>
