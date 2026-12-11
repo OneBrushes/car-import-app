@@ -83,8 +83,11 @@ export interface EstimateOptions {
   sinIA?: boolean
   /** Ajustes del equipamiento (factor 0,6, límite 8 %…) */
   equipo?: EquipmentOptions
+  /** Dónde busca en Wallapop: toda España (por defecto) o solo Cataluña */
+  wallapopAmbito?: WallapopAmbito
 }
-export const DEFAULT_OPTIONS: EstimateOptions = { negociacion: 0.05, diasViejo: 60, pesoViejo: 0.5, equipo: DEFAULT_EQUIPMENT_OPTIONS }
+export type WallapopAmbito = "espana" | "cataluna"
+export const DEFAULT_OPTIONS: EstimateOptions = { negociacion: 0.05, diasViejo: 60, pesoViejo: 0.5, equipo: DEFAULT_EQUIPMENT_OPTIONS, wallapopAmbito: "espana" }
 
 export type Confidence = "alta" | "media" | "baja"
 
@@ -118,6 +121,10 @@ export interface EstimateResult {
   facilidad_motivo: string
   /** La facilidad sale de pocos datos (menos de 3 anuncios de Wallapop con fecha): no pisa la de Claude ni la manual */
   facilidad_estimada?: boolean
+  /** Particulares y profesionales por separado, y de quién sale el precio */
+  vendedores?: SellerSummary
+  /** Cuántos anuncios se han quitado por duplicados y por cada motivo de exclusión (para el resumen) */
+  descartes?: { duplicados: number; excluidos: Record<string, number> }
   resumen: string
   decisiones: Map<string, Decision>
   equipamiento: EquipmentSummary | null
@@ -221,13 +228,76 @@ export function kmTolerance(targetKm: number | null | undefined, levelKm: number
   return targetKm != null && targetKm > HIGH_KM ? Math.round(targetKm * highPct) : levelKm
 }
 
+/**
+ * Motivo de descarte agrupado para el resumen: «otro año (2015)» → «otro año»; «distorsiona el precio: volante a la derecha / …
+ * («rhd»)» → «volante a la derecha»; «profesional: con 5 particulares…» → «profesional»
+ */
+export function motivoCategoria(motivo: string | null | undefined): string {
+  let m = (motivo ?? "no pasa los filtros").replace(/^distorsiona el precio: /, "")
+  m = m.split(/ \(|:| \/ /)[0].trim()
+  return m || "no pasa los filtros"
+}
+
+/** Con al menos tantos particulares, el precio sale solo de ellos (vendemos como particular) */
+export const MIN_PARTICULARES = 4
+
+export interface SellerStats { n: number; p25: number | null; mediana: number | null }
+/** Precio por tipo de vendedor: de quién sale el precio y las estadísticas de cada grupo (para comparar) */
+export interface SellerSummary {
+  base: "particulares" | "todos"
+  particulares: SellerStats | null
+  profesionales: SellerStats | null
+  /** Comparables cuyo vendedor no se sabe (no cuentan en ningún grupo) */
+  sin_saber: number
+}
+
+/** Por debajo de esto un anuncio es de relleno (cuota, entrada, «consultar») o no es un coche para comparar */
+export const MIN_PRECIO_COMPARABLE = 3000
+/** Duplicados: km ±1.000 (mismo portal y entre portales) y precio ±5 % entre portales */
+export const DUP_KM = 1000
+export const DUP_PRECIO_PCT = 0.05
+
+export const SOURCE_LABEL: Record<SpainListing["fuente"], string> = { wallapop: "Wallapop", autoscout24: "AutoScout24", cochesnet: "coches.net" }
+
+const normTitle = (s: string) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, " ").trim()
+
+/**
+ * ¿Son el mismo coche? Mismo portal (las cadenas lo publican en cada sucursal con otro id): mismo precio y año, km ±1.000.
+ * Entre portales: mismo año, km ±1.000 y precio ±5 %. Sin km solo se junta lo idéntico del mismo portal (precio y título).
+ */
+export function sameCar(a: SpainListing, b: SpainListing): boolean {
+  if (a.anio !== b.anio) return false
+  if (a.km == null || b.km == null) {
+    return a.km == null && b.km == null && a.fuente === b.fuente && a.precio === b.precio && normTitle(a.titulo) === normTitle(b.titulo)
+  }
+  if (Math.abs(a.km - b.km) > DUP_KM) return false
+  if (a.fuente === b.fuente) return a.precio === b.precio
+  return Math.abs(a.precio - b.precio) <= Math.max(a.precio, b.precio) * DUP_PRECIO_PCT
+}
+
+/**
+ * Duplicados: de cada grupo de anuncios del mismo coche se queda el más reciente (menos días publicado; sin fecha, detrás).
+ * Devuelve cada duplicado con el anuncio que se queda.
+ */
+export function dedupe<T extends SpainListing>(list: T[]): Map<T, T> {
+  const age = (c: T) => c.dias_publicado ?? Number.POSITIVE_INFINITY
+  const ordered = list.map((c, i) => ({ c, i })).sort((x, y) => age(x.c) - age(y.c) || x.i - y.i).map(x => x.c)
+  const kept: T[] = []
+  const dups = new Map<T, T>()
+  for (const c of ordered) {
+    const orig = kept.find(k => sameCar(k, c))
+    if (orig) dups.set(c, orig)
+    else kept.push(c)
+  }
+  return dups
+}
+
 export function estimate(target: Target, comparables: Comparable[], opts: EstimateOptions = DEFAULT_OPTIONS): EstimateResult {
   const decisions = new Map<string, Decision>()
   const reject = (c: Comparable, motivo: string) => decisions.set(key(c), { usado: false, motivo, peso: 0 })
 
-  // 1) Descartes fijos: accidentados / piezas / averiados, renting y duplicados
-  const seen = new Set<string>()
-  const clean: Comparable[] = []
+  // 1) Descartes fijos: accidentados / piezas / averiados, renting, precio de relleno y, al final, duplicados
+  const candidatos: Comparable[] = []
   for (const c of comparables) {
     if (c.otro_modelo) { reject(c, "otro modelo"); continue }
     if (target.combustible && c.combustible && c.combustible !== target.combustible) { reject(c, `otro combustible (${c.combustible})`); continue }
@@ -235,12 +305,16 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
     if (target.cambio && c.cambio && c.cambio !== target.cambio) { reject(c, `otro cambio (${c.cambio})`); continue }
     if (c.distorsion) { reject(c, `distorsiona el precio: ${c.distorsion}`); continue }
     if (c.accidentado) { reject(c, "accidentado / piezas / averiado"); continue }
-    if (c.renting || c.precio < 1500) { reject(c, "renting o precio por cuota"); continue }
-    const dup = `${c.precio}|${c.anio}|${c.km == null ? "?" : Math.round(c.km / 500)}`
-    if (seen.has(dup)) { reject(c, "duplicado (mismo precio, año y km)"); continue }
-    seen.add(dup)
-    clean.push(c)
+    if (c.renting) { reject(c, "renting o precio por cuota"); continue }
+    if (c.precio < MIN_PRECIO_COMPARABLE) { reject(c, `precio de relleno (menos de ${eur(MIN_PRECIO_COMPARABLE)})`); continue }
+    candidatos.push(c)
   }
+  // Duplicados: de cada coche se queda el anuncio más reciente; los demás se descartan diciendo con cuál coinciden
+  const duplicados = dedupe(candidatos)
+  for (const [c, orig] of duplicados) {
+    reject(c, `duplicado de ${SOURCE_LABEL[orig.fuente]} ${eur(orig.precio)}${orig.km != null ? `, ${orig.km.toLocaleString("es-ES")} km` : ""} (${orig.url})`)
+  }
+  const clean = candidatos.filter(c => !duplicados.has(c))
 
   // 2) Filtros como con como, ampliando si hacen falta más
   // Potencia: ±5 CV en los niveles estrictos (un cambio de pocos CV suele ser otra generación, p. ej. C 220 d de 194 a 200 CV)
@@ -317,9 +391,18 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
     const wide = pickLevels(HIGH_KM_TOLERANCE_WIDE, MIN_ANTES_DE_AMPLIAR)
     if (wide.chosen.length > picked.chosen.length) { picked = wide; km_ampliado = true }
   }
-  const { chosen, nivel, eqNivel, reasons, excluidos } = picked
+  const { chosen: elegidos, nivel, eqNivel, reasons, excluidos } = picked
   const highPct = km_ampliado ? HIGH_KM_TOLERANCE_WIDE : HIGH_KM_TOLERANCE
-  for (const c of clean) if (!chosen.includes(c)) reject(c, reasons.get(key(c)) ?? "no pasa los filtros")
+  for (const c of clean) if (!elegidos.includes(c)) reject(c, reasons.get(key(c)) ?? "no pasa los filtros")
+
+  // Vendemos como particular: con bastantes particulares, el precio sale solo de ellos (los profesionales quedan para comparar)
+  const particulares = elegidos.filter(c => c.profesional === false)
+  const profesionales = elegidos.filter(c => c.profesional === true)
+  const usaParticulares = particulares.length >= MIN_PARTICULARES
+  const chosen = usaParticulares ? particulares : elegidos
+  for (const c of elegidos) {
+    if (!chosen.includes(c)) reject(c, `${c.profesional ? "profesional" : "vendedor sin identificar"}: con ${particulares.length} particulares el precio sale solo de ellos`)
+  }
 
   // 3) Pesos: los anuncios que llevan mucho tiempo publicados suelen estar caros; los de equipamiento casi desconocido, también menos
   const lessKnown = (c: Comparable) => !!equipo && eqNivel !== "A" && mostlyUnknown(equipo.precios, c.equipamiento, eqOpts.umbralCaro)
@@ -331,6 +414,19 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
     decisions.set(key(c), { usado: true, motivo: null, peso: weight(c), ...(equipo ? { ajuste: a.total, ajustes: a.porExtra, mismo_equipamiento: same(c) } : {}) })
   }
   for (const c of excluidos) { const d = decisions.get(key(c)); if (d) decisions.set(key(c), { ...d, ajuste: adjOf(c).total, ajustes: adjOf(c).porExtra }) }
+
+  // p25 y mediana de particulares y de profesionales por separado (con los mismos pesos y ajustes que el precio)
+  const grupo = (list: Comparable[]): SellerStats | null => {
+    if (!list.length) return null
+    const vals = list.map(c => ({ v: price(c), w: weight(c) }))
+    const r = (v: number | null) => (v != null ? Math.round(v) : null)
+    return { n: list.length, p25: r(weightedPercentile(vals, 0.25)), mediana: r(weightedPercentile(vals, 0.5)) }
+  }
+  const vendedores: SellerSummary = {
+    base: usaParticulares ? "particulares" : "todos",
+    particulares: grupo(particulares), profesionales: grupo(profesionales),
+    sin_saber: elegidos.length - particulares.length - profesionales.length,
+  }
 
   // Días publicado: solo anuncios con fecha fiable (Wallapop), de los parecidos al coche (los que pasan el nivel más amplio
   // de año, km y potencia), no solo los elegidos para el precio: así hay más datos
@@ -408,8 +504,27 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   }
 
   const porFuente = (f: string) => chosen.filter(c => c.fuente === f).length
-  const fuentes = ([["wallapop", "Wallapop"], ["autoscout24", "AutoScout24"], ["cochesnet", "coches.net"]] as const)
+  const fuentes = ([["cochesnet", "coches.net"], ["wallapop", "Wallapop"], ["autoscout24", "AutoScout24"]] as const)
     .map(([f, name]) => porFuente(f) && `${name} ${porFuente(f)}`).filter(Boolean).join(", ")
+  // Descartes: duplicados y, de los demás, cuántos por cada motivo
+  const descartes = { duplicados: 0, excluidos: {} as Record<string, number> }
+  for (const c of comparables) {
+    const d = decisions.get(key(c))
+    if (!d || d.usado) continue
+    if (d.motivo?.startsWith("duplicado")) { descartes.duplicados++; continue }
+    const cat = motivoCategoria(d.motivo)
+    descartes.excluidos[cat] = (descartes.excluidos[cat] ?? 0) + 1
+  }
+  const nExcluidos = Object.values(descartes.excluidos).reduce((a, b) => a + b, 0)
+  const quitados = [descartes.duplicados ? `${descartes.duplicados} duplicado${descartes.duplicados === 1 ? "" : "s"} quitado${descartes.duplicados === 1 ? "" : "s"}` : "",
+    nExcluidos ? `${nExcluidos} excluido${nExcluidos === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ")
+  const porQue = Object.entries(descartes.excluidos).sort((a, b) => b[1] - a[1]).map(([m, n]) => `${m} ${n}`).join(", ")
+  const coincidencia = nivel <= 2 ? "coincidencia A (estricta)" : "coincidencia B (ampliada)"
+  const diasTxt = dias_mediana != null ? ` · días publicado (mediana) ${Math.round(dias_mediana)} (${dias_n} de Wallapop)` : ""
+  const st = (g: SellerStats | null) => (g ? `${g.n} (p25 ${eur(g.p25)}, mediana ${eur(g.mediana)})` : "0")
+  const vendedorTxt = chosen.length
+    ? `Vendedor: ${vendedores.base === "particulares" ? `el precio sale de los ${particulares.length} particulares` : `el precio sale de todos (hacen falta ${MIN_PARTICULARES} particulares para usar solo los suyos)`} · particulares ${st(vendedores.particulares)} · profesionales ${st(vendedores.profesionales)}${vendedores.sin_saber ? ` · sin saber ${vendedores.sin_saber}` : ""}`
+    : ""
   // La tolerancia de km que se ha aplicado de verdad (±20 % de los km si el coche pasa de 150.000)
   const kmText = (base: number) => `km ±${kmTolerance(target.km, base, highPct).toLocaleString("es-ES")}${target.km != null && target.km > HIGH_KM ? ` (±${Math.round(highPct * 100)} %)` : ""}`
   const criterio = ["", `mismo acabado · ±5 CV, año ±1, ${kmText(35000)}`, `mismo acabado o sin indicar · ±5 CV, año ±1, ${kmText(35000)}`,
@@ -417,17 +532,18 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   const comoQue = [target.carroceria ? BODY_LABELS[target.carroceria] : null, target.acabado && target.acabado !== "base" ? target.acabado : "sin acabado"].filter(Boolean).join(" ")
   const ampliado = km_ampliado ? ` · ampliado a ±${Math.round(HIGH_KM_TOLERANCE_WIDE * 100)} % km por falta de anuncios` : ""
   const cambioTxt = target.cambio ? ` · cambio ${target.cambio === "automatico" ? "automático" : "manual"}` : ""
+  const origen = [fuentes, quitados].filter(Boolean).join("; ")
   const resumen = chosen.length
-    ? `${chosen.length} comparables${fuentes ? ` (${fuentes})` : ""} · ${comoQue}${cambioTxt} · ${criterio}${ampliado} · mediana ${eur(mediana)} · p25 ${eur(p25)} · venta ${eur(precio)} (−${Math.round(opts.negociacion * 100)} % negociación) · confianza ${confianza}`
-    : `Sin comparables (${comoQue}) · confianza baja`
-  const resumenFinal = equipamiento ? `${resumen}\n${equipamiento.linea}` : resumen
+    ? `${chosen.length} comparables únicos${origen ? ` (${origen})` : ""} · ${coincidencia} · ${comoQue}${cambioTxt} · ${criterio}${ampliado} · p25 ${eur(p25)} · mediana ${eur(mediana)} · p75 ${eur(p75)} · venta ${eur(precio)} (−${Math.round(opts.negociacion * 100)} % negociación) · confianza ${confianza}${diasTxt}`
+    : `Sin comparables (${comoQue}${quitados ? `; ${quitados}` : ""}) · confianza baja`
+  const resumenFinal = [resumen, porQue ? `Excluidos: ${porQue}` : "", vendedorTxt, equipamiento?.linea ?? ""].filter(Boolean).join("\n")
 
   return {
     precio, precio_pedido: pedido != null ? Math.round(pedido) : null, confianza, n: chosen.length,
     p25: p25 != null ? Math.round(p25) : null, mediana: mediana != null ? Math.round(mediana) : null, p75: p75 != null ? Math.round(p75) : null,
     dias_mediana: dias_mediana != null ? Math.round(dias_mediana) : null, dias_n, km_ampliado, euros_km: slope, nivel,
     ...(() => { const f = facilidadVenta(dias_mediana != null ? Math.round(dias_mediana) : null, dias_n, parecidos); return { facilidad_venta: f.facilidad, facilidad_motivo: f.motivo, facilidad_estimada: f.estimada } })(),
-    resumen: resumenFinal, decisiones: decisions, equipamiento,
+    resumen: resumenFinal, decisiones: decisions, equipamiento, vendedores, descartes,
   }
 }
 

@@ -142,8 +142,8 @@ describe("días publicado y facilidad de venta", () => {
   it("la mediana de días solo cuenta anuncios con fecha fiable (Wallapop) y guarda cuántos", () => {
     const r = estimate(target, [
       comp({ dias_publicado: 10, precio: 16000 }), comp({ dias_publicado: 20, precio: 16500 }), comp({ dias_publicado: 30, precio: 17000 }),
-      comp({ fuente: "cochesnet", dias_publicado: 1, fecha_fiable: false, precio: 17500 }), comp({ fuente: "cochesnet", dias_publicado: 2, fecha_fiable: false, precio: 18000 }),
-      comp({ fuente: "autoscout24", dias_publicado: null, fecha_fiable: false, precio: 18500 }),
+      comp({ fuente: "cochesnet", dias_publicado: 1, fecha_fiable: false, precio: 17500, km: 168000 }), comp({ fuente: "cochesnet", dias_publicado: 2, fecha_fiable: false, precio: 18000, km: 184000 }),
+      comp({ fuente: "autoscout24", dias_publicado: null, fecha_fiable: false, precio: 18500, km: 190000 }),
     ])
     expect(r.dias_mediana).toBe(20)
     expect(r.dias_n).toBe(3)

@@ -62,6 +62,15 @@ interface ComparableRow {
   motivo: string | null
   equipamiento?: ComparableEquipment | null
   ajuste_equipamiento?: number | null
+  /** Vendedor profesional / particular (null = no se sabe); sin el SQL 2026-12_vendedor_duplicados.sql no viene */
+  profesional?: boolean | null
+  vendedor?: string | null
+}
+
+/** Motivo de descarte con el enlace del anuncio con el que coincide (duplicados) como enlace */
+function MotivoText({ motivo }: { motivo: string }) {
+  const parts = motivo.split(/(https?:\/\/[^\s)]+)/)
+  return <>{parts.map((p, i) => (/^https?:\/\//.test(p) ? <a key={i} href={p} target="_blank" rel="noopener noreferrer" className="underline">ver anuncio</a> : p))}</>
 }
 
 /** Fila «Venta estimada» de la tarjeta: precio, de dónde sale, confianza y lápiz para ponerlo a mano */
@@ -204,7 +213,7 @@ export function SpainComparables({ car, onPatch }: { car: ClaudeCar; onPatch: (c
       {open && (
         <div className="space-y-2 border-t px-3 py-2 text-xs">
           {!car.fecha_recalculo ? (
-            <p className="text-muted-foreground">Aún no se ha calculado. Pulsa «Recalcular» para buscar anuncios parecidos en Wallapop y AutoScout24.es.</p>
+            <p className="text-muted-foreground">Aún no se ha calculado. Pulsa «Recalcular» para buscar anuncios parecidos en coches.net, Wallapop y AutoScout24.es.</p>
           ) : (
             <>
               <dl className="grid grid-cols-3 gap-2 text-center">
@@ -271,7 +280,8 @@ function ComparableList({ rows, rejected }: { rows: ComparableRow[]; rejected?: 
             </a>
             <p className="tabular text-muted-foreground">
               {[r.anio, r.km != null ? `${r.km.toLocaleString("es-ES")} km` : null, r.cv ? `${r.cv} CV` : null, r.acabado ?? "acabado sin indicar",
-                r.dias_publicado != null ? `${r.dias_publicado} d` : null, r.fuente === "autoscout24" ? "AutoScout24" : r.fuente === "cochesnet" ? "coches.net" : "Wallapop"].filter(Boolean).join(" · ")}
+                r.dias_publicado != null ? `${r.dias_publicado} d` : null, r.fuente === "autoscout24" ? "AutoScout24" : r.fuente === "cochesnet" ? "coches.net" : "Wallapop",
+                r.profesional === true ? (r.vendedor ? `profesional (${r.vendedor})` : "profesional") : r.profesional === false ? "particular" : null].filter(Boolean).join(" · ")}
               {r.peso != null && r.peso < 1 && r.peso > 0 && " · pesa la mitad"}
             </p>
             {r.equipamiento && (EXTRA_IDS.some(id => r.equipamiento?.[id] != null) || r.equipamiento.probable_no?.length) && (
@@ -282,7 +292,7 @@ function ComparableList({ rows, rejected }: { rows: ComparableRow[]; rejected?: 
                 ].join(" · ")}
               </p>
             )}
-            {rejected && r.motivo && <p className="text-destructive/80">{r.motivo}</p>}
+            {rejected && r.motivo && <p className="text-destructive/80"><MotivoText motivo={r.motivo} /></p>}
           </div>
           <span className="flex shrink-0 flex-col items-end">
             <span className="tabular font-semibold">{formatEUR(r.precio)}</span>

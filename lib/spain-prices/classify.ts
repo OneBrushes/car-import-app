@@ -154,6 +154,11 @@ export function normalizeGearbox(value: string | null | undefined): Classificati
 
 const RHD = /\b(volante a la derecha|conduccion (a|por) la derecha|rhd|right hand drive|importad[oa] (de|desde) (uk|inglaterra|reino unido|gran bretana)|reino unido|matricula (inglesa|britanica)|matriculado en (uk|inglaterra|reino unido))\b/
 const MODIFIED = /\b(roscadas?|suspension roscada|coilovers?|reprogramad[oa]|reprogramacion|repro|stage ?[123]|etapa ?[123]|chip(eado)?|centralita modificada|dow?npipes?|decat|sin catalizador|escape (completo )?(remus|milltek|akrapovic|scorpion|supersprint|capristo|armytrix|bastuck|eisenmann|ragazzon|magnaflow|cobra))\b/
+/**
+ * No es esa versión: imitaciones («réplica», «look R», «kit RS», «estética AMG») y los que presumen de llevar el motor de otra
+ * («equipa el mismo motor que el R»). Sobre el texto normalizado (sin acentos ni guiones)
+ */
+const IMITATION = /\b(replica|imitacion|look|kit|estetica|aspecto|estilo|paquete estetico) (de |del |tipo )?(r|rs ?\d?|gti|gtd|gte|amg|m ?\d?|cupra|st|type r|clubsport|competition|s ?\d)\b|\b(equipa|lleva|monta) (el |un )?mismo motor\b|\bmismo motor (que|del|de)\b|\breplica\b/
 /** Escapes de posventa (aunque no diga «escape») */
 const EXHAUST_BRANDS = /\b(remus|milltek|akrapovic|scorpion exhaust|supersprint|capristo|armytrix|bastuck|eisenmann|ragazzon|magnaflow)\b/
 /** «chip» que no es de potencia */
@@ -162,7 +167,7 @@ const CHIP_OK = /\b(chip (de |en )?(las? )?llaves?|llaves? (con )?chip)\b/
 const FACTORY_EXHAUST = /\b(akrapovic|escape) (de serie|de fabrica|original|oficial)\b|\b(de serie|de fabrica|original de fabrica|opcional de fabrica)\b.{0,30}\bakrapovic\b|\bperformance pack\b.{0,30}\bakrapovic\b/
 
 /**
- * Por qué un anuncio distorsiona el precio y no sirve de comparable (null = sirve): volante a la derecha / importado del
+ * Por qué un anuncio distorsiona el precio y no sirve de comparable (null = sirve): no es esa versión (imitación), volante a la derecha / importado del
  * Reino Unido, o coche modificado (suspensión roscada, reprogramación, stage 1/2, chip, downpipe, escape de posventa).
  * El motivo cita la palabra encontrada para poder revisarlo.
  */
@@ -170,6 +175,9 @@ export function distortionReason(...texts: (string | null | undefined)[]): strin
   const t = norm(texts.filter(Boolean).join(" \n "))
   const rhd = RHD.exec(t)
   if (rhd) return `volante a la derecha / importado de Reino Unido («${rhd[1]}»)`
+  // «no es una réplica», «nada de look R»: lo niega, no cuenta
+  const imit = IMITATION.exec(t.replace(/\b(no (es|son) (una |un )?|nada de |ni )(replica|imitacion|look|kit)\b/g, " "))
+  if (imit) return `no es esa versión («${imit[0].trim()}»)`
   const mod = MODIFIED.exec(t)
   if (mod && !(/^chip/.test(mod[1]) && CHIP_OK.test(t)) && !(/akrapovic/.test(mod[1]) && FACTORY_EXHAUST.test(t))) return `coche modificado («${mod[1]}»)`
   const ex = EXHAUST_BRANDS.exec(t)
@@ -186,7 +194,7 @@ export function classifyPower(text: string): number | null {
   return kw ? Math.round(Number(kw[1]) * 1.35962) : null
 }
 
-const DAMAGED = /\b(accidentad[oa]|siniestrad[oa]|siniestro total|para piezas|despiece|averiad[oa]|motor (roto|gripado|averiado)|no arranca|danado|daños|golpe fuerte|inundad[oa]|unfall|unfallwagen|motorschaden|defekt)\b/
+const DAMAGED = /\b(para reparar|necesita reparacion|caja de cambios rota|cambio roto|junta de culata|accidentad[oa]|siniestrad[oa]|siniestro total|para piezas|despiece|averiad[oa]|motor (roto|gripado|averiado)|no arranca|danado|daños|golpe fuerte|inundad[oa]|unfall|unfallwagen|motorschaden|defekt)\b/
 const RENTING = /\b(renting|leasing|cuota mensual|al mes sin entrada|\/mes|€ ?\/ ?mes|alquiler)\b/
 
 export function classifyText(text: string): Classification {

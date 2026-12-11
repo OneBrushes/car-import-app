@@ -180,7 +180,7 @@ describe("cálculo", () => {
 
   it("los anuncios de más de 60 días pesan la mitad", () => {
     const target = { carroceria: "familiar" as const, acabado: "AMG Line", cv: 194, anio: 2019, km: 100000 }
-    const r = estimate(target, [comp({ dias_publicado: 90 }, 1), ...[2, 3, 4, 5].map(i => comp({ km: 90000 + i * 3000 }, i))])
+    const r = estimate(target, [comp({ dias_publicado: 90, km: 100500 }, 1), ...[2, 3, 4, 5].map(i => comp({ km: 90000 + i * 3000 }, i))])
     expect(r.decisiones.get("wallapop:1")?.peso).toBe(0.5)
     expect(r.decisiones.get("wallapop:2")?.peso).toBe(1)
   })
@@ -226,7 +226,7 @@ describe("microhíbridos", () => {
   })
   it("un coche que no es mild hybrid no se compara con los que sí (otra generación) salvo en el último nivel", () => {
     const target = { carroceria: "familiar" as const, acabado: "AMG Line", cv: 194, anio: 2019, km: 100000, combustible: "diesel" as const, mhev: false }
-    const r = estimate(target, [comp({ mhev: true }, 1), ...[2, 3, 4, 5].map(i => comp({ km: 90000 + i * 3000 }, i))])
+    const r = estimate(target, [comp({ mhev: true, km: 100500 }, 1), ...[2, 3, 4, 5].map(i => comp({ km: 90000 + i * 3000 }, i))])
     expect(r.decisiones.get("wallapop:1")?.motivo).toMatch(/mild hybrid/)
   })
 })

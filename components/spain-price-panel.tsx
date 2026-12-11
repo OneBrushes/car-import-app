@@ -22,6 +22,7 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
   const [queued, setQueued] = useState<number>(0)
   const [starting, setStarting] = useState(false)
   const [negociacion, setNegociacion] = useState<string>("5")
+  const [ambito, setAmbito] = useState<"espana" | "cataluna">("espana")
   const [spend, setSpend] = useState<{ modelo: string; llamadas: number; usd: number }[] | null>(null)
 
   const toReview = cars.filter(c => c.revisar_precio).length
@@ -30,8 +31,10 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
   useEffect(() => {
     try { setLote(localStorage.getItem(LOTE_KEY)) } catch {}
     supabase.from("company_settings").select("value").eq("key", "venta_espana").maybeSingle().then(({ data }) => {
-      const v = (data?.value as { negociacion?: number } | null)?.negociacion
+      const value = data?.value as { negociacion?: number; wallapopAmbito?: string } | null
+      const v = value?.negociacion
       if (typeof v === "number") setNegociacion(String(Math.round(v * 1000) / 10))
+      if (value?.wallapopAmbito === "cataluna") setAmbito("cataluna")
     })
   }, [])
 
@@ -167,6 +170,18 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
     }
   }
 
+  const saveAmbito = async (v: "espana" | "cataluna") => {
+    const antes = ambito
+    setAmbito(v)
+    try {
+      await ventaApi("ajustes", { wallapopAmbito: v })
+      toast.success(`Wallapop: ${v === "cataluna" ? "solo Cataluña" : "toda España"} (en los próximos recálculos)`)
+    } catch (e: any) {
+      setAmbito(antes)
+      toast.error("No se pudo guardar: " + (e?.message ?? e))
+    }
+  }
+
   const pct = progress?.total ? Math.round(((progress.hechos + progress.errores) / progress.total) * 100) : 0
   const totalUsd = spend?.reduce((n, s) => n + s.usd, 0) ?? 0
 
@@ -226,6 +241,14 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
                   className="h-8 w-20 rounded-md border bg-background px-2 text-sm tabular outline-none focus-visible:ring-2 focus-visible:ring-ring/50" />
                 <Button size="sm" variant="outline" className="h-8" onClick={saveNegotiation}>Guardar</Button>
               </div>
+            </label>
+            <label className="space-y-1 text-xs font-medium text-muted-foreground">
+              <span>Buscar en Wallapop</span>
+              <select value={ambito} onChange={e => saveAmbito(e.target.value as "espana" | "cataluna")}
+                className="block h-8 rounded-md border bg-background px-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring/50">
+                <option value="espana">Toda España</option>
+                <option value="cataluna">Solo Cataluña</option>
+              </select>
             </label>
             <div className="text-xs text-muted-foreground">
               <p className="font-medium">Gasto de IA este mes{spend ? `: ${totalUsd.toFixed(3)} $` : ""}</p>

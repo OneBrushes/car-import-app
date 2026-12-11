@@ -229,9 +229,12 @@ export async function recalcCar(
     id: car.id, marca: car.marca, modelo: car.modelo, version: car.version, anio: car.anio, km: car.km,
     potencia_cv: car.potencia_cv, combustible: car.combustible, carroceria: car.carroceria, acabado: car.acabado, equipo,
   }
-  // coches.net solo con el botón de un coche (o si el usuario se lo pide a Claude para un coche): bloquea si se le pide mucho
+  // coches.net: con el botón de un coche (o si se lo pide a Claude) hasta 2 páginas; en «Recalcular todos» y la cola, 1. En el
+  // modo ahorro (reintento tras quedarse sin peticiones) no se usa. Si bloquea, fuera el resto del día
   const bloqueoCn = `bloqueo:cochesnet:${new Date().toLocaleDateString("sv-SE", { timeZone: "Europe/Madrid" })}`
-  const cochesNet = !opts.ahorro && (origen === "boton" || origen === "mcp") ? {
+  const unCoche = origen === "boton" || origen === "mcp"
+  const cochesNet = !opts.ahorro && origen !== "noche" ? {
+    paginas: unCoche ? 2 : 1,
     blocked: async () => !!(await client.from("busquedas_cache").select("url").eq("url", bloqueoCn).maybeSingle()).data,
     markBlocked: async () => { await client.from("busquedas_cache").upsert({ url: bloqueoCn, status: 403, pagina: {}, created_at: new Date().toISOString() }) },
   } : undefined
@@ -271,11 +274,16 @@ export async function recalcCar(
   const del = await client.from("comparables_espana").delete().eq("coche_id", car.id)
   if (del.error) throw new Error(`comparables_espana: ${del.error.message}`)
   if (plan.comparables.length) {
-    const ins = await client.from("comparables_espana").insert(plan.comparables)
+    let ins = await client.from("comparables_espana").insert(plan.comparables)
+    // Sin el SQL 2026-12_vendedor_duplicados.sql: se guardan sin el tipo de vendedor
+    if (ins.error && /\b(profesional|vendedor)\b/.test(ins.error.message)) {
+      console.warn("Falta ejecutar 2026-12_vendedor_duplicados.sql: comparables sin el vendedor")
+      ins = await client.from("comparables_espana").insert(plan.comparables.map(({ profesional: _p, vendedor: _v, ...row }) => row))
+    }
     if (ins.error) throw new Error(`comparables_espana: ${ins.error.message}`)
   }
   // Columnas de SQL recientes (2026-12_dias_publicado.sql, 2026-12_facilidad_fuente.sql): si aún no existen, se guarda lo demás
-  const OPCIONALES = ["dias_publicado_n", "portales_faltan", "facilidad_venta_fuente"]
+  const OPCIONALES = ["dias_publicado_n", "portales_faltan", "facilidad_venta_fuente", "precios_vendedor"]
   let patch = { ...plan.carPatch }
   let upd = await client.from(CARS_TABLE).update(patch).eq("id", car.id)
   for (let i = 0; i < OPCIONALES.length && upd.error; i++) {
@@ -286,7 +294,11 @@ export async function recalcCar(
     upd = await client.from(CARS_TABLE).update(patch).eq("id", car.id)
   }
   if (upd.error) throw new Error(upd.error.message)
-  const hist = await client.from("precio_venta_historial").insert(plan.historial)
+  let hist = await client.from("precio_venta_historial").insert(plan.historial)
+  if (hist.error && /\bprecios_vendedor\b/.test(hist.error.message)) {
+    const { precios_vendedor: _pv, ...sin } = plan.historial
+    hist = await client.from("precio_venta_historial").insert(sin)
+  }
   if (hist.error) console.error("precio_venta_historial:", hist.error.message)
   return { ok: true, resumen: plan.resumen, aplicado: plan.aplicado, precio: r.result.precio }
 }
@@ -526,11 +538,12 @@ export async function startRecalcAll(client: SupabaseClient, soloNuevos = false)
   return { lote, total: await enqueue(client, await activeCarIds(client, soloNuevos), "todos", lote) }
 }
 
-export async function saveSaleSettings(client: SupabaseClient, negociacion: number | null, equipo?: Record<string, unknown> | null) {
+export async function saveSaleSettings(client: SupabaseClient, negociacion: number | null, equipo?: Record<string, unknown> | null, wallapopAmbito?: "espana" | "cataluna" | null) {
   const current = await saleOptions(client)
   const value = {
     ...(await rawSaleSettings(client)), ...current,
     ...(negociacion != null ? { negociacion: Math.min(0.3, Math.max(0, negociacion)) } : {}),
+    ...(wallapopAmbito ? { wallapopAmbito } : {}),
     // Los valores fuera de límites se ignoran (se queda el anterior)
     ...(equipo ? { equipo: normalizeEquipmentOptions({ ...current.equipo, ...equipo }, current.equipo) } : {}),
   }

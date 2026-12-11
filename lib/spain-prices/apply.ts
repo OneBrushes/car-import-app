@@ -98,6 +98,8 @@ export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: Impor
     portales_faltan: r.portales_faltan?.length ? r.portales_faltan : null,
     resumen_comparables: res.resumen,
     ajuste_equipamiento: res.equipamiento ?? null,
+    // p25 y mediana de particulares y de profesionales, y de quién sale el precio (2026-12_vendedor_duplicados.sql)
+    precios_vendedor: res.precio != null ? res.vendedores ?? null : null,
     avisos_recalculo: r.avisos.length ? r.avisos.join(" · ") : null,
     fecha_recalculo: nowIso,
     updated_at: nowIso,
@@ -149,6 +151,7 @@ export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: Impor
     beneficio_anterior: car.beneficio ?? null, beneficio_nuevo: beneficioNuevo,
     confianza: res.precio != null ? res.confianza : null, n_comparables: res.n,
     p25: res.p25, mediana: res.mediana, p75: res.p75, resumen: res.resumen,
+    precios_vendedor: res.vendedores ?? null,
   }
 
   // Comparables: todos los usados y, de los descartados, primero los de la misma carrocería
@@ -161,6 +164,7 @@ export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: Impor
       carroceria: c.carroceria, acabado: c.acabado, combustible: c.combustible ?? null, dias_publicado: int(c.dias_publicado),
       clasificacion: c.clasificacion_fuente, usado: !!d?.usado, peso: d?.peso ?? null, motivo: d?.motivo ?? null,
       equipamiento: c.equipamiento ?? null, ajuste_equipamiento: d?.ajuste ?? null,
+      profesional: c.profesional ?? null, vendedor: c.vendedor?.slice(0, 120) ?? null,
     }
   })
   const rank = (row: (typeof rows)[number]) => (row.usado ? 0 : row.carroceria === r.target.carroceria ? 1 : 2)
@@ -208,6 +212,7 @@ export function normalizeSaleOptions(raw: unknown, base: EstimateOptions): Estim
     diasViejo: num(v.diasViejo, 1, 365, base.diasViejo),
     pesoViejo: num(v.pesoViejo, 0, 1, base.pesoViejo),
     equipo: normalizeEquipmentOptions(v.equipo, base.equipo ?? DEFAULT_EQUIPMENT_OPTIONS),
+    wallapopAmbito: v.wallapopAmbito === "cataluna" ? "cataluna" : "espana",
   }
 }
 

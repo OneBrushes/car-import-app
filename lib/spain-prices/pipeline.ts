@@ -41,9 +41,10 @@ export interface PipelineDeps {
   /** Carga de una vez las clasificaciones de IA ya guardadas de estos anuncios (una sola consulta) */
   prefetchAI?: (keys: string[]) => Promise<void>
   /**
-   * coches.net: solo si se pasa (botón de un coche). Una página como mucho; si bloquea, markBlocked() y fuera el resto del día.
+   * coches.net: solo si se pasa. paginas: cuántas como mucho (1 en «Recalcular todos», 2 con el botón de un coche; la 2.ª solo
+   * si la 1.ª sale llena). Si bloquea, markBlocked() y fuera el resto del día.
    */
-  cochesNet?: { blocked: () => Promise<boolean>; markBlocked: () => Promise<void> }
+  cochesNet?: { blocked: () => Promise<boolean>; markBlocked: () => Promise<void>; paginas?: number }
   /**
    * Equipamiento leído de la ficha de los anuncios de AutoScout24.es (la búsqueda no lo trae): caché por anuncio y
    * como mucho `max` fichas nuevas por recálculo (solo de los comparables usados a los que les falta algún extra caro)
@@ -86,6 +87,8 @@ const MAX_WALLAPOP_PAGES = 2
 const MAX_WALLAPOP_EXTRA_PAGES = 2
 /** Con menos anuncios de Wallapop con la potencia del coche (±10 CV) se hace la búsqueda extra */
 export const MIN_WALLAPOP_SAME_POWER = 8
+/** coches.net da unos 34 anuncios por página: con 30 o más se considera llena y puede haber otra */
+export const CN_PAGINA_LLENA = 30
 /** Pausa mínima entre peticiones a Wallapop que no vienen de la caché (además del ritmo de quien llama) */
 const WALLAPOP_PAUSE_MS = 1200
 const MAX_AS24_PAGES = 2
@@ -149,7 +152,7 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
   let lastWallapop = 0
   /** Una página de Wallapop: sin repetir anuncios y con pausa entre peticiones que no salen de la caché */
   const wallapopPage = async (kw: string, order: WallapopOrder, next?: string) => {
-    const url = wallapopUrl(kw, q.anio, order, next)
+    const url = wallapopUrl(kw, q.anio, order, next, opts.wallapopAmbito ?? "espana")
     const cached = await deps.pageCache?.get(url)
     if (!cached) {
       const wait = lastWallapop + WALLAPOP_PAUSE_MS - Date.now()
@@ -221,20 +224,38 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
   // Sin el modelo el portal no aporta nada: cuenta como portal que falta (baja la confianza), igual que un bloqueo
   if (!as24Found && !portales_faltan.has("AutoScout24")) { avisos.push("AutoScout24: no se ha encontrado el modelo"); portales_faltan.add("AutoScout24") }
 
-  // 3 bis) coches.net: solo con el botón de un coche, una página (35 anuncios, año ±2). Si bloquea, se deja fuera hoy
+  // 3 bis) coches.net: una página (unos 34 anuncios, año ±2, km ±50.000) y, con el botón de un coche, la 2.ª si la 1.ª sale
+  // llena. Si bloquea, se deja fuera hoy
   if (deps.cochesNet) {
-    if (await deps.cochesNet.blocked()) { avisos.push("coches.net bloqueó una consulta hoy: se deja fuera hasta mañana"); portales_faltan.add("coches.net") }
+    const cn = deps.cochesNet
+    const parseCn = (text: string) => {
+      const c = parseCochesNet(text)
+      return c && { listings: c.modeloReconocido ? c.listings : [], next: null, pages: c.modeloReconocido ? 1 : 0 }
+    }
+    /** Páginas siguientes del mismo modelo mientras la anterior salga llena */
+    const masPaginas = async (path: string, anterior: number) => {
+      for (let pg = 2; pg <= (cn.paginas ?? 1) && anterior >= CN_PAGINA_LLENA; pg++) {
+        const res = await getPage(cochesNetUrl(path, q, pg), { Accept: "text/html" }, parseCn)
+        if (res.status === 403 || res.status === 429 || (res.status === 200 && !res.page)) {
+          avisos.push(`coches.net bloqueó la página ${pg}: se usan las anteriores y se deja fuera hasta mañana`)
+          await cn.markBlocked()
+          return
+        }
+        if (res.status !== 200 || !res.page?.pages) return
+        listings.push(...res.page.listings)
+        log(`coches.net ${path} pág. ${pg}: ${res.page.listings.length}${res.cached ? " (caché)" : ""}`)
+        anterior = res.page.listings.length
+      }
+    }
+    if (await cn.blocked()) { avisos.push("coches.net bloqueó una consulta hoy: se deja fuera hasta mañana"); portales_faltan.add("coches.net") }
     else {
       let cnFound = false
       for (const path of cochesNetPaths(q)) {
-        const res = await getPage(cochesNetUrl(path, q), { Accept: "text/html" }, text => {
-          const c = parseCochesNet(text)
-          return c && { listings: c.modeloReconocido ? c.listings : [], next: null, pages: c.modeloReconocido ? 1 : 0 }
-        })
+        const res = await getPage(cochesNetUrl(path, q), { Accept: "text/html" }, parseCn)
         if (res.status === 403 || res.status === 429 || (res.status === 200 && !res.page)) {
           avisos.push("coches.net ha bloqueado la consulta: se deja fuera hasta mañana")
           portales_faltan.add("coches.net")
-          await deps.cochesNet.markBlocked()
+          await cn.markBlocked()
           break
         }
         if (res.status === 404) continue
@@ -243,6 +264,7 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
         cnFound = true
         listings.push(...res.page.listings)
         log(`coches.net ${path}: ${res.page.listings.length}${res.cached ? " (caché)" : ""}`)
+        await masPaginas(path, res.page.listings.length)
         break
       }
       // No ha reconocido el modelo con el nombre del coche: se mira en la página de la marca cómo lo llama coches.net
@@ -252,18 +274,16 @@ export async function runPipeline(car: CarInput, deps: PipelineDeps, opts: Estim
         const slug = makeRes.status === 200 ? bestCochesNetSlug(cochesNetModelSlugs(makeRes.text, make), q) : null
         const path = slug ? `${make}/${slug}` : null
         if (path && !cochesNetPaths(q).includes(path)) {
-          const res = await getPage(cochesNetUrl(path, q), { Accept: "text/html" }, text => {
-            const c = parseCochesNet(text)
-            return c && { listings: c.modeloReconocido ? c.listings : [], next: null, pages: c.modeloReconocido ? 1 : 0 }
-          })
+          const res = await getPage(cochesNetUrl(path, q), { Accept: "text/html" }, parseCn)
           if (res.status === 200 && res.page?.pages) {
             cnFound = true
             listings.push(...res.page.listings)
             log(`coches.net ${path} (por la página de la marca): ${res.page.listings.length}${res.cached ? " (caché)" : ""}`)
+            await masPaginas(path, res.page.listings.length)
           } else if (res.status === 403 || res.status === 429 || (res.status === 200 && !res.page)) {
             avisos.push("coches.net ha bloqueado la consulta: se deja fuera hasta mañana")
             portales_faltan.add("coches.net")
-            await deps.cochesNet.markBlocked()
+            await cn.markBlocked()
           }
         }
       }

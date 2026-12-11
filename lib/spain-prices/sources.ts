@@ -34,6 +34,13 @@ export interface SpainListing {
   combustible_portal?: string | null
   /** Fotos del anuncio (las primeras, en orden), para el análisis de fotos con IA */
   fotos?: string[]
+  /**
+   * Vendedor profesional (concesionario, compraventa) o particular. null = no se sabe. En Wallapop se deduce (perfil
+   * destacado, garantía, palabras de concesionario o varios coches del mismo usuario); AutoScout24 y coches.net lo dicen
+   */
+  profesional?: boolean | null
+  /** Nombre del concesionario (AutoScout24) */
+  vendedor?: string | null
 }
 
 export interface CarQuery {
@@ -112,9 +119,18 @@ export const WALLAPOP_MIN_RESULTS = 25
 
 export type WallapopOrder = "most_relevance" | "price_low_to_high" | "price_high_to_low" | "newest"
 
-export function wallapopUrl(keywords: string, anio: number | null, order: WallapopOrder = "most_relevance", nextPage?: string): string {
+/**
+ * Zona de búsqueda de Wallapop (busca alrededor de un punto): toda España = centro en Madrid con 1.000 km; Cataluña = centro
+ * de Cataluña con 170 km (llega a toda Cataluña y algo de Aragón y Castellón)
+ */
+export const WALLAPOP_ZONAS = {
+  espana: { latitude: "40.4168", longitude: "-3.7038", distance: "1000000" },
+  cataluna: { latitude: "41.7900", longitude: "1.5300", distance: "170000" },
+} as const
+
+export function wallapopUrl(keywords: string, anio: number | null, order: WallapopOrder = "most_relevance", nextPage?: string, ambito: keyof typeof WALLAPOP_ZONAS = "espana"): string {
   const p = new URLSearchParams({
-    keywords, category_id: "100", latitude: "40.4168", longitude: "-3.7038", distance: "1000000", order_by: order, source: "search_box",
+    keywords, category_id: "100", ...(WALLAPOP_ZONAS[ambito] ?? WALLAPOP_ZONAS.espana), order_by: order, source: "search_box",
   })
   if (anio) { p.set("min_year", String(anio - 2)); p.set("max_year", String(anio + 2)) }
   if (nextPage) p.set("next_page", nextPage)
@@ -126,6 +142,9 @@ export function parseWallapop(json: unknown, now = Date.now()): { listings: Spai
   const j = json as { data?: { section?: { payload?: { items?: any[] } } }; meta?: { next_page?: string } }
   const items = j?.data?.section?.payload?.items ?? []
   const listings: SpainListing[] = []
+  // Un usuario con varios coches en la misma búsqueda es casi seguro un profesional
+  const porUsuario = new Map<string, number>()
+  for (const it of items) if (it?.user_id) porUsuario.set(String(it.user_id), (porUsuario.get(String(it.user_id)) ?? 0) + 1)
   for (const it of items) {
     const price = Number(it?.price?.amount)
     if (!Number.isFinite(price) || price <= 0) continue
@@ -146,9 +165,23 @@ export function parseWallapop(json: unknown, now = Date.now()): { listings: Spai
       cambio_portal: ta.gearbox ? String(ta.gearbox) : null,
       ...wallapopDays(it.created_at, now),
       fotos: (Array.isArray(it.images) ? it.images : []).map((im: any) => im?.urls?.medium ?? im?.urls?.big).filter(Boolean).slice(0, 8),
+      profesional: wallapopProfessional(it, porUsuario.get(String(it.user_id)) ?? 1),
     })
   }
   return { listings, nextPage: j?.meta?.next_page ?? null }
+}
+
+/** Palabras de concesionario o compraventa en un anuncio de Wallapop (texto sin acentos, en minúsculas) */
+const DEALER_WORDS = /\b(concesionario|compraventa|compra venta|financiacion|financiamos|financiable|garantia (de )?\d+ (meses|ano)|\d+ meses de garantia|iva deducible|iva incluido|nuestras instalaciones|visitenos|aceptamos (tu|su) (coche|vehiculo)|tasamos|vehiculo de ocasion|precio (al )?contado|precio financiado|transferencia incluida|tramitamos|nuestro stock|horario de)\b/
+
+/**
+ * ¿Lo vende un profesional? Wallapop no lo dice en la búsqueda: perfil destacado (PRO), garantía, palabras de concesionario o
+ * varios coches del mismo usuario en los resultados. Si no hay ninguna señal, particular
+ */
+export function wallapopProfessional(it: any, cochesDelUsuario = 1): boolean {
+  if (it?.is_top_profile?.flag === true || it?.has_warranty === true || cochesDelUsuario >= 2) return true
+  const t = `${it?.title ?? ""} ${it?.description ?? ""}`.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+  return DEALER_WORDS.test(t)
 }
 
 /** Días publicado de un anuncio de Wallapop por su created_at (milisegundos): la fecha real de creación (fiable) */
@@ -241,6 +274,9 @@ export function parseAs24(html: string, bodyFilter: BodyType | null): { listings
       fecha_fiable: false,
       cambio_portal: l.vehicle?.transmission ?? (l.vehicleDetails ?? []).find((d: any) => d?.iconName === "gearbox")?.data ?? null,
       fotos: (Array.isArray(l.images) ? l.images : []).filter((u: unknown) => typeof u === "string").slice(0, 8),
+      // seller.type: «Dealer» o «PrivateSeller» / «Private»
+      profesional: typeof l.seller?.type === "string" ? /dealer/i.test(l.seller.type) : null,
+      vendedor: l.seller?.companyName ? String(l.seller.companyName) : null,
     })
   }
   return { listings, pages: Number(pp.numberOfPages) || 1 }
@@ -268,8 +304,9 @@ export function cochesNetPaths(q: CarQuery): string[] {
   return [...new Set(out)].slice(0, 3)
 }
 
-export function cochesNetUrl(path: string, q: CarQuery): string {
+export function cochesNetUrl(path: string, q: CarQuery, page = 1): string {
   const p = new URLSearchParams()
+  if (page > 1) p.set("pg", String(page))
   if (q.anio) { p.set("MinYear", String(q.anio - 2)); p.set("MaxYear", String(q.anio + 2)) }
   // km ±50.000 (coches.net no filtra por potencia, carrocería ni combustible desde la URL)
   if (q.km != null) { p.set("MinKms", String(Math.max(0, Math.round((q.km - 50000) / 1000) * 1000))); p.set("MaxKms", String(Math.round((q.km + 50000) / 1000) * 1000)) }
@@ -308,6 +345,8 @@ export function parseCochesNet(html: string, now = Date.now()): { listings: Spai
       fecha_fiable: false,
       combustible_portal: it.fuelType ?? null,
       cambio_portal: it.transmission ?? it.transmissionType ?? it.gearbox ?? null,
+      profesional: typeof it.isProfessional === "boolean" ? it.isProfessional : null,
+      vendedor: it.professionalName ?? it.sellerName ?? it.seller?.name ?? null,
     }
   })
   return { listings, modeloReconocido: modelId !== 0 }

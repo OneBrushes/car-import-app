@@ -172,8 +172,10 @@ export interface ClaudeCarFields {
     facilidad_venta?: number | null
     /** Por qué se vende fácil o difícil (demanda, color, cambio manual, precio de mercado…) */
     facilidad_venta_motivo?: string | null
-    /** De dónde viene la facilidad: claude (al guardar), manual (en la app) o recalculo. Solo un recálculo pisa a otro recálculo */
+    /** De dónde viene la facilidad: claude (al guardar), manual (en la app) o recalculo. Con pocos datos, el recálculo no pisa la de Claude ni la manual */
     facilidad_venta_fuente?: "claude" | "manual" | "recalculo" | null
+    /** p25 y mediana de particulares y de profesionales y de quién sale el precio (2026-12_vendedor_duplicados.sql) */
+    precios_vendedor?: { base: "particulares" | "todos"; particulares: { n: number; p25: number | null; mediana: number | null } | null; profesionales: { n: number; p25: number | null; mediana: number | null } | null; sin_saber: number } | null
     notas?: string | null
     /** Precio de venta en España con comparables (lib/spain-prices) */
     carroceria?: string | null

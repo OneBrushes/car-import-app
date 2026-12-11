@@ -211,7 +211,7 @@ async function photosApi(request: Request, env: Env): Promise<Response> {
 //   POST /api/venta/todos                        → mete todos los coches activos en la cola → { lote, total }
 //   POST /api/venta/cancelar { lote }            → saca de la cola los que aún no han empezado
 //   POST /api/venta/precio { id, accion, precio } → precio a mano ("manual"), aceptar la propuesta ("aplicar") o quedarte el tuyo ("mantener")
-//   POST /api/venta/ajustes { negociacion }      → descuento de negociación (0–0,30)
+//   POST /api/venta/ajustes { negociacion }      → descuento de negociación (0–0,30); { wallapopAmbito: espana|cataluna }
 // Todas con "Authorization: Bearer <sesión de Supabase>" de la cuenta dueña.
 
 async function ventaApi(request: Request, env: Env, path: string, ctx?: ExecutionContext): Promise<Response> {
@@ -299,8 +299,10 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
                 const equipo = body.equipo && typeof body.equipo === "object" ? body.equipo as Record<string, unknown> : null
                 const fotos = (body as { fotos?: unknown }).fotos
                 if (fotos && typeof fotos === "object") return json(await savePhotoSettings(client, fotos as Record<string, unknown>))
-                if (neg == null && !equipo) return json({ error: "Falta el descuento o los ajustes del equipamiento" }, 400)
-                return json(await saveSaleSettings(client, neg, equipo))
+                const ambito = (body as { wallapopAmbito?: unknown }).wallapopAmbito
+                const wallapopAmbito = ambito === "espana" || ambito === "cataluna" ? ambito : null
+                if (neg == null && !equipo && !wallapopAmbito) return json({ error: "Falta el descuento, la zona de Wallapop o los ajustes del equipamiento" }, 400)
+                return json(await saveSaleSettings(client, neg, equipo, wallapopAmbito))
             }
             case "/api/coches/equipamiento": {
                 // { id, manual?: {extra: true|false|null}, reset?: true, releer?: true, pegado?: {u, h, a} } → el coche
