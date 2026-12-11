@@ -8,6 +8,7 @@ import {
 } from "lucide-react"
 import { PhotoViewer } from "@/components/photo-viewer"
 import { applyRealtimeBatch, mergeResync, toRealtimeEvent, type RealtimeEvent } from "@/lib/claude-cars-realtime"
+import { LIST_PAGE_SIZE, LIST_SELECT, LIST_SELECT_FALLBACK, loadCarDetails } from "@/lib/claude-car-columns"
 import { ClaudeReviewPanel } from "@/components/claude-review-panel"
 import { ClaudeSearchPanel } from "@/components/claude-search-panel"
 import { SalePriceReview, SalePriceValue, SpainComparables, ventaApi } from "@/components/spain-comparables"
@@ -60,6 +61,29 @@ const ago = (iso: string) => {
 }
 
 type Filter = "activos" | "sin_respuesta" | ClaudeCarState
+
+/** Qué coches se piden a Supabase: los activos al entrar; descartados y vendidos solo al elegir su filtro */
+type Scope = "activos" | "descartado" | "retirado"
+const SCOPES: Scope[] = ["activos", "descartado", "retirado"]
+const scopeOf = (estado: string): Scope => (estado === "descartado" || estado === "retirado" ? estado : "activos")
+
+const withSortedContacts = (car: ClaudeCar): ClaudeCar => {
+  const contactos = sortContacts(car.contactos as ClaudeContact[] | undefined)
+  return { ...car, contactos, ultimo_contacto: contactos.at(-1)?.fecha ?? null }
+}
+
+/** Una página de la lista de un grupo: solo las columnas de la tarjeta (si falta algún SQL, la fila entera) */
+async function fetchListPage(scope: Scope, page: number) {
+  const run = (select: string) => {
+    let q = supabase.from("coches_claude").select(select).order("created_at", { ascending: false }).range(page * LIST_PAGE_SIZE, (page + 1) * LIST_PAGE_SIZE - 1)
+    q = scope === "activos" ? q.not("estado", "in", "(descartado,retirado)") : q.eq("estado", scope)
+    return q
+  }
+  let res = await run(LIST_SELECT)
+  if (res.error) res = await run(LIST_SELECT_FALLBACK)
+  if (res.error) res = await run("*")
+  return { rows: ((res.data ?? []) as unknown as ClaudeCar[]).map(withSortedContacts), error: res.error }
+}
 
 /** Colores del medidor de facilidad de venta: verde (fácil) → rojo (difícil) */
 const SALE_EASE_COLORS = ["bg-emerald-500", "bg-lime-500", "bg-amber-400", "bg-orange-500", "bg-red-500"]
@@ -226,17 +250,47 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
   const lastSync = useRef<number | null>(null)
   const markSynced = () => { lastSync.current = Date.now() - RESYNC_MARGIN_MS }
 
-  const load = useCallback(async () => {
-    markSynced()
-    let res = await supabase.from("coches_claude").select("*, contactos:contactos_claude(*)").order("created_at", { ascending: false })
-    if (res.error) res = await supabase.from("coches_claude").select("*").order("created_at", { ascending: false })
-    if (res.error) { lastSync.current = null; toast.error("No se pudieron cargar los coches de Claude: " + res.error.message) }
-    else setCars(((res.data as ClaudeCar[]) ?? []).map(car => {
-      const contactos = sortContacts(car.contactos as ClaudeContact[] | undefined)
-      return { ...car, contactos, ultimo_contacto: contactos.at(-1)?.fecha ?? null }
-    }))
-    setLoading(false)
+  // Grupos ya cargados (páginas pedidas y si quedan más) y cuántos coches hay de cada estado (para los no cargados)
+  const [scopes, setScopes] = useState<Partial<Record<Scope, { pages: number; more: boolean }>>>({})
+  const [serverCounts, setServerCounts] = useState<Record<string, number>>({})
+  const [loadingMore, setLoadingMore] = useState(false)
+
+  /** Cuántos coches hay de cada estado: solo id y estado (unos 30 KB). Sirve también para quitar los borrados */
+  const loadIndex = useCallback(async (): Promise<string[] | null> => {
+    const { data, error } = await supabase.from("coches_claude").select("id, estado")
+    if (error || !data) return null
+    const c: Record<string, number> = {}
+    for (const r of data as { estado: string }[]) c[r.estado] = (c[r.estado] ?? 0) + 1
+    setServerCounts(c)
+    return (data as { id: string }[]).map(r => r.id)
   }, [])
+
+  /** Primera página de un grupo (por defecto los activos): sustituye lo que hubiera de ese grupo */
+  const load = useCallback(async (scope: Scope = "activos") => {
+    if (scope === "activos") markSynced()
+    const [{ rows, error }] = await Promise.all([fetchListPage(scope, 0), loadIndex()])
+    if (error) {
+      if (scope === "activos") lastSync.current = null
+      toast.error("No se pudieron cargar los coches de Claude: " + error.message)
+    } else {
+      const ids = new Set(rows.map(r => r.id))
+      setCars(prev => [...rows, ...prev.filter(c => scopeOf(c.estado) !== scope && !ids.has(c.id))])
+      setScopes(prev => ({ ...prev, [scope]: { pages: 1, more: rows.length === LIST_PAGE_SIZE } }))
+    }
+    setLoading(false)
+  }, [loadIndex])
+
+  /** «Cargar más»: la página siguiente del grupo */
+  const loadMore = async (scope: Scope) => {
+    const st = scopes[scope]
+    if (!st?.more) return
+    setLoadingMore(true)
+    const { rows, error } = await fetchListPage(scope, st.pages)
+    setLoadingMore(false)
+    if (error) { toast.error("No se pudieron cargar más coches: " + error.message); return }
+    setCars(prev => { const ids = new Set(prev.map(c => c.id)); return [...prev, ...rows.filter(r => !ids.has(r.id))] })
+    setScopes(prev => ({ ...prev, [scope]: { pages: st.pages + 1, more: rows.length === LIST_PAGE_SIZE } }))
+  }
 
   /** Tras un corte (o al volver a la pestaña): solo lo cambiado desde la última sincronización, en una sola tanda */
   const resyncing = useRef(false)
@@ -247,18 +301,20 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
     const since = new Date(lastSync.current).toISOString()
     markSynced()
     try {
-      const [changed, ids, contactos] = await Promise.all([
-        supabase.from("coches_claude").select("*, contactos:contactos_claude(*)").gte("updated_at", since),
-        // Solo los ids (unos 40 KB): para quitar los coches borrados durante el corte
-        supabase.from("coches_claude").select("id"),
+      const changedSince = (select: string) => supabase.from("coches_claude").select(select).gte("updated_at", since)
+      const [first, ids, contactos] = await Promise.all([
+        changedSince(LIST_SELECT),
+        // Solo id y estado: para quitar los coches borrados durante el corte y los contadores
+        loadIndex(),
         supabase.from("contactos_claude").select("*").gte("created_at", since),
       ])
-      if (changed.error || ids.error) { lastSync.current = null; return load() }
-      setCars(prev => mergeResync(prev, (changed.data ?? []) as ClaudeCar[], (ids.data ?? []).map(r => r.id as string), (contactos.data ?? []) as ClaudeContact[]))
+      const changed = first.error ? await changedSince(LIST_SELECT_FALLBACK) : first
+      if (changed.error || !ids) { lastSync.current = null; return load() }
+      setCars(prev => mergeResync(prev, (changed.data ?? []) as unknown as ClaudeCar[], ids, (contactos.data ?? []) as ClaudeContact[]))
     } finally {
       resyncing.current = false
     }
-  }, [load])
+  }, [load, loadIndex])
 
   const loadLogs = useCallback(async () => {
     const { data } = await supabase.from("mcp_logs").select("*").order("created_at", { ascending: false }).limit(40)
@@ -318,16 +374,30 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
 
   useEffect(() => { if (showLogs) loadLogs() }, [showLogs, loadLogs])
 
+  // Grupo cargado entero: se cuenta lo que hay en la lista (al día con el tiempo real); si no, lo que dice Supabase
   const counts = useMemo(() => {
     const c: Record<string, number> = { activos: 0, sin_respuesta: 0 }
     for (const s of CLAUDE_CAR_STATES) c[s] = 0
     for (const car of cars) {
       c[car.estado]++
-      if (!isClosedClaudeCar(car.estado)) c.activos++
       if (!isClosedClaudeCar(car.estado) && needsFollowUp(car.contactos)) c.sin_respuesta++
     }
+    for (const s of CLAUDE_CAR_STATES) {
+      const st = scopes[scopeOf(s)]
+      if (!st || st.more) c[s] = Math.max(c[s], serverCounts[s] ?? 0)
+      if (!isClosedClaudeCar(s)) c.activos += c[s]
+    }
     return c
-  }, [cars])
+  }, [cars, scopes, serverCounts])
+
+  // Descartados o vendidos: se piden al elegir su filtro (la primera vez)
+  const filterScope = scopeOf(filter)
+  const requested = useRef(new Set<Scope>(["activos"]))
+  useEffect(() => {
+    if (!isActive || !user || requested.current.has(filterScope)) return
+    requested.current.add(filterScope)
+    load(filterScope)
+  }, [isActive, user, filterScope, load])
 
   const [sort, setSort] = useState<SortKey>("recientes")
   useEffect(() => {
@@ -380,8 +450,10 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
     }
   }
 
-  const discardedCount = useMemo(() => cars.filter(c => c.estado === "descartado").length, [cars])
-  const soldCount = useMemo(() => cars.filter(c => c.estado === "retirado").length, [cars])
+  const discardedCount = counts.descartado ?? 0
+  const soldCount = counts.retirado ?? 0
+  /** Tras limpiar o con «Actualizar»: se vuelven a pedir los grupos ya cargados */
+  const reloadAll = () => Promise.all(SCOPES.filter(s => scopes[s]).map(s => load(s)))
 
   /** Pasa a «Descartado» los coches elegidos en el panel «Descartar coches» (se puede deshacer desde el aviso) */
   const discardCars = async (list: ClaudeCar[]): Promise<boolean> => {
@@ -455,12 +527,12 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
         </div>
         <div className="flex flex-wrap gap-2">
           <ClaudeDiscardDialog cars={cars} onDiscard={discardCars} />
-          <ClaudeCleanupDialog estado="descartado" count={discardedCount} onDone={load} />
-          <ClaudeCleanupDialog estado="retirado" count={soldCount} onDone={load} />
+          <ClaudeCleanupDialog estado="descartado" count={discardedCount} onDone={reloadAll} />
+          <ClaudeCleanupDialog estado="retirado" count={soldCount} onDone={reloadAll} />
           <Button variant="outline" size="sm" onClick={() => setShowLogs(v => !v)}>
             <History className="h-4 w-4" /> Registro
           </Button>
-          <Button variant="outline" size="sm" onClick={() => { setLoading(true); load() }}>
+          <Button variant="outline" size="sm" onClick={() => { setLoading(true); reloadAll() }}>
             <RefreshCw className="h-4 w-4" /> Actualizar
           </Button>
         </div>
@@ -575,6 +647,13 @@ export function ClaudeCarsTab({ isActive }: { isActive: boolean }) {
           ))}
         </div>
       )}
+      {scopes[filterScope]?.more && (
+        <div className="flex justify-center">
+          <Button variant="outline" onClick={() => loadMore(filterScope)} disabled={loadingMore}>
+            {loadingMore ? <Loader2 className="h-4 w-4 animate-spin" /> : <ChevronDown className="h-4 w-4" />} Cargar más coches
+          </Button>
+        </div>
+      )}
     </div>
   )
 }
@@ -587,7 +666,9 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
   onPatch: (changes: Partial<ClaudeCar>) => void
 }) {
   const [open, setOpen] = useState(false)
-  const [viewerIndex, setViewerIndex] = useState<number | null>(null)
+  // "inicio": abrir en la foto principal (se calcula cuando ya están las fotos)
+  const [viewerIndex, setViewerIndex] = useState<number | "inicio" | null>(null)
+  const [loadingPhotos, setLoadingPhotos] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [pasteOpen, setPasteOpen] = useState(false)
   const [pasted, setPasted] = useState("")
@@ -599,6 +680,17 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
   const lastContact = contactos.at(-1)
   const waitingSince = awaitingReplySince(contactos)
   const followUp = needsFollowUp(contactos)
+  // La lista no trae la galería (solo la foto principal): se pide al abrir el visor
+  const photosLoaded = car.fotos !== undefined
+  const openViewer = async () => {
+    if (!photosLoaded) {
+      setLoadingPhotos(true)
+      const d = await loadCarDetails(car.id)
+      setLoadingPhotos(false)
+      if (d) onPatch(d)
+    }
+    setViewerIndex("inicio")
+  }
 
   /** Vuelve a sacar todas las fotos del anuncio (el Worker las copia por tandas: se repite hasta terminar) */
   const refreshPhotos = async (given?: string[]) => {
@@ -691,13 +783,9 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
       {mainPhoto ? (
         <button
           type="button"
-          onClick={() => {
-            // Para depurar si el visor no enseña fotos: qué recibe exactamente
-            console.info(`[visor] ${car.id}: ${photos.length} foto(s), abre en la ${startIndex + 1}`, photos)
-            setViewerIndex(startIndex)
-          }}
+          onClick={openViewer}
           className="relative block aspect-[16/10] w-full overflow-hidden bg-muted"
-          title={photos.length > 1 ? `Ver las ${photos.length} fotos` : "Ver foto"}
+          title={!photosLoaded ? "Ver fotos" : photos.length > 1 ? `Ver las ${photos.length} fotos` : "Ver foto"}
         >
           <img
             src={mainPhoto}
@@ -707,7 +795,7 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
             style={{ objectPosition: `center ${car.foto_posicion_y ?? DEFAULT_PHOTO_POSITION_Y}%` }}
           />
           <span className="tabular absolute bottom-2 right-2 inline-flex items-center gap-1 rounded-full bg-black/60 px-2 py-0.5 text-xs font-medium text-white backdrop-blur">
-            <Images className="h-3.5 w-3.5" /> 1/{photos.length}
+            {loadingPhotos ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Images className="h-3.5 w-3.5" />}{photosLoaded ? ` 1/${photos.length}` : ""}
           </span>
         </button>
       ) : (
@@ -774,7 +862,7 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
       <PhotoViewer
         photos={photos}
         open={viewerIndex != null}
-        index={viewerIndex ?? 0}
+        index={viewerIndex === "inicio" ? startIndex : viewerIndex ?? 0}
         onClose={() => setViewerIndex(null)}
         mainPhoto={mainPhoto}
         onSetMain={setMain}

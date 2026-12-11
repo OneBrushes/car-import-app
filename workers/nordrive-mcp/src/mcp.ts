@@ -44,7 +44,7 @@ import {
     revisionIndicator, revisionStats, revisionSummaryText, type Revision, type RevisionPoint, type RevisionSection,
 } from "../../../lib/revision-coche"
 import { attachPendingRevisionPdfs } from "../../../lib/revision-link"
-import { CARS_TABLE, CONTACTS_TABLE, costSettings, db, logCall, ownerId } from "./db"
+import { CAR_WORK_SELECT, CARS_TABLE, CONTACTS_TABLE, costSettings, db, logCall, ownerId, SHORT_LINE_SELECT } from "./db"
 import { publicPrefix, pruneCarFolder, refreshFromListing, samePhoto, storePhotos, type StoredPhotos } from "./photos"
 import type { Env } from "./env"
 import { recalcNow, startRecalcAll } from "./venta"
@@ -403,7 +403,7 @@ export function buildServer(env: Env): McpServer {
             const [owner, settings, existing] = await Promise.all([
                 ownerId(client),
                 costSettings(client),
-                client.from(CARS_TABLE).select("*").eq("url", url).maybeSingle(),
+                client.from(CARS_TABLE).select(CAR_WORK_SELECT).eq("url", url).maybeSingle(),
             ])
             if (existing.error) throw new Error(existing.error.message)
             // No pisar el precio de venta bueno de la app (comparables con confianza media/alta, o puesto a mano) salvo forzar
@@ -430,9 +430,11 @@ export function buildServer(env: Env): McpServer {
             // La facilidad que da Claude queda marcada como suya: un recálculo solo la cambia con datos fiables (no con una estimada)
             if (incoming.facilidad_venta !== undefined) incoming.facilidad_venta_fuente = incoming.facilidad_venta == null ? null : "claude"
             const row = { ...incoming, ...computeClaudeCar(merged, settings), ...(manualEq ? { equipamiento_manual: manualEq } : {}), updated_at: new Date().toISOString() }
+            // Respuesta corta: solo lo que enseña su línea (y las fotos, para saber si hay que copiarlas); la fila entera solo con «completa»
+            const ret = respuesta === "completa" ? "*" : `${SHORT_LINE_SELECT}, fotos, valor_hacienda_origen` as "*"
             const saved = await saveTolerant(row, r => existing.data
-                ? client.from(CARS_TABLE).update(r).eq("id", existing.data.id).select("*").single()
-                : client.from(CARS_TABLE).insert({ ...r, user_id: owner, estado: "nuevo" }).select("*").single())
+                ? client.from(CARS_TABLE).update(r).eq("id", existing.data.id).select(ret).single()
+                : client.from(CARS_TABLE).insert({ ...r, user_id: owner, estado: "nuevo" }).select(ret).single())
             if (saved.error) throw new Error(saved.error.message)
             let car = saved.data as ClaudeCar
 
@@ -442,7 +444,7 @@ export function buildServer(env: Env): McpServer {
             if (foto_url !== undefined || fotos !== undefined) {
                 const list = fotos ?? car.fotos ?? []
                 const stored = await storePhotos(client, env.SUPABASE_URL, car.id, foto_url ? [foto_url, ...list] : list)
-                const upd = await client.from(CARS_TABLE).update(photoRow(stored, foto_posicion_y)).eq("id", car.id).select("*").single()
+                const upd = await client.from(CARS_TABLE).update(photoRow(stored, foto_posicion_y)).eq("id", car.id).select(ret).single()
                 if (upd.error) throw new Error(upd.error.message)
                 car = upd.data as ClaudeCar
                 notes = photoNotes(stored)
@@ -450,15 +452,15 @@ export function buildServer(env: Env): McpServer {
                 const refreshed = await refreshCarPhotos(client, env, car.id)
                 if (refreshed) { car = refreshed.car; notes = photoNotes(refreshed) }
                 if (foto_posicion_y !== undefined) {
-                    const upd = await client.from(CARS_TABLE).update({ foto_posicion_y }).eq("id", car.id).select("*").single()
+                    const upd = await client.from(CARS_TABLE).update({ foto_posicion_y }).eq("id", car.id).select(ret).single()
                     if (!upd.error) car = upd.data as ClaudeCar
                 }
             } else if (foto_posicion_y !== undefined) {
-                const upd = await client.from(CARS_TABLE).update({ foto_posicion_y }).eq("id", car.id).select("*").single()
+                const upd = await client.from(CARS_TABLE).update({ foto_posicion_y }).eq("id", car.id).select(ret).single()
                 if (!upd.error) car = upd.data as ClaudeCar
             }
 
-            ;[car] = await attachContacts(client, [car])
+            if (respuesta === "completa") [car] = await attachContacts(client, [car])
             const action = existing.data ? "Actualizado (la URL ya estaba guardada)" : "Guardado"
             if (!existing.data) await notifyOwner(client, env, {
                 title: `🚗 Nuevo coche: ${carName(car)}`,
@@ -484,8 +486,10 @@ export function buildServer(env: Env): McpServer {
                 "Lista los coches de 'Guardados por Claude', del más reciente al más antiguo. Por defecto (formato \"resumen\") una línea por coche, " +
                 "hasta 300: id | coche | año | km | precio en Alemania | venta en España actual | venta antes del recálculo con comparables | beneficio | " +
                 "beneficio antes | nº comparables | confianza | fuente del precio (claude / comparables / manual) | estado | fecha del recálculo. " +
-                "Con formato \"completo\", la ficha entera con desglose, fotos y contactos (máx. 50). Filtros opcionales: estado, marca, beneficio " +
-                "mínimo y cambios_recalculo (solo los coches cuyo precio de venta cambió al menos ese % con el recálculo, de mayor a menor cambio).",
+                "Con formato \"completo\", la ficha con desglose, fotos y contactos (máx. 50; con más de 5 coches sin el resumen de comparables ni el " +
+                "ajuste del equipamiento, que se ven pidiendo ese coche con limite 1 o pocos). Filtros opcionales: estado, marca, beneficio " +
+                "mínimo y cambios_recalculo (solo los coches cuyo precio de venta cambió al menos ese % con el recálculo, de mayor a menor cambio). " +
+                "Para ver los siguientes, desde = cuántos saltar (p. ej. desde: 300).",
             inputSchema: {
                 estado: stateSchema.optional().describe("Solo coches en este estado"),
                 marca: z.string().trim().min(1).max(60).optional().describe("Solo esta marca (no distingue mayúsculas)"),
@@ -494,15 +498,19 @@ export function buildServer(env: Env): McpServer {
                 cambios_recalculo: z.union([z.boolean(), z.number().min(0).max(100)]).optional()
                     .describe("Solo coches cuyo precio de venta cambió con el recálculo al menos este % (true = 10 %), ordenados por el cambio de mayor a menor"),
                 limite: z.number().int().min(1).max(300).optional().describe("Máximo de coches (por defecto 300 en resumen y 50 en completo)"),
+                desde: z.number().int().min(0).max(5000).optional().describe("Saltar los N primeros (paginación; por defecto 0)"),
             },
             annotations: { readOnlyHint: true },
         },
-        async ({ estado, marca, margen_minimo, formato, cambios_recalculo, limite }) => logged(client, "listar_coches", async () => {
+        async ({ estado, marca, margen_minimo, formato, cambios_recalculo, limite, desde }) => logged(client, "listar_coches", async () => {
             const resumenFmt = formato !== "completo"
             const max = Math.min(limite ?? (resumenFmt ? 300 : 50), resumenFmt ? 300 : 50)
             const minPct = cambios_recalculo === true ? 10 : typeof cambios_recalculo === "number" ? cambios_recalculo : null
             // Con cambios_recalculo se miran todos (hasta 1000) y luego se recorta tras ordenar por el cambio
-            let query = client.from(CARS_TABLE).select(resumenFmt ? SUMMARY_COLUMNS : "*").order("created_at", { ascending: false }).limit(minPct != null ? 1000 : max)
+            // Completo con muchos coches: sin los JSON de la ficha (resumen de comparables, ajuste del equipamiento…)
+            const from = minPct != null ? 0 : desde ?? 0
+            let query = client.from(CARS_TABLE).select(resumenFmt ? SUMMARY_COLUMNS : max <= 5 ? "*" : CAR_WORK_SELECT)
+                .order("created_at", { ascending: false }).range(from, from + (minPct != null ? 1000 : max) - 1)
             if (estado) query = query.eq("estado", estado)
             if (marca) query = query.ilike("marca", marca.replace(/[%_]/g, "\\$&"))
             if (margen_minimo != null) query = query.gte("beneficio", margen_minimo)
@@ -511,15 +519,17 @@ export function buildServer(env: Env): McpServer {
 
             if (resumenFmt || minPct != null) {
                 // Precio y beneficio de antes del recálculo con comparables (historial)
+                // Solo las filas que usa beforeRecalc (el primer recálculo aplicado que cambió a comparables), no todo el historial
                 const hist = await client.from("precio_venta_historial")
-                    .select("coche_id, created_at, precio_anterior, beneficio_anterior, fuente_anterior, fuente_nueva, aplicado").limit(20000)
+                    .select("coche_id, created_at, precio_anterior, beneficio_anterior, fuente_anterior, fuente_nueva, aplicado")
+                    .eq("aplicado", true).eq("fuente_nueva", "comparables").or("fuente_anterior.is.null,fuente_anterior.neq.comparables").limit(20000)
                 const before = beforeRecalc((hist.data ?? []) as HistoryRow[])
                 let rows = (data ?? []) as unknown as ClaudeCar[]
                 if (minPct != null) rows = filterRecalcChanges(rows, before, minPct).slice(0, max)
                 if (resumenFmt) {
                     const head = minPct != null
                         ? `${rows.length} coche(s) cuyo precio de venta cambió ≥ ${minPct} % con el recálculo (de mayor a menor cambio).`
-                        : `${rows.length} coche(s).`
+                        : `${rows.length} coche(s)${from ? ` (desde el ${from + 1})` : ""}.${rows.length === max ? ` Puede haber más: desde: ${from + max}.` : ""}`
                     const text = rows.length ? [SUMMARY_HEADER, ...rows.map(c => summaryLine(c, before.get(c.id)))].join("\n") : "No hay coches con esos filtros."
                     return {
                         result: { content: [{ type: "text", text: `${head}\n${text}` }] },
@@ -533,7 +543,7 @@ export function buildServer(env: Env): McpServer {
                 ? cars.map(c => `• [${c.id}] ${summary(c).replace(/\n/g, " · ")}\n  ${c.url}`).join("\n")
                 : "No hay coches con esos filtros."
             return {
-                result: { content: [{ type: "text", text: `${cars.length} coche(s).\n${text}` }, { type: "text", text: JSON.stringify(cars, null, 2) }] },
+                result: { content: [{ type: "text", text: `${cars.length} coche(s).${cars.length === max ? ` Puede haber más: desde: ${from + max}.` : ""}\n${text}` }, { type: "text", text: JSON.stringify(cars, null, 2) }] },
                 resumen: `${cars.length} coche(s)${estado ? ` · ${estado}` : ""}${marca ? ` · ${marca}` : ""}${margen_minimo != null ? ` · ≥ ${margen_minimo} €` : ""}`,
             }
         }),
@@ -566,7 +576,7 @@ export function buildServer(env: Env): McpServer {
             const photoChange = foto_url !== undefined || fotos !== undefined || foto_posicion_y !== undefined
             if (Object.keys(patch).length === 0 && !photoChange && !equipmentChange) return { result: errorResult("No has indicado ningún cambio."), carId: id }
 
-            const current = await client.from(CARS_TABLE).select("*").eq("id", id).maybeSingle()
+            const current = await client.from(CARS_TABLE).select(CAR_WORK_SELECT).eq("id", id).maybeSingle()
             if (current.error) throw new Error(current.error.message)
             if (!current.data) return { result: errorResult(`No existe ningún coche de Claude con id ${id}.`), carId: id }
 
@@ -608,9 +618,11 @@ export function buildServer(env: Env): McpServer {
             } else if (foto_posicion_y !== undefined) {
                 row.foto_posicion_y = foto_posicion_y
             }
-            const saved = await saveTolerant(row, r => client.from(CARS_TABLE).update(r).eq("id", id).select("*").single())
+            // Respuesta corta: solo lo que enseña su línea; la fila entera (con contactos) solo con «completa»
+            const completa = respuesta === "completa"
+            const saved = await saveTolerant(row, r => client.from(CARS_TABLE).update(r).eq("id", id).select(completa ? "*" : SHORT_LINE_SELECT).single())
             if (saved.error) throw new Error(saved.error.message)
-            const [car] = await attachContacts(client, [saved.data as ClaudeCar])
+            const [car] = completa ? await attachContacts(client, [saved.data as unknown as ClaudeCar]) : [saved.data as unknown as ClaudeCar]
             const changed = [...Object.keys(patch), ...(equipmentChange ? ["equipamiento"] : []), ...PHOTO_KEYS.filter(k => ({ foto_url, fotos, foto_posicion_y })[k] !== undefined)]
             notes = [...priceNotes, ...notes]
             return {
@@ -1330,7 +1342,7 @@ export function buildServer(env: Env): McpServer {
             const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
             const ids = [...new Set(anuncios.map(a => a.id).filter(id => uuid.test(id)))]
             const [{ data, error }, settings] = await Promise.all([
-                ids.length ? client.from(CARS_TABLE).select("*").in("id", ids) : Promise.resolve({ data: [], error: null }),
+                ids.length ? client.from(CARS_TABLE).select(CAR_WORK_SELECT).in("id", ids) : Promise.resolve({ data: [], error: null }),
                 costSettings(client),
             ])
             if (error) throw new Error(error.message)
@@ -1371,7 +1383,7 @@ export function buildServer(env: Env): McpServer {
             },
         },
         async ({ id, estado, precio, nota }) => logged(client, "marcar_anuncio", async () => {
-            const [{ data: car, error }, settings] = await Promise.all([client.from(CARS_TABLE).select("*").eq("id", id).maybeSingle(), costSettings(client)])
+            const [{ data: car, error }, settings] = await Promise.all([client.from(CARS_TABLE).select(CAR_WORK_SELECT).eq("id", id).maybeSingle(), costSettings(client)])
             if (error) throw new Error(error.message)
             if (!car) return { result: errorResult(`No existe ningún coche de Claude con id ${id}.`), carId: id }
             const review = planReview(car as CarRow, {

@@ -1,6 +1,8 @@
 // Limpieza de coches descartados y vendidos / retirados (para que la base de datos y el almacenamiento ocupen menos):
 //  · Automática: a los 2 días de descartar un coche (descartado_en) o de pasar a «Vendido / retirado» (retirado_en) se borran
 //    sus fotos del bucket «coches-claude», menos la principal. Cada noche de 03:00 a 03:59 de Madrid, por tandas.
+//  · Automática: a los 30 días de descartar un coche se compacta su información (JSON del recálculo y del equipamiento,
+//    comparables): si vuelve a activo, se recalcula. Tras la limpieza de fotos, cada noche, por tandas.
 //  · Botones «Eliminar descartados» / «Eliminar vendidos» de la app, con tres modos (por tandas; la app repite hasta acabar):
 //      fotos     → borra TODAS las fotos y compacta la información (deja solo los datos básicos del coche)
 //      primera   → deja solo la foto principal (la app la reduce) y compacta la información
@@ -35,6 +37,28 @@ const COMPACT_PATCH = {
   desglose: {}, resumen_comparables: null, avisos_recalculo: null, aviso_impuesto: null, viaje_detalle: null,
   facilidad_venta_motivo: null, comparables_p25: null, comparables_mediana: null, comparables_p75: null,
   precio_venta_propuesto: null, beneficio_propuesto: null, revisar_precio: false,
+  ajuste_equipamiento: null, equipamiento_fotos: null,
+}
+
+export const COMPACT_DISCARDED_DAYS = 30
+const COMPACT_BATCH = 25
+
+/** Descartados hace más de 30 días sin compactar: se vacían los JSON grandes y se borran sus comparables (null = falta SQL) */
+export async function compactOldDiscarded(client: SupabaseClient, now = new Date()): Promise<number | null> {
+  const limite = new Date(now.getTime() - COMPACT_DISCARDED_DAYS * 86400_000).toISOString()
+  const { data, error } = await client.from(CARS_TABLE).select("id")
+    .eq("estado", "descartado").lt("descartado_en", limite).is("compactado_en", null).is("movido_a", null).limit(COMPACT_BATCH)
+  if (error) {
+    if (missingColumn(error.message)) return null
+    throw new Error(error.message)
+  }
+  const ids = (data ?? []).map(r => r.id as string)
+  if (!ids.length) return 0
+  const del = await client.from("comparables_espana").delete().in("coche_id", ids)
+  if (del.error && !/does not exist|schema cache/i.test(del.error.message)) throw new Error(del.error.message)
+  const upd = await client.from(CARS_TABLE).update({ ...COMPACT_PATCH, compactado_en: now.toISOString() }).in("id", ids).eq("estado", "descartado")
+  if (upd.error) throw new Error(upd.error.message)
+  return ids.length
 }
 
 /** Archivos de la carpeta de un coche con su tamaño */

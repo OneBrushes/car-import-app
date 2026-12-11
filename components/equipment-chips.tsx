@@ -7,6 +7,7 @@ import { useState } from "react"
 import { AlertTriangle, Camera, ChevronDown, ChevronUp, Loader2, RotateCcw, ScanText, Sparkles } from "lucide-react"
 import { toast } from "sonner"
 import type { ClaudeCar } from "@/lib/claude-cars"
+import { useCarDetails } from "@/lib/claude-car-columns"
 import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, mergeEquipment, photoAccepted, photoRule, withPhotos, type ExtraId } from "@/lib/spain-prices/equipment"
 import { ventaApi } from "@/components/spain-comparables"
 
@@ -20,6 +21,8 @@ const SOURCE_TEXT: Record<string, string> = {
 export function EquipmentChips({ car, onPatch }: { car: ClaudeCar; onPatch: (changes: Partial<ClaudeCar>) => void }) {
   const [open, setOpen] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
+  // La lista no trae el ajuste del equipamiento (solo su nivel): se pide al abrir
+  useCarDetails(car, open, onPatch)
   const manual = car.equipamiento_manual ?? {}
   const fotos = car.equipamiento_fotos ?? null
   // Cuándo cuenta una foto: 0,8; en los extras caros (≥ 1.000 €), 0,85 o verse en 2 fotos
@@ -28,7 +31,7 @@ export function EquipmentChips({ car, onPatch }: { car: ClaudeCar; onPatch: (cha
   const fromPhoto = (id: ExtraId) => !(id in manual) && car.equipamiento?.valores?.[id] == null && photoAccepted(id, fotos?.extras?.[id], MIN_CONF)
   const si = EXTRA_IDS.filter(id => valores[id] === true).length
   const no = EXTRA_IDS.filter(id => valores[id] === false).length
-  const nivel = car.ajuste_equipamiento?.nivel
+  const nivel = car.ajuste_equipamiento?.nivel ?? car.nivel_equipamiento ?? undefined
 
   const call = async (key: string, body: Record<string, unknown>, ok?: string) => {
     setBusy(key)

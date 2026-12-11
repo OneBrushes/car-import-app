@@ -41,3 +41,10 @@ export async function logCall(client: SupabaseClient, entry: { herramienta: stri
     })
     if (error) console.error("No se pudo guardar el registro de la llamada:", error.message)
 }
+
+// Columnas que se leen de coches_claude (sin los JSON grandes de la ficha cuando no hacen falta)
+import { CAR_WORK_SELECT as WORK, SHORT_LINE_SELECT as SHORT } from "../../../lib/claude-car-fields"
+// Tipados como "*" para que supabase-js dé la fila de coches_claude como hasta ahora (con un texto calculado no sabe leerlo);
+// las columnas que no se piden llegan como undefined y el código que las usa no las necesita
+export const CAR_WORK_SELECT = WORK as "*"
+export const SHORT_LINE_SELECT = SHORT as "*"

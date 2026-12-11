@@ -9,12 +9,12 @@
 // Despliegue: ver workers/nordrive-mcp/README.md
 import { AuthorizationError, CimdFetchError, OAuthProvider, type ConsentDescription } from "@cloudflare/workers-oauth-provider"
 import { handleMcp, refreshCarPhotos } from "./mcp"
-import { CARS_TABLE, costSettings, db, logCall, ownerId } from "./db"
+import { CAR_WORK_SELECT, CARS_TABLE, costSettings, db, logCall, ownerId } from "./db"
 import { notifyAlerts, reviewCars, runDailyBatch, saveReviews, saveSummary, reviewableCars, SUMMARY_TABLE } from "./revision"
 import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewedToday, type CarRow } from "../../../lib/listing-check"
 import type { Env } from "./env"
 import { webApi } from "./web"
-import { cleanDiscardedPhotos, cleanupBatch, replacePhoto } from "./limpieza"
+import { cleanDiscardedPhotos, cleanupBatch, compactOldDiscarded, replacePhoto } from "./limpieza"
 import { retryErrors, startRecalcAll, recalcNow, runQueueTick, saveSaleSettings, savePhotoSettings, setSalePrice, updateCarEquipment } from "./venta"
 import { PUSH_TABLE, deletePushSubscription, notifyOwner, notifyUser, pushConfigured, savePushSubscription } from "./push"
 
@@ -74,8 +74,14 @@ async function discardCleanupTick(env: Env): Promise<boolean> {
     const client = db(env)
     try {
         const r = await cleanDiscardedPhotos(client, env)
-        if (!r || !r.limpiados) return false
-        await logCall(client, { herramienta: "limpieza_descartados", ok: true, resumen: `${r.limpiados} coche(s) descartados o vendidos: ${r.fotos} foto(s) borradas (se deja la principal)` })
+        if (r?.limpiados) {
+            await logCall(client, { herramienta: "limpieza_descartados", ok: true, resumen: `${r.limpiados} coche(s) descartados o vendidos: ${r.fotos} foto(s) borradas (se deja la principal)` })
+            return true
+        }
+        // Fotos al día: los descartados hace más de 30 días se compactan (menos datos que leer y guardar)
+        const n = await compactOldDiscarded(client)
+        if (!n) return false
+        await logCall(client, { herramienta: "limpieza_descartados", ok: true, resumen: `${n} coche(s) descartados hace más de 30 días compactados (sin JSON del recálculo ni comparables)` })
         return true
     } catch (e) {
         await logCall(client, { herramienta: "limpieza_descartados", ok: false, error: e instanceof Error ? e.message : String(e) })
@@ -464,7 +470,7 @@ async function revisionApi(request: Request, env: Env): Promise<Response> {
     const body = (await request.json().catch(() => ({}))) as { ids?: string[]; simular?: boolean }
     if (!Array.isArray(body.ids) || !body.ids.length || body.ids.length > 10) return text("Pasa entre 1 y 10 ids", 400)
     const client = db(env)
-    const [{ data, error }, settings] = await Promise.all([client.from(CARS_TABLE).select("*").in("id", body.ids), costSettings(client)])
+    const [{ data, error }, settings] = await Promise.all([client.from(CARS_TABLE).select(CAR_WORK_SELECT).in("id", body.ids), costSettings(client)])
     if (error) return text(error.message, 500)
     const order = new Map(body.ids.map((id, i) => [id, i]))
     const cars = (data ?? []).sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0))
@@ -509,7 +515,7 @@ async function localReviewApi(request: Request, env: Env, path: string): Promise
             const body = (await request.json().catch(() => ({}))) as { resultados?: { id: string; estado: string; precio?: number | null; motivo?: string; http_status?: number | null }[] }
             const items = (body.resultados ?? []).filter(r => r && typeof r.id === "string" && (r.estado === "activo" || r.estado === "retirado"))
             if (!items.length || items.length > 50) return text("Pasa entre 1 y 50 resultados (estado activo o retirado)", 400)
-            const [{ data, error }, settings] = await Promise.all([client.from(CARS_TABLE).select("*").in("id", items.map(r => r.id)), costSettings(client)])
+            const [{ data, error }, settings] = await Promise.all([client.from(CARS_TABLE).select(CAR_WORK_SELECT).in("id", items.map(r => r.id)), costSettings(client)])
             if (error) return text(error.message, 500)
             const byId = new Map((data ?? []).map(c => [c.id as string, c as CarRow]))
             const reviews = items.filter(r => byId.has(r.id)).map(r => planReview(byId.get(r.id)!, {

@@ -11,7 +11,7 @@ import {
     classifyListing, listingPortal, madridDate, nextWorkerBatch, planReview, REVIEWED_CAR_STATES, type AppliedReview, type CarRow, type RevisionOrigin, reviewChangeLines, type ListingCheck, type ListingFetch,
 } from "../../../lib/listing-check"
 import type { ImportCostSettings } from "../../../lib/import-costs"
-import { CARS_TABLE } from "./db"
+import { CAR_WORK_SELECT, CARS_TABLE } from "./db"
 import type { Env } from "./env"
 import { notifyOwner } from "./push"
 
@@ -167,7 +167,7 @@ export async function reviewableCars(client: SupabaseClient): Promise<CarRow[]> 
 /** La fila entera de los coches de la tanda (la revisión recalcula coste y beneficio si cambia el precio), en el mismo orden */
 export async function fullCars(client: SupabaseClient, ids: string[]): Promise<CarRow[]> {
     if (!ids.length) return []
-    const { data, error } = await client.from(CARS_TABLE).select("*").in("id", ids)
+    const { data, error } = await client.from(CARS_TABLE).select(CAR_WORK_SELECT).in("id", ids)
     if (error) throw new Error(error.message)
     const byId = new Map(((data ?? []) as CarRow[]).map(c => [c.id, c]))
     return ids.map(id => byId.get(id)).filter((c): c is CarRow => !!c)

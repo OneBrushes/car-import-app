@@ -9,6 +9,7 @@ import { supabase } from "@/lib/supabase"
 import { formatEUR } from "@/lib/import-costs"
 import { Button } from "@/components/ui/button"
 import type { ClaudeCar } from "@/lib/claude-cars"
+import { useCarDetails } from "@/lib/claude-car-columns"
 import { BODY_LABELS, type BodyType } from "@/lib/spain-prices/classify"
 import { EXTRA_BY_ID, EXTRA_IDS, type ComparableEquipment } from "@/lib/spain-prices/equipment"
 
@@ -165,6 +166,8 @@ export function SpainComparables({ car, onPatch }: { car: ClaudeCar; onPatch: (c
   const [rows, setRows] = useState<ComparableRow[] | null>(null)
   const [showRejected, setShowRejected] = useState(false)
   const [recalculating, setRecalculating] = useState(false)
+  // Resumen y avisos del recálculo: la lista no los trae, se piden al abrir
+  useCarDetails(car, open, onPatch)
 
   useEffect(() => {
     if (!open) return

@@ -26,7 +26,7 @@ import {
 } from "../../../lib/spain-prices/photos-ai"
 type Anthropic = ReturnType<typeof makeAnthropic>
 import { notifyOwner } from "./push"
-import { CARS_TABLE, costSettings } from "./db"
+import { CAR_WORK_SELECT, CARS_TABLE, costSettings } from "./db"
 import type { Env } from "./env"
 
 export const QUEUE_TABLE = "recalculos_cola"
@@ -116,7 +116,7 @@ export async function recalcCar(
   client: SupabaseClient, env: Env, cocheId: string, origen: RecalcOrigin,
   opts: { modoLote?: boolean; settings?: ImportCostSettings; saleOpts?: EstimateOptions; ahorro?: boolean; analizarFotos?: boolean; reanalizarFotos?: boolean } = {},
 ): Promise<ProcessOutcome> {
-  const { data: car, error } = await client.from(CARS_TABLE).select("*").eq("id", cocheId).maybeSingle()
+  const { data: car, error } = await client.from(CARS_TABLE).select(CAR_WORK_SELECT).eq("id", cocheId).maybeSingle()
   if (error) throw new Error(error.message)
   if (!car) return { ok: false, resumen: "Ese coche ya no existe" }
   const [settings, saleOpts, priceRows] = await Promise.all([opts.settings ?? costSettings(client), opts.saleOpts ?? saleOptions(client), extraPriceRows(client)])

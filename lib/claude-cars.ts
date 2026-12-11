@@ -204,6 +204,8 @@ export interface ClaudeCarFields {
     equipamiento?: StoredEquipment | null
     equipamiento_manual?: Equipment | null
     ajuste_equipamiento?: EquipmentSummary | null
+    /** Solo el nivel del ajuste (A/B/C): lo que pide la lista; el ajuste entero se carga al abrir la ficha (lib/claude-car-columns) */
+    nivel_equipamiento?: string | null
     /** Lo visto en las fotos con IA (lib/spain-prices/photos-ai.ts) */
     equipamiento_fotos?: CarPhotoAnalysisLite | null
 }
