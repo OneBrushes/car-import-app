@@ -32,8 +32,15 @@ describe("duplicados", () => {
 
   it("entre portales: mismo año, km ±1.000 y precio ±5 %", () => {
     expect(sameCar(base, { ...base, fuente: "wallapop", anuncio_id: "w", precio: 20200, km: 44100 })).toBe(true)
-    expect(sameCar(base, { ...base, fuente: "wallapop", anuncio_id: "w", precio: 19900 })).toBe(false) // −5,7 %
+    expect(sameCar(base, { ...base, fuente: "wallapop", anuncio_id: "w", precio: 19900, km: 45500 })).toBe(false) // −5,7 %
     expect(sameCar(base, { ...base, fuente: "cochesnet", anuncio_id: "c", km: null })).toBe(false) // sin km no se junta
+  })
+
+  it("mismos km exactos y año: el mismo coche aunque el precio se separe hasta un 20 % (financiado / contado)", () => {
+    const w = { ...base, fuente: "wallapop" as const, anuncio_id: "w", km: 108973, precio: 15490 }
+    expect(sameCar(w, { ...base, fuente: "cochesnet", anuncio_id: "c", km: 108973, precio: 17990 })).toBe(true)
+    expect(sameCar(w, { ...base, fuente: "cochesnet", anuncio_id: "c", km: 108973, precio: 19990 })).toBe(false) // +22 %
+    expect(sameCar(w, { ...base, fuente: "cochesnet", anuncio_id: "c", km: 108974, precio: 17990 })).toBe(false)
   })
 
   it("de cada coche se queda el anuncio más reciente", () => {
@@ -68,6 +75,14 @@ describe("anuncios que no son esa versión", () => {
   it("averiados con otras palabras", () => {
     const c = comp({ titulo: "Scirocco R para reparar" })
     expect(estimate({ carroceria: "coupe", acabado: "R", cv: 265, anio: 2013, km: 176000 }, [{ ...c, accidentado: /para reparar/.test(c.titulo) }]).decisiones.get(`wallapop:${c.anuncio_id}`)?.motivo).toMatch(/averiado/)
+  })
+  it("precio disparado: por encima del 160 % de la mediana (el Scirocco R a 31.000 €)", () => {
+    const target: Target = { carroceria: "coupe", acabado: "R", cv: 265, anio: 2013, km: 176000 }
+    const normales = [15500, 16000, 16800, 18500].map((precio, i) => comp({ precio, km: 150000 + i * 9000 }))
+    const caro = comp({ fuente: "cochesnet", precio: 31000, km: 161000 })
+    const r = estimate(target, [...normales, caro])
+    expect(r.decisiones.get(`cochesnet:${caro.anuncio_id}`)?.motivo).toBe("precio por encima del 160 % de la mediana")
+    expect(r.p75!).toBeLessThan(19000)
   })
   it("precio de relleno: menos de 3.000 €", () => {
     const c = comp({ precio: 2500 })

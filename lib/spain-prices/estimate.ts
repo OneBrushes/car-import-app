@@ -256,6 +256,11 @@ export const MIN_PRECIO_COMPARABLE = 3000
 /** Duplicados: km ±1.000 (mismo portal y entre portales) y precio ±5 % entre portales */
 export const DUP_KM = 1000
 export const DUP_PRECIO_PCT = 0.05
+/** Con los mismos km exactos, el precio puede separarse hasta un 20 % (financiado / contado) y sigue siendo el mismo coche */
+export const DUP_PRECIO_KM_EXACTOS = 0.2
+/** Fuera de comparación los precios por debajo del 60 % o por encima del 160 % de la mediana */
+export const PRECIO_MIN_MEDIANA = 0.6
+export const PRECIO_MAX_MEDIANA = 1.6
 
 export const SOURCE_LABEL: Record<SpainListing["fuente"], string> = { wallapop: "Wallapop", autoscout24: "AutoScout24", cochesnet: "coches.net" }
 
@@ -270,6 +275,8 @@ export function sameCar(a: SpainListing, b: SpainListing): boolean {
   if (a.km == null || b.km == null) {
     return a.km == null && b.km == null && a.fuente === b.fuente && a.precio === b.precio && normTitle(a.titulo) === normTitle(b.titulo)
   }
+  // Entre portales, mismos km exactos (y año): el mismo coche aunque uno tenga el precio financiado y otro el de contado (±20 %)
+  if (a.fuente !== b.fuente && a.km === b.km && a.km > 0) return Math.abs(a.precio - b.precio) <= Math.max(a.precio, b.precio) * DUP_PRECIO_KM_EXACTOS
   if (Math.abs(a.km - b.km) > DUP_KM) return false
   if (a.fuente === b.fuente) return a.precio === b.precio
   return Math.abs(a.precio - b.precio) <= Math.max(a.precio, b.precio) * DUP_PRECIO_PCT
@@ -356,9 +363,13 @@ export function estimate(target: Target, comparables: Comparable[], opts: Estima
   for (const [lvl, years, kms, trim, cvTol] of levels) {
     reasons = new Map()
     const ok = clean.filter(c => { const r = pass(c, years, kms, trim, cvTol, highPct); if (r) reasons.set(key(c), r); return !r })
-    // Precios por debajo del 60 % de la mediana: casi seguro error o trampa
+    // Precios por debajo del 60 % de la mediana (error o trampa) o por encima del 160 % (otro coche, error o pedir por pedir)
     const med = weightedPercentile(ok.map(c => ({ v: c.precio, w: 1 })), 0.5)
-    const final = med ? ok.filter(c => { if (c.precio < med * 0.6) { reasons.set(key(c), "precio por debajo del 60 % de la mediana"); return false } return true }) : ok
+    const final = med ? ok.filter(c => {
+      if (c.precio < med * PRECIO_MIN_MEDIANA) { reasons.set(key(c), "precio por debajo del 60 % de la mediana"); return false }
+      if (c.precio > med * PRECIO_MAX_MEDIANA) { reasons.set(key(c), "precio por encima del 160 % de la mediana"); return false }
+      return true
+    }) : ok
     nivel = lvl
     if (!equipo) {
       chosen = final
