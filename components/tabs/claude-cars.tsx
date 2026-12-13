@@ -18,7 +18,8 @@ import { ClaudeCleanupDialog } from "@/components/claude-cleanup-dialog"
 import { BOOKMARKLET, pastedPayload, photosFromPasted } from "@/components/import-from-url"
 import { EquipmentChips } from "@/components/equipment-chips"
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog"
-import { autoFramingY, DEFAULT_PHOTO_POSITION_Y } from "@/lib/image-size"
+import { autoFramingY, DEFAULT_PHOTO_POSITION_Y, miniPhotoUrl } from "@/lib/image-size"
+import { createMiniPhoto } from "@/lib/photo-mini"
 import { toast } from "sonner"
 import { supabase } from "@/lib/supabase"
 import { useAuth } from "@/components/auth-provider"
@@ -680,6 +681,11 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
   const lastContact = contactos.at(-1)
   const waitingSince = awaitingReplySince(contactos)
   const followUp = needsFollowUp(contactos)
+  // Tarjeta: la miniatura de ~400 px de la principal (~16 KB); la foto grande solo en el visor. Si aún no existe, la grande
+  // y se crea la miniatura para la próxima vez
+  const miniPhoto = miniPhotoUrl(mainPhoto)
+  const [miniFailedFor, setMiniFailedFor] = useState<string | null>(null)
+  const cardPhoto = miniPhoto && miniFailedFor !== miniPhoto ? miniPhoto : mainPhoto
   // La lista no trae la galería (solo la foto principal): se pide al abrir el visor
   const photosLoaded = car.fotos !== undefined
   const openViewer = async () => {
@@ -788,9 +794,15 @@ function ClaudeCarCard({ car, busy, onState, onMove, onPatch }: {
           title={!photosLoaded ? "Ver fotos" : photos.length > 1 ? `Ver las ${photos.length} fotos` : "Ver foto"}
         >
           <img
-            src={mainPhoto}
+            src={cardPhoto ?? mainPhoto}
             alt={title}
             loading="lazy"
+            decoding="async"
+            onError={() => {
+              if (!miniPhoto || cardPhoto !== miniPhoto) return
+              setMiniFailedFor(miniPhoto)
+              createMiniPhoto(car.id, mainPhoto)
+            }}
             className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
             style={{ objectPosition: `center ${car.foto_posicion_y ?? DEFAULT_PHOTO_POSITION_Y}%` }}
           />

@@ -15,6 +15,7 @@ import type { SupabaseClient } from "@supabase/supabase-js"
 import { CARS_TABLE } from "./db"
 import type { Env } from "./env"
 import { PHOTOS_BUCKET, publicPrefix } from "./photos"
+import { withMinis } from "../../../lib/image-size"
 
 export const DISCARD_PHOTO_DAYS = 2
 /** Coches por ejecución: ~3 peticiones cada uno (listar, borrar, guardar) */
@@ -70,6 +71,8 @@ async function folder(client: SupabaseClient, carId: string): Promise<{ name: st
 /** Borra de la carpeta todo lo que no esté en keep. Devuelve los bytes antes y después */
 async function pruneFolder(client: SupabaseClient, supabaseUrl: string, carId: string, keep: string[]): Promise<{ antes: number; despues: number; quedan: { name: string; size: number }[] }> {
   const prefix = publicPrefix(supabaseUrl)
+  // La miniatura de la principal se queda con ella
+  keep = withMinis(keep)
   const keepPaths = new Set(keep.filter(u => u.startsWith(prefix)).map(u => u.slice(prefix.length)))
   const files = await folder(client, carId)
   const remove = files.filter(f => !keepPaths.has(f.name))

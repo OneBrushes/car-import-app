@@ -9,6 +9,7 @@
 // Despliegue: ver workers/nordrive-mcp/README.md
 import { AuthorizationError, CimdFetchError, OAuthProvider, type ConsentDescription } from "@cloudflare/workers-oauth-provider"
 import { handleMcp, refreshCarPhotos } from "./mcp"
+import { saveMiniFromApp } from "./photos"
 import { CAR_WORK_SELECT, CARS_TABLE, costSettings, db, logCall, ownerId } from "./db"
 import { notifyAlerts, reviewCars, runDailyBatch, saveReviews, saveSummary, reviewableCars, SUMMARY_TABLE } from "./revision"
 import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewDue, reviewedToday, type CarRow } from "../../../lib/listing-check"
@@ -236,6 +237,16 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
     const client = db(env)
     const owner = await ownerFromRequest(request, env, client)
     if ("error" in owner) return json({ error: owner.error }, owner.status)
+    if (path === "/api/coches/miniatura") {
+        // POST /api/coches/miniatura?id=<coche>&path=<coche>/<hash>-mini.webp  (cuerpo: la miniatura en WebP, creada por la app)
+        const u = new URL(request.url)
+        try {
+            const bytes = await saveMiniFromApp(client, u.searchParams.get("id") ?? "", u.searchParams.get("path") ?? "", await request.arrayBuffer())
+            return json({ ok: true, bytes })
+        } catch (e) {
+            return json({ error: e instanceof Error ? e.message : String(e) }, 400)
+        }
+    }
     if (path === "/api/coches/foto") {
         // POST /api/coches/foto?id=<coche>&path=<coche>/<archivo>  (cuerpo: la foto ya reducida en WebP)
         const u = new URL(request.url)

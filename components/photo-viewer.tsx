@@ -1,28 +1,16 @@
 "use client"
 
-// Visor de fotos a pantalla completa (yet-another-react-lightbox): deslizar con el dedo, flechas ← → y teclado,
-// miniaturas, zoom con doble clic o pellizco, cerrar con Esc, la X o deslizando hacia abajo, y precarga de las vecinas.
-import { useEffect, useMemo, useState } from "react"
+// Visor de fotos a pantalla completa (yet-another-react-lightbox): deslizar con el dedo, flechas ← → y teclado, contador
+// «3/15», zoom con doble clic o pellizco y cerrar con Esc, la X o deslizando hacia abajo.
+// Para gastar poca transferencia de Supabase Storage: sin tira de miniaturas (cargaba todas las fotos en grande) y solo se
+// bajan la foto que se ve y la siguiente; la anterior solo si ya se ha visto (entonces está en la caché del navegador).
+import { useEffect, useMemo, useRef, useState } from "react"
 import Lightbox from "yet-another-react-lightbox"
 import Zoom from "yet-another-react-lightbox/plugins/zoom"
-import Thumbnails from "yet-another-react-lightbox/plugins/thumbnails"
 import Counter from "yet-another-react-lightbox/plugins/counter"
 import "yet-another-react-lightbox/styles.css"
-import "yet-another-react-lightbox/plugins/thumbnails.css"
 import "yet-another-react-lightbox/plugins/counter.css"
 import { Loader2, Star } from "lucide-react"
-
-/** Miniatura ligera: las fotos de mobile.de aún sin copiar se piden a 360 px */
-export function thumbnailUrl(src: string): string {
-  try {
-    const url = new URL(src)
-    if (url.hostname.endsWith("classistatic.de")) url.searchParams.set("rule", "mo-360.jpg")
-    if (url.hostname.endsWith("pictures.autoscout24.net")) url.pathname = url.pathname.replace(/\/\d+x\d+\.webp$/, "/250x188.webp")
-    return url.toString()
-  } catch {
-    return src
-  }
-}
 
 interface PhotoViewerProps {
   photos: string[]
@@ -39,14 +27,16 @@ interface PhotoViewerProps {
 export function PhotoViewer({ photos, open, index, onClose, mainPhoto, onSetMain, title }: PhotoViewerProps) {
   const [current, setCurrent] = useState(index)
   const [saving, setSaving] = useState(false)
-  useEffect(() => { if (open) setCurrent(index) }, [open, index])
+  // Fotos ya vistas en esta apertura del visor (la anterior solo se pinta si está aquí)
+  const seen = useRef(new Set<number>())
+  useEffect(() => { if (open) { setCurrent(index); seen.current = new Set([index]) } }, [open, index])
 
   // IMPORTANTE: la librería vuelve a la foto `index` cada vez que recibe un array `slides` nuevo. Cambiar de foto
   // vuelve a pintar este componente; si `slides` se creara en cada render, el visor saltaría siempre a la primera
   // (el bug de "no avanza de la 1/15"). Por eso solo cambia cuando cambian de verdad las fotos.
   const photosKey = photos.join("\n")
   const slides = useMemo(
-    () => photosKey.split("\n").filter(Boolean).map(src => ({ src, alt: title, thumbnail: thumbnailUrl(src) })),
+    () => photosKey.split("\n").filter(Boolean).map(src => ({ src, alt: title })),
     [photosKey, title],
   )
 
@@ -80,15 +70,16 @@ export function PhotoViewer({ photos, open, index, onClose, mainPhoto, onSetMain
       close={onClose}
       index={index}
       slides={slides}
-      plugins={[Zoom, Thumbnails, Counter]}
-      on={{ view: ({ index: i }) => setCurrent(i) }}
+      plugins={[Zoom, Counter]}
+      on={{ view: ({ index: i }) => { seen.current.add(i); setCurrent(i) } }}
+      // La librería siempre prepara la anterior y la siguiente: la anterior se deja vacía si aún no se ha visto
+      render={{ slide: ({ offset }) => (offset < 0 && !seen.current.has((current + offset + photos.length) % photos.length) ? <div /> : undefined) }}
       carousel={{ preload: 1, finite: photos.length <= 1 }}
       controller={{ closeOnPullDown: true, closeOnBackdropClick: true }}
       zoom={{ maxZoomPixelRatio: 3, doubleClickMaxStops: 2, scrollToZoom: true }}
-      thumbnails={{ width: 96, height: 64, border: 0, borderRadius: 6, padding: 0, gap: 8, imageFit: "cover", vignette: false }}
       counter={{ container: { style: { top: "unset", bottom: 0 } } }}
       toolbar={{ buttons: [setMainButton, "zoom", "close"].filter(Boolean) as React.ReactNode[] }}
-      labels={{ Close: "Cerrar", Next: "Siguiente", Previous: "Anterior", "Zoom in": "Acercar", "Zoom out": "Alejar", "Show thumbnails": "Mostrar miniaturas", "Hide thumbnails": "Ocultar miniaturas" }}
+      labels={{ Close: "Cerrar", Next: "Siguiente", Previous: "Anterior", "Zoom in": "Acercar", "Zoom out": "Alejar" }}
       styles={{ container: { backgroundColor: "#000" } }}
     />
   )

@@ -11,9 +11,10 @@ import type { SupabaseClient } from "@supabase/supabase-js"
 import { fetchListingHtml, listingPlatform } from "../../../functions/api/scrape"
 import { extractListingPhotos } from "../../../lib/listing-parser"
 import {
-    MOBILE_PHOTO_RULES, autoFramingY, imageSize, isMobilePhoto, normalizePhotoUrl, photoKey, storedPhotoSize, withMobileRule, type ImageSize,
+    MOBILE_PHOTO_RULES, autoFramingY, imageSize, isMobilePhoto, miniPhotoUrl, normalizePhotoUrl, photoKey, portalMiniUrl, storagePath, storedPhotoSize, withMinis, withMobileRule, type ImageSize,
 } from "../../../lib/image-size"
 import { MAX_CLAUDE_PHOTOS } from "../../../lib/claude-cars"
+import { CARS_TABLE } from "./db"
 
 export const PHOTOS_BUCKET = "coches-claude"
 /** Fotos que se copian como mucho en una petición (2 conexiones cada una; el resto de la petición gasta unas 10) */
@@ -123,7 +124,7 @@ export async function storePhotos(client: SupabaseClient, supabaseUrl: string, c
     // La primera sola (averigua el tamaño de mobile.de que existe); el resto en paralelo con ese tamaño
     const copy = async (i: number) => { const r = await copyOne(client, prefix, carId, ordered[i], ruleState); results[i] = { ...r, known: !r.aviso } }
     if (toCopy.length) await copy(toCopy[0])
-    await Promise.all(toCopy.slice(1).map(copy))
+    await Promise.all([...toCopy.slice(1).map(copy), toCopy[0] === 0 && results[0]?.known ? storeMini(client, ordered[0], results[0].url) : null])
     const first = results[0]
     return {
         fotos: results.map(r => r.url),
@@ -131,6 +132,36 @@ export async function storePhotos(client: SupabaseClient, supabaseUrl: string, c
         avisos: results.flatMap(r => (r.aviso ? [r.aviso] : [])),
         pendientes,
     }
+}
+
+/**
+ * Miniatura de la foto principal recién copiada: la versión pequeña que ya da el portal (sin recodificar: la CPU del plan
+ * gratis no da para redimensionar). Si el portal no la tiene o falla, la creará la app al enseñar el coche.
+ */
+async function storeMini(client: SupabaseClient, source: string, storedUrl: string): Promise<void> {
+    const small = portalMiniUrl(source)
+    const mini = miniPhotoUrl(storedUrl)
+    const path = mini && storagePath(mini)
+    if (!small || !path) return
+    try {
+        const res = await download(small)
+        const type = (res.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase()
+        if (!res.ok || !TYPES[type]) return
+        const bytes = new Uint8Array(await res.arrayBuffer())
+        if (bytes.byteLength < 500 || bytes.byteLength > 400_000) return
+        await client.storage.from(PHOTOS_BUCKET).upload(path, bytes, { contentType: type, upsert: true, cacheControl: "31536000" })
+    } catch { /* sin miniatura: la crea la app */ }
+}
+
+/** Miniatura que sube la app (la crea el navegador cuando el portal no da una): solo la de la foto principal de ese coche */
+export async function saveMiniFromApp(client: SupabaseClient, carId: string, path: string, body: ArrayBuffer): Promise<number> {
+    if (body.byteLength < 500 || body.byteLength > 300_000) throw new Error("Tamaño de miniatura no válido")
+    const { data: car } = await client.from(CARS_TABLE).select("foto_url").eq("id", carId).maybeSingle()
+    const mini = miniPhotoUrl(car?.foto_url)
+    if (!mini || storagePath(mini) !== path) throw new Error("Esa no es la miniatura de la foto principal del coche")
+    const { error } = await client.storage.from(PHOTOS_BUCKET).upload(path, body, { upsert: true, contentType: "image/webp", cacheControl: "31536000" })
+    if (error) throw new Error(error.message)
+    return body.byteLength
 }
 
 /** Todas las fotos del anuncio (mobile.de, AutoScout24…) con el scraper de la app */
@@ -188,6 +219,7 @@ export function samePhoto(supabaseUrl: string, a: string | null | undefined, b: 
 /** Borra de la carpeta del coche las fotos que ya no están en su lista */
 export async function pruneCarFolder(client: SupabaseClient, supabaseUrl: string, carId: string, keep: string[]) {
     const prefix = publicPrefix(supabaseUrl)
+    keep = withMinis(keep)
     const keepPaths = new Set(keep.filter(u => u.startsWith(prefix)).map(u => u.slice(prefix.length)))
     const { data } = await client.storage.from(PHOTOS_BUCKET).list(carId, { limit: 1000 })
     const remove = (data ?? []).map(f => `${carId}/${f.name}`).filter(p => !keepPaths.has(p))

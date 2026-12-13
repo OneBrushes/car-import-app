@@ -131,3 +131,50 @@ export function photoKey(raw: string): string {
         return raw.trim()
     }
 }
+
+// --- Miniatura de la foto principal (tarjeta de la lista) -----------------------------------------------------------------
+// Junto a la foto principal copiada (coches-claude/<coche>/<hash>-1600x1200.jpg) va su miniatura de ~400 px
+// (coches-claude/<coche>/<hash>-mini.webp). La tarjeta enseña la miniatura; la foto grande solo se baja al abrir el visor.
+
+/** Ancho de la miniatura de la tarjeta */
+export const MINI_WIDTH = 400
+
+const STORED_PHOTO = /^(.*\/storage\/v1\/object\/public\/coches-claude\/[0-9a-f-]{36}\/)([A-Za-z0-9_.-]+?)(?:-\d{2,5}x\d{2,5})?\.[a-z0-9]+(?:\?.*)?$/i
+
+/** URL de la miniatura de una foto copiada a nuestro Storage (null si la foto no es nuestra: se enseña tal cual) */
+export function miniPhotoUrl(url: string | null | undefined): string | null {
+    if (!url) return null
+    const m = STORED_PHOTO.exec(url)
+    if (!m) return null
+    const stem = m[2].replace(/-mini$/, "")
+    return `${m[1]}${stem}-mini.webp`
+}
+
+/** Ruta dentro del bucket (<coche>/<archivo>) de una URL pública de coches-claude */
+export function storagePath(url: string): string | null {
+    const m = /\/storage\/v1\/object\/public\/coches-claude\/([0-9a-f-]{36}\/[A-Za-z0-9_.-]+)(?:\?.*)?$/i.exec(url)
+    return m ? m[1] : null
+}
+
+/** Con cada foto copiada, también su miniatura (para no borrarla al limpiar la carpeta del coche) */
+export function withMinis(urls: string[]): string[] {
+    return [...urls, ...urls.map(miniPhotoUrl).filter((u): u is string => !!u)]
+}
+
+/** La versión pequeña (~400 px) que ya da el portal de una foto, para guardarla como miniatura sin recodificar. null = no hay */
+export function portalMiniUrl(raw: string): string | null {
+    try {
+        const url = new URL(raw)
+        if (url.hostname.endsWith("classistatic.de")) { url.searchParams.set("rule", "mo-360.jpg"); return url.toString() }
+        if (url.hostname.endsWith("pictures.autoscout24.net")) {
+            const base = url.pathname.match(/^(\/listing-images\/[^/]+\.(?:jpe?g|png|webp))/i)?.[1]
+            if (!base) return null
+            url.pathname = `${base}/480x360.webp`; url.search = ""
+            return url.toString()
+        }
+        if (url.hostname.endsWith("cdn.wallapop.com")) { url.searchParams.set("pictureSize", "W320"); return url.toString() }
+        return null
+    } catch {
+        return null
+    }
+}
