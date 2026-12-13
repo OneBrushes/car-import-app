@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { supabase } from "@/lib/supabase"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Button } from "@/components/ui/button"
@@ -42,7 +42,11 @@ const COUNTRIES = [
 
 const TRANSMISSIONS = ["Manual", "Automático", "Semiautomático"]
 
-export function ProfitableCars({ role }: ProfitableCarModalProps) {
+// Al volver a la pestaña no se recarga si los datos tienen menos de 60 s
+const STALE_MS = 60_000
+
+export function ProfitableCars({ role, isActive = true }: ProfitableCarModalProps & { isActive?: boolean }) {
+    const lastFetchRef = useRef(0)
     const [cars, setCars] = useState<ProfitableCar[]>([])
     const [filteredCars, setFilteredCars] = useState<ProfitableCar[]>([])
     const [loading, setLoading] = useState(true)
@@ -70,17 +74,23 @@ export function ProfitableCars({ role }: ProfitableCarModalProps) {
         notes: ""
     })
 
+    // Solo con la pestaña visible; al volver, si los datos tienen más de 60 s
     useEffect(() => {
-        fetchCars()
-    }, [])
+        if (!isActive) return
+        if (lastFetchRef.current && Date.now() - lastFetchRef.current < STALE_MS) return
+        fetchCars(lastFetchRef.current > 0)
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isActive])
 
     useEffect(() => {
         applyFilters()
     }, [cars, filterCountry, filterBrand, filterModel])
 
-    const fetchCars = async () => {
+    const fetchCars = async (background = false) => {
+        lastFetchRef.current = Date.now()
         try {
-            setLoading(true)
+            // Las recargas con datos en pantalla no muestran spinner
+            if (!background) setLoading(true)
             const { data, error } = await supabase
                 .from('profitable_cars')
                 .select('*')
@@ -91,6 +101,7 @@ export function ProfitableCars({ role }: ProfitableCarModalProps) {
         } catch (error) {
             console.error(error)
             toast.error("Error al cargar datos")
+            lastFetchRef.current = 0
         } finally {
             setLoading(false)
         }
@@ -162,7 +173,7 @@ export function ProfitableCars({ role }: ProfitableCarModalProps) {
             setIsModalOpen(false)
             setEditingCar(null)
             resetForm()
-            fetchCars()
+            fetchCars(true)
         } catch (error: any) {
             console.error(error)
             toast.error("Error al guardar: " + error.message)
@@ -201,7 +212,7 @@ export function ProfitableCars({ role }: ProfitableCarModalProps) {
 
             if (error) throw error
             toast.success("Coche eliminado")
-            fetchCars()
+            fetchCars(true)
         } catch (error) {
             console.error(error)
             toast.error("Error al eliminar")

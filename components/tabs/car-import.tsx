@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { Plus, Search, Filter, Trash2, Edit, ChevronDown, ChevronUp, Image as ImageIcon, Loader2, LayoutGrid, List, Mail, MailOpen, MessageSquare } from "lucide-react"
 import { AddCarModal } from "@/components/modals/add-car-modal"
 import { Button } from "@/components/ui/button"
@@ -45,9 +45,76 @@ interface Car {
 
 interface CarImportProps {
   role?: string | null
+  /** La pestaña está visible: solo entonces se cargan datos y se escucha en tiempo real */
+  isActive?: boolean
 }
 
-export function CarImport({ role }: CarImportProps) {
+// El borrado de coches «vendidos por el vendedor» es un DELETE: basta una vez por sesión, no en cada carga
+let purgedThisSession = false
+
+// Datos que se consideran frescos al volver a la pestaña
+const STALE_MS = 60_000
+
+// Fila de la BD → coche de la lista (las propuestas se conservan aparte)
+function formatCar(car: any, proposals: any[]): Car {
+  return {
+    ...car, // Pasar todos los campos de la BD (snake_case) para que AddCarModal los pueda leer
+    id: car.id,
+    user_id: car.user_id,
+    shared_with: car.shared_with || [],
+    brand: car.brand,
+    model: car.model,
+    year: car.year,
+    price: Number(car.price),
+    currency: "EUR",
+    mileage: Number(car.mileage || 0),
+    cv: Number(car.cv || 0),
+    photo: car.image_url,
+    image_url: car.image_url,
+    // Priorizar el array de imágenes real, si no existe, usar image_url
+    images: car.images && car.images.length > 0 ? car.images : (car.image_url ? [car.image_url] : []),
+    tags: car.tags || [],
+    origin: car.origin || "",
+    totalExpenses: Number(car.total_cost) - Number(car.price),
+    url: car.url || "",
+    itv_link: car.itv_link || "",
+    steering: car.steering,
+    // Asegurar que expenses se pasa
+    expenses: car.expenses || [],
+    contacted: !!car.contacted,
+    proposals,
+  }
+}
+
+// Propuestas por coche. El hilo (jsonb) no se descarga: la tarjeta solo necesita saber quién habló el último
+async function fetchProposalsByCar(): Promise<Map<string, any[]>> {
+  let rows: any[] | null = null
+  const light = await supabase
+    .from('client_proposals')
+    .select('id, imported_car_id, reaction, is_favorite, client_comment, last_from:thread->-1->>from, customers(name)')
+  if (!light.error) {
+    rows = (light.data ?? []).map((p: any) => {
+      const { last_from, ...rest } = p
+      // Hilo «resumido» con solo el último mensaje: es lo que mira la tarjeta del coche
+      return { ...rest, thread: last_from ? [{ from: last_from }] : [] }
+    })
+  } else {
+    // Si la API no acepta el índice negativo, se vuelve a la consulta de siempre (o no hay tabla)
+    const full = await supabase
+      .from('client_proposals')
+      .select('id, imported_car_id, reaction, is_favorite, client_comment, thread, customers(name)')
+    rows = full.data
+  }
+  const proposalsByCar = new Map<string, any[]>()
+  for (const p of rows ?? []) {
+    const list = proposalsByCar.get(p.imported_car_id) ?? []
+    list.push(p)
+    proposalsByCar.set(p.imported_car_id, list)
+  }
+  return proposalsByCar
+}
+
+export function CarImport({ role, isActive = true }: CarImportProps) {
   const { user, isGodMode } = useAuth()
   const [cars, setCars] = useState<Car[]>([])
   const [loading, setLoading] = useState(true)
@@ -71,120 +138,153 @@ export function CarImport({ role }: CarImportProps) {
   const [searchTerm, setSearchTerm] = useState("")
   const [sortBy, setSortBy] = useState("date")
 
-  // Cargar datos desde Supabase
+  // Última carga (usuario + modo dios + hora) para no repetirla al volver a la pestaña
+  const lastFetchRef = useRef<{ key: string; at: number } | null>(null)
+
+  // Cargar datos desde Supabase: solo con la pestaña visible y si lo que hay es viejo (> 60 s)
   useEffect(() => {
-    if (user) {
-      fetchCars()
+    if (!user?.id || !isActive) return
+    const key = `${user.id}|${isGodMode}`
+    const last = lastFetchRef.current
+    if (last && last.key === key && Date.now() - last.at < STALE_MS) return
+    // Con datos ya en pantalla se recarga en segundo plano (sin spinner)
+    fetchCars({ background: !!last && last.key === key })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, isGodMode, isActive])
 
-      // Subscribe to realtime changes in imported_cars
-      const channel = supabase
-        .channel('imported_cars_user_changes')
-        .on(
-          'postgres_changes',
-          {
-            event: '*',
-            schema: 'public',
-            table: 'imported_cars'
-          },
-          () => {
-            // Refetch cars when any change occurs
-            fetchCars()
+  // Tiempo real: se aplica el cambio recibido a la lista (sin volver a descargarla), agrupando ~1 s
+  useEffect(() => {
+    if (!user?.id || !isActive) return
+    const userId = user.id
+    const visible = (row: any) =>
+      isGodMode || row.user_id === userId || (Array.isArray(row.shared_with) && row.shared_with.includes(userId))
+
+    let queue: any[] = []
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const flush = () => {
+      timer = null
+      const batch = queue
+      queue = []
+      if (batch.length === 0) return
+      setCars(prev => {
+        let next = prev
+        for (const payload of batch) {
+          if (payload.eventType === 'DELETE') {
+            const id = payload.old?.id
+            if (id) next = next.filter(c => c.id !== id)
+            continue
           }
-        )
-        .subscribe()
-
-      return () => {
-        channel.unsubscribe()
-      }
+          const row = payload.new
+          if (!row?.id) continue
+          const existing = next.find(c => c.id === row.id)
+          if (!visible(row)) {
+            if (existing) next = next.filter(c => c.id !== row.id)
+            continue
+          }
+          if (existing) {
+            // Se mezcla con lo que ya había por si el aviso no trae alguna columna grande
+            const merged = formatCar({ ...existing, ...row }, existing.proposals ?? [])
+            next = next.map(c => (c.id === row.id ? merged : c))
+          } else {
+            // Nuevo: arriba del todo, como en la carga (ordenada por fecha de creación)
+            next = [formatCar(row, []), ...next]
+          }
+        }
+        return next
+      })
     }
-  }, [user])
 
-  // Abrir un coche concreto desde la búsqueda global (Ctrl+K)
+    // Nombre único por montaje: dos pestañas/montajes no comparten (ni cierran) el mismo canal
+    const channel = supabase
+      .channel(`imported_cars_user_changes_${crypto.randomUUID()}`)
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'imported_cars' },
+        (payload: any) => {
+          queue.push(payload)
+          if (!timer) timer = setTimeout(flush, 1000)
+        }
+      )
+      .subscribe()
+
+    return () => {
+      if (timer) clearTimeout(timer)
+      flush()
+      supabase.removeChannel(channel)
+    }
+  }, [user?.id, isGodMode, isActive])
+
+  // Abrir un coche concreto desde la búsqueda global (Ctrl+K). Si la lista aún no ha cargado, se abre al llegar
+  const pendingOpenRef = useRef<string | null>(null)
+  useEffect(() => {
+    const id = pendingOpenRef.current
+    if (!id) return
+    const car = cars.find(c => c.id === id)
+    if (!car) return
+    pendingOpenRef.current = null
+    handleEdit(car)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cars])
   useEffect(() => {
     const onOpenCar = (event: Event) => {
       const { table, id } = (event as CustomEvent<OpenCarDetail>).detail
       if (table !== "imported_cars") return
       const car = cars.find(c => c.id === id)
-      if (car) handleEdit(car)
+      if (car) { pendingOpenRef.current = null; handleEdit(car) } else pendingOpenRef.current = id
     }
     window.addEventListener(OPEN_CAR_EVENT, onOpenCar)
     return () => window.removeEventListener(OPEN_CAR_EVENT, onOpenCar)
   }, [cars])
 
-  const fetchCars = async () => {
+  const fetchCars = async ({ background = false }: { background?: boolean } = {}) => {
+    if (!user?.id) return
+    lastFetchRef.current = { key: `${user.id}|${isGodMode}`, at: Date.now() }
     try {
-      setLoading(true)
+      // Spinner solo en la primera carga; las recargas en segundo plano no parpadean
+      if (!background) setLoading(true)
 
       // Coches marcados "vendido por el vendedor" hace más de 30 días: se borran (la conversación se queda).
       // Si aún no se ha ejecutado supabase/2026-10_conversaciones_vendedor.sql la función no existe: se ignora.
-      await supabase.rpc('purge_seller_sold_cars').then(() => undefined, () => undefined)
+      if (!purgedThisSession) {
+        purgedThisSession = true
+        await supabase.rpc('purge_seller_sold_cars').then(() => undefined, () => undefined)
+      }
 
-      // Get all cars from database
-      const { data, error } = await supabase
-        .from('imported_cars')
-        .select('*')
-        .order('created_at', { ascending: false })
+      // Coches y propuestas a la vez
+      const [{ data, error }, proposalsByCar] = await Promise.all([
+        supabase
+          .from('imported_cars')
+          .select('*')
+          .order('created_at', { ascending: false }),
+        fetchProposalsByCar(),
+      ])
 
       if (error) throw error
 
-      // Propuestas a clientes (si aún no existe la tabla, simplemente no hay)
-      const { data: proposalRows } = await supabase
-        .from('client_proposals')
-        .select('id, imported_car_id, reaction, is_favorite, client_comment, thread, customers(name)')
-      const proposalsByCar = new Map<string, any[]>()
-      for (const p of proposalRows ?? []) {
-        const list = proposalsByCar.get((p as any).imported_car_id) ?? []
-        list.push(p)
-        proposalsByCar.set((p as any).imported_car_id, list)
-      }
-
       // Filter cars: show only user's cars OR cars shared with user (unless God Mode is active)
-      const filteredData = isGodMode ? data : data.filter((car: any) =>
+      const filteredData = isGodMode ? (data ?? []) : (data ?? []).filter((car: any) =>
         car.user_id === user?.id ||
         (car.shared_with && car.shared_with.includes(user?.id))
       )
 
-      const formattedCars: Car[] = filteredData.map((car: any) => ({
-        ...car, // Pasar todos los campos de la BD (snake_case) para que AddCarModal los pueda leer
-        id: car.id,
-        user_id: car.user_id,
-        shared_with: car.shared_with || [],
-        brand: car.brand,
-        model: car.model,
-        year: car.year,
-        price: Number(car.price),
-        currency: "EUR",
-        mileage: Number(car.mileage || 0),
-        cv: Number(car.cv || 0),
-        photo: car.image_url,
-        image_url: car.image_url,
-        // Priorizar el array de imágenes real, si no existe, usar image_url
-        images: car.images && car.images.length > 0 ? car.images : (car.image_url ? [car.image_url] : []),
-        tags: car.tags || [],
-        origin: car.origin || "",
-        totalExpenses: Number(car.total_cost) - Number(car.price),
-        url: car.url || "",
-        itv_link: car.itv_link || "",
-        steering: car.steering,
-        // Asegurar que expenses se pasa
-        expenses: car.expenses || [],
-        contacted: !!car.contacted,
-        proposals: proposalsByCar.get(car.id) ?? []
-      }))
-
-      setCars(formattedCars)
+      setCars(filteredData.map((car: any) => formatCar(car, proposalsByCar.get(car.id) ?? [])))
     } catch (error) {
       console.error("Error fetching imported cars:", error)
       toast.error("Error al cargar coches importados")
+      // Se permite reintentar al volver a la pestaña
+      lastFetchRef.current = null
     } finally {
       setLoading(false)
     }
   }
 
-  const addCar = async (newCar: any) => {
+  // Recarga explícita tras una acción del usuario (sin spinner)
+  const refreshCars = () => fetchCars({ background: true })
+
+  const addCar = async (newCar: any): Promise<boolean> => {
     if (!user) {
       toast.error("Tu sesión ha caducado. Por favor, recarga la página e inténtalo de nuevo.");
-      return;
+      return false;
     }
 
     try {
@@ -306,7 +406,7 @@ export function CarImport({ role }: CarImportProps) {
         if (duplicates.length > 0 && !window.confirm(`${describeDuplicates(duplicates)}
 
 ¿Guardarlo de todas formas?`)) {
-          return
+          return false
         }
 
         // Crear (CON user_id)
@@ -329,9 +429,12 @@ export function CarImport({ role }: CarImportProps) {
 
       setIsModalOpen(false)
       setEditingCar(null)
-      fetchCars()
+      // Una sola recarga (en segundo plano): trae también las propuestas
+      refreshCars()
+      return true
     } catch (error: any) {
       toast.error("Error al guardar coche: " + error.message)
+      return false
     }
   }
 
@@ -377,7 +480,8 @@ export function CarImport({ role }: CarImportProps) {
         })
       }
 
-      fetchCars()
+      // Se quita de la lista directamente, sin volver a descargarla
+      setCars(prev => prev.filter(c => c.id !== id))
     } catch (error) {
       toast.error("Error al eliminar coche")
     }
@@ -583,7 +687,7 @@ export function CarImport({ role }: CarImportProps) {
                           <div className="flex items-center gap-3">
                             <div className="w-12 h-12 rounded-md bg-muted overflow-hidden relative flex-shrink-0">
                               {car.image_url ? (
-                                <img src={car.image_url} alt="" className="w-full h-full object-cover" />
+                                <img src={car.image_url} alt="" loading="lazy" decoding="async" className="w-full h-full object-cover" />
                               ) : (
                                 <div className="w-full h-full flex items-center justify-center text-muted-foreground">
                                   <ImageIcon className="w-5 h-5" />
@@ -639,7 +743,7 @@ export function CarImport({ role }: CarImportProps) {
               {sortedCars.map(car => (
                 <div key={car.id} className="group relative aspect-square bg-muted rounded-lg overflow-hidden cursor-pointer shadow-sm hover:shadow-md transition-all" onClick={() => handleEdit(car)}>
                   {car.image_url ? (
-                    <img src={car.image_url} alt={car.model} className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-110" />
+                    <img src={car.image_url} alt={car.model} loading="lazy" decoding="async" className="w-full h-full object-cover transition-transform duration-500 group-hover:scale-110" />
                   ) : (
                     <div className="w-full h-full flex items-center justify-center text-muted-foreground bg-muted">
                       <ImageIcon className="w-10 h-10 opacity-50" />
@@ -684,7 +788,7 @@ export function CarImport({ role }: CarImportProps) {
           isOpen
           onClose={() => setProposeCar(null)}
           car={proposeCar}
-          onSaved={fetchCars}
+          onSaved={refreshCars}
         />
       )}
 
@@ -707,7 +811,7 @@ export function CarImport({ role }: CarImportProps) {
           }}
           carId={carToShare.id}
           currentSharedWith={carToShare.shared_with || []}
-          onShare={fetchCars}
+          onShare={refreshCars}
         />
       )}
     </div>

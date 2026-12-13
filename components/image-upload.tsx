@@ -6,6 +6,7 @@ import { useState } from "react"
 import { Upload, X, ImageIcon } from "lucide-react"
 import { supabase } from "@/lib/supabase"
 import { toast } from "sonner"
+import { compressForUpload } from "@/lib/image-compression"
 
 interface ImageUploadProps {
   images: string[]
@@ -46,14 +47,15 @@ export function ImageUpload({ images, onImagesChange, maxImages = 10 }: ImageUpl
     const toastId = toast.loading("Subiendo imágenes...")
 
     try {
-      const uploadPromises = imageFiles.map(async (file) => {
-        // Comprimir si es necesario (opcional, por ahora directo)
+      const uploadPromises = imageFiles.map(async (original) => {
+        // Las fotos del móvil (3–5 MB) se reducen a ~1600 px en WebP antes de subir: menos espera y menos Storage
+        const file = await compressForUpload(original)
         const fileExt = file.name.split('.').pop()
         const fileName = `${Date.now()}-${Math.random().toString(36).substring(2)}.${fileExt}`
 
         const { error } = await supabase.storage
           .from('car-images')
-          .upload(fileName, file)
+          .upload(fileName, file, { contentType: file.type || undefined })
 
         if (error) throw error
 
@@ -132,6 +134,8 @@ export function ImageUpload({ images, onImagesChange, maxImages = 10 }: ImageUpl
                   <img
                     src={image || "/placeholder.svg"}
                     alt={`Foto ${index + 1}`}
+                    loading="lazy"
+                    decoding="async"
                     className="absolute inset-0 w-full h-full object-contain"
                   />
                 </div>

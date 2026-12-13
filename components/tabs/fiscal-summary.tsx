@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { AlertTriangle, Download, Info, Landmark, Loader2 } from "lucide-react"
 import { toast } from "sonner"
 import { supabase } from "@/lib/supabase"
@@ -22,9 +22,18 @@ export function FiscalSummary({ isActive = true }: { isActive?: boolean }) {
   const [loading, setLoading] = useState(true)
 
   const range = quarterRange(year, quarter)
+  // Última carga (usuario + trimestre + hora): al volver a la pestaña no se repite si tiene menos de 60 s
+  const lastLoadRef = useRef<{ key: string; at: number } | null>(null)
 
   useEffect(() => {
-    if (!user || !isActive) return
+    if (!user?.id || !isActive) return
+    const key = `${user.id}|${year}|${quarter}`
+    const last = lastLoadRef.current
+    if (last && last.key === key && Date.now() - last.at < 60_000) return
+    lastLoadRef.current = { key, at: Date.now() }
+    // Si se cambia de trimestre rápido, la respuesta del anterior se descarta
+    let cancelled = false
+    let done = false
     const load = async () => {
       setLoading(true)
       const [sold, bought, expenses] = await Promise.all([
@@ -46,7 +55,12 @@ export function FiscalSummary({ isActive = true }: { isActive?: boolean }) {
           .gte("date", range.from)
           .lte("date", range.to),
       ])
-      if (sold.error) toast.error("Error al cargar las ventas")
+      if (cancelled) return
+      done = true
+      if (sold.error) {
+        toast.error("Error al cargar las ventas")
+        lastLoadRef.current = null
+      }
       setLines(((sold.data as any[]) || []).map(computeSale))
       setPurchases({
         count: bought.data?.length ?? 0,
@@ -56,7 +70,12 @@ export function FiscalSummary({ isActive = true }: { isActive?: boolean }) {
       setLoading(false)
     }
     load()
-  }, [user, isActive, year, quarter])
+    return () => {
+      cancelled = true
+      // Si se canceló a medias, la próxima vez se vuelve a cargar
+      if (!done && lastLoadRef.current?.key === key) lastLoadRef.current = null
+    }
+  }, [user?.id, isActive, year, quarter])
 
   const totals = useMemo(() => computeTotals(lines), [lines])
   const years = Array.from({ length: 6 }, (_, i) => now.year - i)

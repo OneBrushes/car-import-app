@@ -2,11 +2,13 @@
 // (coche de "Guardados por Claude" por coche_claude_id, o de Importación por imported_car_id), así los coches que ya
 // están en Comprados también salen con foto y siempre se ve la foto actual.
 import { supabase } from "@/lib/supabase"
-import { DEFAULT_PHOTO_POSITION_Y } from "@/lib/image-size"
+import { DEFAULT_PHOTO_POSITION_Y, miniPhotoUrl } from "@/lib/image-size"
 
 export interface PurchasePhoto {
-    /** Foto principal (miniatura) */
+    /** Foto principal a tamaño completo (visor / galería) */
     src: string
+    /** Miniatura de ~400 px de la principal para tarjetas y listas (solo fotos de nuestro Storage; si no carga, usar src) */
+    thumb?: string
     /** Todas las fotos, la principal primero */
     all: string[]
     /** Encuadre vertical de la miniatura (0–100 %) */
@@ -20,7 +22,8 @@ const unique = (list: (string | null | undefined)[]) => [...new Set(list.filter(
 /** Primera foto y encuadre: igual que en "Guardados por Claude" (foto_url, si no la primera de fotos) */
 export function pickPhoto(row: { foto_url?: string | null; fotos?: string[] | null; images?: string[] | null; image_url?: string | null; foto_posicion_y?: number | null }): PurchasePhoto | null {
     const all = unique([row.foto_url, ...(row.fotos ?? []), ...(row.images ?? []), row.image_url])
-    return all.length ? { src: all[0], all, posY: row.foto_posicion_y ?? DEFAULT_PHOTO_POSITION_Y } : null
+    if (!all.length) return null
+    return { src: all[0], thumb: miniPhotoUrl(all[0]) ?? undefined, all, posY: row.foto_posicion_y ?? DEFAULT_PHOTO_POSITION_Y }
 }
 
 /** id de Comprados → foto. Si algo falla (permisos, tabla), simplemente no hay foto */

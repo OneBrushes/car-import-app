@@ -18,7 +18,7 @@ import { CARS_TABLE } from "./db"
 
 export const PHOTOS_BUCKET = "coches-claude"
 /** Fotos que se copian como mucho en una petición (2 conexiones cada una; el resto de la petición gasta unas 10) */
-export const PHOTO_BATCH = 16
+export const PHOTO_BATCH = 15
 const MAX_BYTES = 10 * 1024 * 1024
 const TYPES: Record<string, string> = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "image/avif": "avif" }
 /** Una copia más pequeña que esto (lado mayor) se vuelve a bajar en grande al actualizar: las de mo-1024 tienen 768 */

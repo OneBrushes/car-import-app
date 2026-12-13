@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
-import { loadStripe } from '@stripe/stripe-js'
+import type { Stripe } from '@stripe/stripe-js'
 import { Elements, PaymentElement, useStripe, useElements } from '@stripe/react-stripe-js'
 import { Heart, CreditCard, Loader2, CheckCircle } from 'lucide-react'
 import { toast } from 'sonner'
@@ -12,16 +12,21 @@ import { Label } from '@/components/ui/label'
 import { Switch } from '@/components/ui/switch'
 import { Badge } from '@/components/ui/badge'
 import { supabase } from '@/lib/supabase'
-import confetti from 'canvas-confetti'
 
 // Initialize Stripe
 // Fallback a clave hardcoded si las env vars no están disponibles (Cloudflare Pages issue)
 const STRIPE_KEY = process.env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY || ''
-const stripePromise = STRIPE_KEY ? loadStripe(STRIPE_KEY) : null
+// Stripe.js (js.stripe.com) solo se carga cuando hace falta pagar, no al abrir la app
+let stripePromise: Promise<Stripe | null> | null = null
+const getStripe = () => {
+    if (!STRIPE_KEY) return null
+    if (!stripePromise) stripePromise = import('@stripe/stripe-js').then(m => m.loadStripe(STRIPE_KEY))
+    return stripePromise
+}
 
 const AMOUNTS = [1, 2, 5, 10, 20, 50]
 
-export function DonationsTab() {
+export function DonationsTab({ isActive = true }: { isActive?: boolean }) {
     const [selectedAmount, setSelectedAmount] = useState<number | 'custom'>(5)
     const [customAmount, setCustomAmount] = useState<string>('')
     const [isMonthly, setIsMonthly] = useState(false)
@@ -31,6 +36,9 @@ export function DonationsTab() {
     const [email, setEmail] = useState('')
     const [name, setName] = useState('')
     const [subscriptionsEnabled, setSubscriptionsEnabled] = useState(false)
+
+    // Precarga Stripe al abrir la pestaña (no antes)
+    useEffect(() => { if (isActive) getStripe() }, [isActive])
 
     // Load subscriptions setting
     useEffect(() => {
@@ -114,8 +122,12 @@ export function DonationsTab() {
 
     // Efecto de confeti cuando se completa el pago
     useEffect(() => {
-        if (paymentSuccess) {
-            console.log('🎉 Disparando confeti!')
+        if (!paymentSuccess) return
+        // canvas-confetti se descarga solo en este momento
+        let cancelled = false
+        let interval: any
+        import('canvas-confetti').then(({ default: confetti }) => {
+            if (cancelled) return
             // Explosión inicial de confeti
             const count = 200
             const defaults = {
@@ -163,7 +175,7 @@ export function DonationsTab() {
                 return Math.random() * (max - min) + min
             }
 
-            const interval: any = setInterval(function () {
+            interval = setInterval(function () {
                 const timeLeft = animationEnd - Date.now()
 
                 if (timeLeft <= 0) {
@@ -190,7 +202,10 @@ export function DonationsTab() {
                 })
             }, 250)
 
-            return () => clearInterval(interval)
+        })
+        return () => {
+            cancelled = true
+            clearInterval(interval)
         }
     }, [paymentSuccess])
 
@@ -408,7 +423,7 @@ export function DonationsTab() {
                                         <Badge variant="secondary" className="text-[11px]">Seguro con Stripe</Badge>
                                     </div>
                                     <div className="p-5">
-                                        <Elements stripe={stripePromise} options={{
+                                        <Elements stripe={getStripe()} options={{
                                             clientSecret,
                                             appearance: { theme: 'stripe' },
                                             locale: 'es'

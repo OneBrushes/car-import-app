@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { Plus, Trash2, ShieldAlert, Receipt, Calendar, Paperclip } from "lucide-react"
 import { supabase } from "@/lib/supabase"
 import { toast } from "sonner"
@@ -17,7 +17,11 @@ interface GlobalExpense {
   receipt_url?: string
 }
 
-export function GlobalExpenses({ role }: { role?: string | null }) {
+// Al volver a la pestaña no se recarga si los datos tienen menos de 60 s
+const STALE_MS = 60_000
+
+export function GlobalExpenses({ role, isActive = true }: { role?: string | null; isActive?: boolean }) {
+  const lastFetchRef = useRef(0)
   const [expenses, setExpenses] = useState<GlobalExpense[]>([])
   const [isLoading, setIsLoading] = useState(true)
   const isAdmin = role === 'admin' || role === 'super_admin'
@@ -41,11 +45,16 @@ export function GlobalExpenses({ role }: { role?: string | null }) {
     'Otro'
   ]
 
+  // Solo con la pestaña visible; al volver, si los datos tienen más de 60 s
   useEffect(() => {
+    if (!isActive) return
+    if (lastFetchRef.current && Date.now() - lastFetchRef.current < STALE_MS) return
     fetchExpenses()
-  }, [])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isActive])
 
   const fetchExpenses = async () => {
+    lastFetchRef.current = Date.now()
     try {
       const { data, error } = await supabase
         .from('global_expenses')
@@ -57,6 +66,7 @@ export function GlobalExpenses({ role }: { role?: string | null }) {
     } catch (e) {
       console.error("Error cargando gastos:", e)
       toast.error("Error al cargar gastos generales")
+      lastFetchRef.current = 0
     } finally {
       setIsLoading(false)
     }

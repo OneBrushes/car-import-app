@@ -612,7 +612,7 @@ export function buildServer(env: Env): McpServer {
             if (patch.estado && patch.estado !== current.data.estado) row.retirado_en = patch.estado === "retirado" ? new Date().toISOString() : null
             if ("viaje_coste_ruta" in patch || "viaje_extras" in patch) {
                 const viaje = travelTransport({ ...current.data, ...patch })
-                if (viaje != null) patch.transporte = viaje
+                if (viaje != null) { patch.transporte = viaje; row.transporte = viaje }
             }
             if (CALC_KEYS.some(key => key in patch)) {
                 const settings = await costSettings(client)
@@ -1318,12 +1318,12 @@ export function buildServer(env: Env): McpServer {
             const desde = madridDate(new Date(Date.now() - (n - 1) * 86_400_000))
             const [{ data, error }, cars] = await Promise.all([
                 client.from("revisiones").select("*").gte("fecha", desde).order("fecha", { ascending: false }).order("inicio", { ascending: true }),
-                client.from(CARS_TABLE).select("url, estado, anuncio_ultima_comprobacion").in("estado", [...REVIEWED_CAR_STATES]),
+                client.from(CARS_TABLE).select("url, estado, anuncio_ultima_comprobacion, anuncio_estado, anuncio_fallos_seguidos, created_at").in("estado", [...REVIEWED_CAR_STATES]),
             ])
             if (error) throw new Error(`${error.message} (¿falta ejecutar supabase/2026-11_revision_v2.sql?)`)
             const days = summarizeRevisionDays((data ?? []) as RevisionRow[])
             const now = new Date()
-            const sinRevisar = (cars.data ?? []).filter(c => !reviewedToday(c.anuncio_ultima_comprobacion, now))
+            const sinRevisar = (cars.data ?? []).filter(c => reviewDue(c, now))
             const mobile = sinRevisar.filter(c => listingPortal(c.url) === "mobile.de").length
             const lines = days.length ? days.map(revisionDayText) : ["No hay revisiones registradas en esos días."]
             const text = [

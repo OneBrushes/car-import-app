@@ -18,6 +18,8 @@ export function ImageCarousel({ images, alt = "Car image", fit = "cover" }: Imag
     const fitClass = fit === "contain" ? "object-contain" : "object-cover"
     const [emblaRef, emblaApi] = useEmblaCarousel({ loop: true })
     const [selectedIndex, setSelectedIndex] = useState(0)
+    // Fotos ya pedidas: al principio solo la primera y la siguiente; las vistas se quedan (no se vuelven a bajar)
+    const [loaded, setLoaded] = useState<Set<number>>(() => new Set([0, 1]))
 
     const scrollPrev = useCallback((e: React.MouseEvent) => {
         e.stopPropagation() // Evitar abrir el editor
@@ -31,7 +33,17 @@ export function ImageCarousel({ images, alt = "Car image", fit = "cover" }: Imag
 
     const onSelect = useCallback(() => {
         if (!emblaApi) return
-        setSelectedIndex(emblaApi.selectedScrollSnap())
+        const i = emblaApi.selectedScrollSnap()
+        setSelectedIndex(i)
+        // La que se ve, la siguiente y la anterior (con loop, hacia atrás desde la primera sale la última)
+        const n = emblaApi.scrollSnapList().length
+        setLoaded(prev => {
+            const want = [i, (i + 1) % n, (i - 1 + n) % n]
+            if (want.every(x => prev.has(x))) return prev
+            const next = new Set(prev)
+            want.forEach(x => next.add(x))
+            return next
+        })
     }, [emblaApi])
 
     useEffect(() => {
@@ -63,6 +75,8 @@ export function ImageCarousel({ images, alt = "Car image", fit = "cover" }: Imag
                     <img
                         src={images[0]}
                         alt={alt}
+                        loading="lazy"
+                        decoding="async"
                         className={`w-full h-full ${fitClass}`}
                     />
                 </Zoom>
@@ -77,14 +91,21 @@ export function ImageCarousel({ images, alt = "Car image", fit = "cover" }: Imag
                     {images.map((image, index) => (
                         <div key={index} className="flex-[0_0_100%] min-w-0 w-full h-full relative">
                             <div className="w-full h-full">
-                                <Zoom>
-                                    <img
-                                        src={image}
-                                        alt={`${alt} ${index + 1}`}
-                                        className={`w-full h-full ${fitClass} block rounded-lg`}
-                                        style={{ width: '100%', height: '100%' }}
-                                    />
-                                </Zoom>
+                                {/* Solo se pinta la foto si toca (vista o al lado): antes cada tarjeta bajaba todas sus fotos */}
+                                {loaded.has(index) ? (
+                                    <Zoom>
+                                        <img
+                                            src={image}
+                                            alt={`${alt} ${index + 1}`}
+                                            loading="lazy"
+                                            decoding="async"
+                                            className={`w-full h-full ${fitClass} block rounded-lg`}
+                                            style={{ width: '100%', height: '100%' }}
+                                        />
+                                    </Zoom>
+                                ) : (
+                                    <div className="w-full h-full bg-muted rounded-lg" />
+                                )}
                             </div>
                         </div>
                     ))}

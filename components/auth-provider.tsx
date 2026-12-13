@@ -1,6 +1,6 @@
 "use client"
 
-import { createContext, useContext, useEffect, useState } from "react"
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react"
 import { User, Session } from "@supabase/supabase-js"
 import { supabase } from "@/lib/supabase"
 
@@ -12,6 +12,8 @@ interface AuthContextType {
     isGodMode: boolean
     toggleGodMode: () => void
     profile: any | null
+    /** Vuelve a leer el perfil (p. ej. tras cambiar el avatar) */
+    refreshProfile: () => Promise<void>
 }
 
 const AuthContext = createContext<AuthContextType>({
@@ -21,8 +23,15 @@ const AuthContext = createContext<AuthContextType>({
     signOut: async () => { },
     isGodMode: false,
     toggleGodMode: () => {},
-    profile: null
+    profile: null,
+    refreshProfile: async () => { }
 })
+
+// Mismo objeto si el usuario no cambia: el refresco del token (cada hora) y el SIGNED_IN al volver
+// a la pestaña traen un User nuevo con el mismo id, y cambiar la referencia re-ejecutaba todos los
+// efectos que dependen de `user` (recargas y canales realtime destruidos y recreados).
+const sameUser = (prev: User | null, next: User | null) =>
+    prev && next && prev.id === next.id && prev.email === next.email && prev.updated_at === next.updated_at ? prev : next
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
     const [user, setUser] = useState<User | null>(null)
@@ -31,7 +40,17 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const [isGodMode, setIsGodMode] = useState(false)
     const [profile, setProfile] = useState<any | null>(null)
 
+    // Id del usuario cuyo perfil ya está cargado (para no releerlo en cada SIGNED_IN)
+    const profileUserIdRef = useRef<string | null>(null)
+
     const toggleGodMode = () => setIsGodMode(prev => !prev)
+
+    const refreshProfile = useCallback(async () => {
+        const id = profileUserIdRef.current
+        if (!id) return
+        const { data } = await supabase.from('profiles').select('*').eq('id', id).single()
+        if (data) setProfile(data)
+    }, [])
 
     useEffect(() => {
         const initAuth = async () => {
@@ -40,10 +59,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                 if (error) throw error
 
                 setSession(session)
-                setUser(session?.user ?? null)
+                setUser(prev => sameUser(prev, session?.user ?? null))
                 
                 if (session?.user) {
                     const { data: profileData } = await supabase.from('profiles').select('*').eq('id', session.user.id).single()
+                    if (profileData?.role === 'banned') {
+                        await supabase.auth.signOut()
+                        setSession(null)
+                        setUser(null)
+                        return
+                    }
                     // Cuenta del área de clientes de la web: no tiene acceso a la app de gestión
                     if (profileData?.role === 'cliente') {
                         try { sessionStorage.setItem('nordrive-login-notice', 'cliente') } catch { }
@@ -52,6 +77,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                         setUser(null)
                         return
                     }
+                    profileUserIdRef.current = session.user.id
                     setProfile(profileData)
                 }
             } catch (error) {
@@ -71,18 +97,22 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             // lock de auth tomado; un `await supabase...` aquí dentro provoca un deadlock
             // al volver a la pestaña y deja colgadas todas las peticiones siguientes.
             // Por eso la consulta del perfil se difiere con setTimeout.
-            setSession(session)
-            setUser(session?.user ?? null)
+            const nextUser = session?.user ?? null
+            setSession(prev => (prev?.access_token === session?.access_token ? prev : session))
+            setUser(prev => sameUser(prev, nextUser))
             setLoading(false)
 
             if (!session?.user) {
+                profileUserIdRef.current = null
                 setProfile(null)
                 setIsGodMode(false)
                 return
             }
 
-            // Un refresco de token no cambia el perfil
-            if (event === 'TOKEN_REFRESHED') return
+            // Un refresco de token o la vuelta a la pestaña no cambian el perfil: solo se lee
+            // al entrar de verdad (otro usuario) o si cambian los datos del usuario
+            if (event === 'TOKEN_REFRESHED' || event === 'INITIAL_SESSION') return
+            if (event === 'SIGNED_IN' && profileUserIdRef.current === session.user.id) return
 
             const userId = session.user.id
             setTimeout(async () => {
@@ -104,6 +134,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
                     return
                 }
 
+                profileUserIdRef.current = userId
                 setProfile(profileData)
             }, 0)
         })
@@ -116,7 +147,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
 
     return (
-        <AuthContext.Provider value={{ user, session, loading, signOut, isGodMode, toggleGodMode, profile }}>
+        <AuthContext.Provider value={{ user, session, loading, signOut, isGodMode, toggleGodMode, profile, refreshProfile }}>
             {children}
         </AuthContext.Provider>
     )

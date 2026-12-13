@@ -25,6 +25,25 @@ interface CarCardProps {
   onPropose?: (car: any) => void
 }
 
+// Caché de nombres de dueños para toda la sesión: con 50 coches compartidos del mismo dueño, 1 consulta en vez de 50
+const ownerNames = new Map<string, Promise<string>>()
+
+function ownerNameOf(userId: string): Promise<string> {
+  let p = ownerNames.get(userId)
+  if (!p) {
+    p = Promise.resolve(
+      supabase.from('profiles').select('first_name, last_name, email').eq('id', userId).maybeSingle()
+    ).then(({ data }) => {
+      if (!data) return ""
+      return data.first_name && data.last_name ? `${data.first_name} ${data.last_name.charAt(0)}.` : (data.email ?? "")
+    })
+    // Si falla, se olvida para poder reintentar en la siguiente tarjeta
+    p.catch(() => ownerNames.delete(userId))
+    ownerNames.set(userId, p)
+  }
+  return p
+}
+
 export function CarCard({ car, onDelete, onEdit, onShare, currentUserId, isGodMode = false, onToggleContacted, onWriteSeller, onToggleSellerSold, onPropose }: CarCardProps) {
   const purgeDays = daysUntilPurge(car.seller_sold_at)
   const [ownerName, setOwnerName] = useState<string>("")
@@ -35,26 +54,12 @@ export function CarCard({ car, onDelete, onEdit, onShare, currentUserId, isGodMo
   const isSharedWithMe = !isOwner && currentUserId && car.shared_with?.includes(currentUserId)
   const isSharedByMe = (currentUserId === car.user_id) && car.shared_with && car.shared_with.length > 0
 
-  // Fetch owner name if car is shared with me
+  // Nombre del dueño si el coche me lo han compartido (una sola consulta por dueño, no una por tarjeta)
   useEffect(() => {
-    const fetchOwnerName = async () => {
-      if (isSharedWithMe && car.user_id) {
-        const { data } = await supabase
-          .from('profiles')
-          .select('first_name, last_name, email')
-          .eq('id', car.user_id)
-          .single()
-
-        if (data) {
-          const name = data.first_name && data.last_name
-            ? `${data.first_name} ${data.last_name.charAt(0)}.`
-            : data.email
-          setOwnerName(name)
-        }
-      }
-    }
-
-    fetchOwnerName()
+    if (!isSharedWithMe || !car.user_id) return
+    let alive = true
+    ownerNameOf(car.user_id).then(name => { if (alive && name) setOwnerName(name) }).catch(() => { })
+    return () => { alive = false }
   }, [isSharedWithMe, car.user_id])
 
   return (

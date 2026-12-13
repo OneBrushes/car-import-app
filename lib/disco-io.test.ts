@@ -26,6 +26,12 @@ describe("revisión de anuncios: diaria los recientes, cada 3 días los antiguos
     expect(reviewDue({ estado: "nuevo", created_at: daysAgo(40), anuncio_ultima_comprobacion: null }, NOW)).toBe(true)
     expect(reviewDue({ estado: "negociacion", created_at: daysAgo(40), anuncio_ultima_comprobacion: daysAgo(1) }, NOW)).toBe(true)
   })
+  it("antiguo con la última comprobación fallida o no concluyente: al día siguiente", () => {
+    const viejo = { estado: "nuevo", created_at: daysAgo(40), anuncio_ultima_comprobacion: daysAgo(1) }
+    expect(reviewDue({ ...viejo, anuncio_fallos_seguidos: 1 }, NOW)).toBe(true)
+    expect(reviewDue({ ...viejo, anuncio_estado: "no_comprobado" }, NOW)).toBe(true)
+    expect(reviewDue({ ...viejo, anuncio_estado: "activo", anuncio_fallos_seguidos: 0 }, NOW)).toBe(false)
+  })
 })
 
 const row = (anuncio_id: string, precio: number, usado = true): ComparableRow => ({ coche_id: "c1", fuente: "wallapop", anuncio_id, url: `u/${anuncio_id}`, precio, usado, motivo: null })
@@ -53,8 +59,13 @@ describe("comparables: solo lo que cambia", () => {
 describe("coche e historial tras un recálculo", () => {
   const car = { id: "c1", fecha_recalculo: "2026-12-11T10:00:00Z", precio_venta_estimado_espana: 16000, precio_venta_propuesto: null, revisar_precio: false, confianza_precio: "media", n_comparables: 8, facilidad_venta: 3, resumen_comparables: "viejo" }
   const base = { precio_venta_estimado_espana: 16000, precio_venta_propuesto: null, revisar_precio: false, confianza_precio: "media", n_comparables: 8, facilidad_venta: 3, fecha_recalculo: "2026-12-13T10:00:00Z", updated_at: "2026-12-13T10:00:00Z" }
-  it("mismo precio (y misma confianza, comparables y facilidad): no se escribe nada", () => {
-    expect(recalcWrites(car, { ...base, resumen_comparables: "nuevo" })).toEqual({ patch: null, historial: false })
+  it("nada cambia: no se escribe nada", () => {
+    expect(recalcWrites(car, { ...base, resumen_comparables: "viejo" })).toEqual({ patch: null, historial: false })
+  })
+  it("mismo precio pero cambia el resumen (o el equipamiento): se escribe solo eso, sin historial", () => {
+    const w = recalcWrites(car, { ...base, resumen_comparables: "nuevo" })
+    expect(w.historial).toBe(false)
+    expect(Object.keys(w.patch!).sort()).toEqual(["fecha_recalculo", "resumen_comparables", "updated_at"])
   })
   it("cambia el precio: solo las columnas cambiadas y el historial", () => {
     const w = recalcWrites(car, { ...base, precio_venta_estimado_espana: 16500 })

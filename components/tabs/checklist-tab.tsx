@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { supabase } from "@/lib/supabase"
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Button } from "@/components/ui/button"
@@ -10,24 +10,35 @@ import { toast } from "sonner"
 import { Loader2, Save, CheckCircle2, AlertCircle, Camera, X } from "lucide-react"
 import { CHECKLIST_SECTIONS, withLabels, type ChecklistData } from "@/lib/checklist"
 
-export function ChecklistTab() {
+// Al volver a la pestaña no se recarga la lista de coches si tiene menos de 60 s
+const STALE_MS = 60_000
+
+export function ChecklistTab({ isActive = true }: { isActive?: boolean }) {
     const [cars, setCars] = useState<any[]>([])
     const [selectedCarId, setSelectedCarId] = useState<string>("")
     const [loading, setLoading] = useState(true)
     const [saving, setSaving] = useState(false)
     const [checklistData, setChecklistData] = useState<ChecklistData>({})
     const [uploadingItem, setUploadingItem] = useState<string | null>(null)
+    const lastFetchRef = useRef(0)
 
     useEffect(() => {
+        if (!isActive) return
+        if (lastFetchRef.current && Date.now() - lastFetchRef.current < STALE_MS) return
+        lastFetchRef.current = Date.now()
         fetchCars()
-    }, [])
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [isActive])
 
     useEffect(() => {
-        if (selectedCarId) {
-            loadChecklist(selectedCarId)
-        } else {
+        if (!selectedCarId) {
             setChecklistData({})
+            return
         }
+        // Si se cambia de coche rápido, la respuesta del anterior se descarta
+        let cancelled = false
+        loadChecklist(selectedCarId, () => cancelled)
+        return () => { cancelled = true }
     }, [selectedCarId])
 
     const fetchCars = async () => {
@@ -42,21 +53,23 @@ export function ChecklistTab() {
         } catch (error) {
             console.error("Error fetching cars:", error)
             toast.error("Error al cargar coches")
+            lastFetchRef.current = 0
         } finally {
             setLoading(false)
         }
     }
 
-    const loadChecklist = async (carId: string) => {
+    const loadChecklist = async (carId: string, isCancelled: () => boolean = () => false) => {
         setLoading(true)
         try {
             const { data, error } = await supabase
                 .from('car_checklists')
                 .select('data')
                 .eq('car_id', carId)
-                .single()
+                .maybeSingle()
 
-            if (error && error.code !== 'PGRST116') throw error // Ignorar error si no existe
+            if (isCancelled()) return
+            if (error) throw error
 
             if (data) {
                 setChecklistData(data.data)
@@ -64,10 +77,11 @@ export function ChecklistTab() {
                 setChecklistData({})
             }
         } catch (error) {
+            if (isCancelled()) return
             console.error("Error loading checklist:", error)
             toast.error("Error al cargar checklist")
         } finally {
-            setLoading(false)
+            if (!isCancelled()) setLoading(false)
         }
     }
 

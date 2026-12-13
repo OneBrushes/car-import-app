@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { Calculator, Info, RotateCcw, Save } from "lucide-react"
 import { toast } from "sonner"
 import { supabase } from "@/lib/supabase"
@@ -49,7 +49,10 @@ const num = (value: string) => {
   return Number.isFinite(parsed) ? parsed : 0
 }
 
-export function ImportCalculator() {
+// Al volver a la pestaña no se recarga la lista de coches si tiene menos de 60 s
+const STALE_MS = 60_000
+
+export function ImportCalculator({ isActive = true }: { isActive?: boolean }) {
   const { user, profile } = useAuth()
   const canSaveDefaults = profile?.role === "admin" || profile?.role === "super_admin"
   const [settings, setSettings] = useState<ImportCostSettings>(DEFAULT_IMPORT_COST_SETTINGS)
@@ -58,13 +61,31 @@ export function ImportCalculator() {
   const [cars, setCars] = useState<CarOption[]>([])
   const [selectedCarId, setSelectedCarId] = useState<string>("")
 
+  const lastCarsFetchRef = useRef(0)
+  const settingsLoadedForRef = useRef<string | null>(null)
+
+  // Lista de coches para rellenar la calculadora: solo con la pestaña visible y si tiene más de 60 s
   useEffect(() => {
-    if (!user) return
+    if (!user?.id || !isActive) return
+    if (lastCarsFetchRef.current && Date.now() - lastCarsFetchRef.current < STALE_MS) return
+    lastCarsFetchRef.current = Date.now()
     supabase
       .from("imported_cars")
       .select("id, brand, model, year, month, price, co2")
       .order("created_at", { ascending: false })
-      .then(({ data }) => setCars((data as CarOption[]) || []))
+      .then(({ data, error }) => {
+        if (error) {
+          lastCarsFetchRef.current = 0
+          return
+        }
+        setCars((data as CarOption[]) || [])
+      })
+  }, [user?.id, isActive])
+
+  // Los gastos fijos se leen una vez por usuario (al recargar pisarían lo que se está escribiendo)
+  useEffect(() => {
+    if (!user?.id || !isActive || settingsLoadedForRef.current === user.id) return
+    settingsLoadedForRef.current = user.id
     // Gastos fijos guardados (los mismos que usa el MCP de "Guardados por Claude")
     loadImportCostSettings().then(saved => {
       setSettings(saved)
@@ -78,7 +99,7 @@ export function ImportCalculator() {
         agency: String(saved.agency),
       }))
     })
-  }, [user])
+  }, [user?.id, isActive])
 
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
     setForm(prev => ({ ...prev, [key]: value }))

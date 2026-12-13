@@ -1,9 +1,9 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/components/auth-provider'
-import { stringToColor } from '@/components/live-cursors'
+import { stringToColor, setCursorWatchersOnline } from '@/components/live-cursors'
 import { Users, MousePointerClick } from 'lucide-react'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -30,10 +30,27 @@ interface OnlineUsersProps {
 
 export function OnlineUsers({ activeTab }: OnlineUsersProps) {
     const [onlineUsers, setOnlineUsers] = useState<OnlineUser[]>([])
-    const [role, setRole] = useState<string | null>(null)
     const [cursorsVisible, setCursorsVisible] = useState(true)
-    const { user } = useAuth()
+    const { user, profile } = useAuth()
+    // El rol y los datos del perfil ya están en el contexto: no se vuelven a pedir a Supabase
+    const role: string | null = profile?.role ?? null
+    const userId = user?.id
     const [channel, setChannel] = useState<any>(null)
+
+    // Datos que se publican en la presencia (siempre los últimos, sin recrear el canal)
+    const presenceData = () => ({
+        user_id: user!.id,
+        email: profile?.email || user!.email,
+        first_name: profile?.first_name || user!.user_metadata?.first_name,
+        last_name: profile?.last_name || user!.user_metadata?.last_name,
+        avatar_url: profile?.avatar_url,
+        active_tab: activeTab || "dashboard",
+        // Si este usuario está mirando los cursores (solo super_admin con radares activados)
+        watching_cursors: role === 'super_admin' && cursorsVisible,
+        online_at: new Date().toISOString(),
+    })
+    const presenceDataRef = useRef(presenceData)
+    presenceDataRef.current = presenceData
 
     useEffect(() => {
         const savedCursors = localStorage.getItem("showLiveCursors")
@@ -41,23 +58,13 @@ export function OnlineUsers({ activeTab }: OnlineUsersProps) {
     }, [])
 
     useEffect(() => {
-        if (!user) return
-
-        // Get user role
-        supabase
-            .from('profiles')
-            .select('role')
-            .eq('id', user.id)
-            .single()
-            .then(({ data }) => {
-                if (data) setRole(data.role)
-            })
+        if (!userId) return
 
         // Create a channel for presence
         const presenceChannel = supabase.channel('online-users', {
             config: {
                 presence: {
-                    key: user.id,
+                    key: userId,
                 },
             },
         })
@@ -67,10 +74,12 @@ export function OnlineUsers({ activeTab }: OnlineUsersProps) {
             .on('presence', { event: 'sync' }, () => {
                 const state = presenceChannel.presenceState()
                 const usersMap = new Map<string, OnlineUser>()
+                let watchers = false
 
                 Object.keys(state).forEach((key) => {
                     const presences = state[key] as any[]
                     presences.forEach((presence) => {
+                        if (presence.watching_cursors && presence.user_id !== userId) watchers = true
                         if (presence.user_id && presence.email) {
                             // Only add if not already in map (avoid duplicates from multiple connections)
                             if (!usersMap.has(presence.user_id)) {
@@ -89,25 +98,13 @@ export function OnlineUsers({ activeTab }: OnlineUsersProps) {
                 })
 
                 setOnlineUsers(Array.from(usersMap.values()))
+                // Los demás solo envían su ratón si alguien está mirando los cursores
+                setCursorWatchersOnline(watchers)
             })
             .subscribe(async (status) => {
                 if (status === 'SUBSCRIBED') {
-                    const { data: profile } = await supabase
-                        .from('profiles')
-                        .select('email, avatar_url, first_name, last_name, role')
-                        .eq('id', user.id)
-                        .single()
-
                     // Track presence
-                    await presenceChannel.track({
-                        user_id: user.id,
-                        email: profile?.email || user.email,
-                        first_name: profile?.first_name || user.user_metadata?.first_name,
-                        last_name: profile?.last_name || user.user_metadata?.last_name,
-                        avatar_url: profile?.avatar_url,
-                        active_tab: activeTab || "dashboard",
-                        online_at: new Date().toISOString(),
-                    })
+                    await presenceChannel.track(presenceDataRef.current())
 
                     // Update last_sign_in_at in profiles
                     await supabase.rpc('update_user_last_seen')
@@ -118,31 +115,16 @@ export function OnlineUsers({ activeTab }: OnlineUsersProps) {
 
         // Cleanup
         return () => {
-            if (presenceChannel) {
-                presenceChannel.unsubscribe()
-            }
+            setChannel(null)
+            setCursorWatchersOnline(false)
+            supabase.removeChannel(presenceChannel)
         }
-    }, [user]) // Eliminamos activeTab de dependencias para no resetear toda la conexión al cambiar de tab
+    }, [userId]) // Solo el id: el refresco del token no debe recrear el canal; activeTab tampoco
 
-    // Actualizar el estado de la presencia al cambiar de pestaña
+    // Actualizar el estado de la presencia al cambiar de pestaña (sin consultar el perfil otra vez)
     useEffect(() => {
-        if (channel && user) {
-            const updatePresence = async () => {
-                const { data: profile } = await supabase.from('profiles').select('*').eq('id', user.id).single()
-                
-                channel.track({
-                    user_id: user.id,
-                    email: profile?.email || user.email,
-                    first_name: profile?.first_name,
-                    last_name: profile?.last_name,
-                    avatar_url: profile?.avatar_url,
-                    active_tab: activeTab || "dashboard",
-                    online_at: new Date().toISOString(),
-                })
-            }
-            updatePresence()
-        }
-    }, [activeTab, channel, user])
+        if (channel && userId) channel.track(presenceDataRef.current())
+    }, [activeTab, channel, userId, cursorsVisible, role, profile?.first_name, profile?.last_name, profile?.avatar_url])
 
     if (!user || onlineUsers.length === 0) return null
 

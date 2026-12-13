@@ -44,6 +44,8 @@ const initialEdges: Edge[] = [];
 
 interface CompanyRoadmapProps {
   role?: string | null;
+  /** La pasa page.tsx a todas las pestañas; el roadmap no carga nada remoto */
+  isActive?: boolean;
 }
 
 export function CompanyRoadmap({ role }: CompanyRoadmapProps) {

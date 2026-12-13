@@ -179,7 +179,7 @@ export function reviewedToday(lastCheck: string | null | undefined, now = new Da
     return !Number.isNaN(d.getTime()) && madridDate(d) === madridDate(now)
 }
 
-type PriorityCar = { estado?: string | null; beneficio?: number | null; anuncio_ultima_comprobacion?: string | null; created_at?: string | null }
+type PriorityCar = { estado?: string | null; beneficio?: number | null; anuncio_ultima_comprobacion?: string | null; created_at?: string | null; anuncio_estado?: string | null; anuncio_fallos_seguidos?: number | null }
 
 /** Coches guardados hace menos de esto: se revisan cada día */
 export const DAILY_REVIEW_MAX_AGE_DAYS = 15
@@ -198,6 +198,8 @@ export function reviewDue(car: PriorityCar, now = new Date()): boolean {
     if (reviewedToday(last, now)) return false
     if (!last || Number.isNaN(Date.parse(last))) return true
     if (car.estado === "contactado" || car.estado === "negociacion") return true
+    // Si la última comprobación falló o no fue concluyente, se vuelve a mirar al día siguiente (no a los 3 días)
+    if ((car.anuncio_fallos_seguidos ?? 0) > 0 || car.anuncio_estado === "retirado" || car.anuncio_estado === "no_comprobado") return true
     const created = Date.parse(car.created_at ?? "")
     if (Number.isNaN(created) || now.getTime() - created < DAILY_REVIEW_MAX_AGE_DAYS * 86400_000) return true
     return madridDaysBetween(new Date(last), now) >= OLD_REVIEW_EVERY_DAYS

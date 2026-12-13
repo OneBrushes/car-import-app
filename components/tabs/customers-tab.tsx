@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { Building2, Copy, Globe, Loader2, Mail, Pencil, Phone, Plus, Search, Send, Trash2, Users } from "lucide-react"
 import { toast } from "sonner"
 import { supabase } from "@/lib/supabase"
@@ -33,8 +33,13 @@ const EMPTY_COMPANY: InvoiceCompany = { name: "", nif: "", address: "", city: ""
 
 const eur = (n: number) => n.toLocaleString("es-ES", { maximumFractionDigits: 0 }) + " €"
 
-export function CustomersTab({ role }: { role?: string | null }) {
+// Al volver a la pestaña no se recarga si los datos tienen menos de 60 s
+const STALE_MS = 60_000
+
+export function CustomersTab({ role, isActive = true }: { role?: string | null; isActive?: boolean }) {
   const { user } = useAuth()
+  const lastLoadRef = useRef(0)
+  const hasDataRef = useRef(false)
   const isAdmin = role === "admin" || role === "super_admin"
   const canEdit = role !== "usuario"
 
@@ -95,10 +100,12 @@ export function CustomersTab({ role }: { role?: string | null }) {
   }
 
   const load = async () => {
+    lastLoadRef.current = Date.now()
     loadPortalStatus().then(setPortalStatus)
     loadProposalStats()
     loadReviews()
-    setLoading(true)
+    // Spinner solo la primera vez; las recargas no hacen parpadear la lista
+    if (!hasDataRef.current) setLoading(true)
     const [c, s] = await Promise.all([
       supabase.from("customers").select("*").order("name"),
       supabase
@@ -110,24 +117,32 @@ export function CustomersTab({ role }: { role?: string | null }) {
     if (c.error) toast.error("Error al cargar clientes. ¿Has ejecutado el script SQL nuevo en Supabase?")
     setCustomers((c.data as Customer[]) || [])
     setSales((s.data as Sale[]) || [])
+    if (!c.error) hasDataRef.current = true
+    else lastLoadRef.current = 0
     setLoading(false)
   }
 
   // Estado del área de clientes (en línea / última conexión): se refresca cada minuto
+  // Solo con la pestaña visible (y la página a la vista)
   useEffect(() => {
-    if (!user) return
+    if (!user?.id || !isActive) return
     const timer = setInterval(() => {
+      if (document.visibilityState !== "visible") return
       setNow(Date.now())
-      if (document.visibilityState === "visible") loadPortalStatus().then(setPortalStatus)
+      loadPortalStatus().then(setPortalStatus)
     }, 60_000)
     return () => clearInterval(timer)
-  }, [user])
+  }, [user?.id, isActive])
 
+  // Carga con la pestaña visible; al volver, solo si los datos tienen más de 60 s
   useEffect(() => {
-    if (!user) return
+    if (!user?.id || !isActive) return
+    if (lastLoadRef.current && Date.now() - lastLoadRef.current < STALE_MS) return
+    const first = !lastLoadRef.current
     load()
-    getInvoiceCompany().then(value => { if (value) setCompany({ ...EMPTY_COMPANY, ...value }) })
-  }, [user])
+    if (first) getInvoiceCompany().then(value => { if (value) setCompany({ ...EMPTY_COMPANY, ...value }) })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, isActive])
 
   const salesByCustomer = useMemo(() => {
     const map = new Map<string, Sale[]>()

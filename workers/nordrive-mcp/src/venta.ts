@@ -301,13 +301,15 @@ async function saveComparables(client: SupabaseClient, cocheId: string, rows: Co
   const prev = await client.from(COMPARABLES_TABLE).select("id, fuente, anuncio_id, firma").eq("coche_id", cocheId)
   if (!prev.error) {
     const { borrar, upsert } = diffComparables((prev.data ?? []) as { id: number; fuente: string; anuncio_id: string; firma: string | null }[], rows)
-    if (borrar.length) {
-      const del = await client.from(COMPARABLES_TABLE).delete().in("id", borrar)
-      if (del.error) throw new Error(`${COMPARABLES_TABLE}: ${del.error.message}`)
+    // Primero se guardan los nuevos y luego se borran los que salen: si algo falla a medias, el coche no se queda sin comparables
+    const up = upsert.length ? await client.from(COMPARABLES_TABLE).upsert(upsert, { onConflict: "coche_id,fuente,anuncio_id" }) : { error: null }
+    if (!up.error) {
+      if (borrar.length) {
+        const del = await client.from(COMPARABLES_TABLE).delete().in("id", borrar)
+        if (del.error) throw new Error(`${COMPARABLES_TABLE}: ${del.error.message}`)
+      }
+      return
     }
-    if (!upsert.length) return
-    const up = await client.from(COMPARABLES_TABLE).upsert(upsert, { onConflict: "coche_id,fuente,anuncio_id" })
-    if (!up.error) return
     if (!/unique|exclusion|constraint|firma|profesional|vendedor/i.test(up.error.message)) throw new Error(`${COMPARABLES_TABLE}: ${up.error.message}`)
     console.warn(`comparables_espana sin el SQL 2026-12_disco.sql (${up.error.message}): se reescriben todos`)
   } else if (!/firma/.test(prev.error.message)) throw new Error(`${COMPARABLES_TABLE}: ${prev.error.message}`)
@@ -371,11 +373,17 @@ export async function processItem(client: SupabaseClient, env: Env, item: QueueR
 
 /** Botón de la app / MCP: mete el coche en la cola con prioridad y lo procesa ya */
 export async function recalcNow(client: SupabaseClient, env: Env, cocheId: string, origen: "boton" | "mcp", analizarFotos?: boolean, reanalizarFotos?: boolean): Promise<ProcessOutcome> {
+  // Libera filas «procesando» atascadas (un fallo a medias ya no bloquea el botón para siempre)
+  await releaseStale(client).catch(e => console.error("releaseStale:", e))
   // Si estaba en la cola (p. ej. de «Recalcular todos»), se coge ese mismo elemento
   const { data: queued } = await client.from(QUEUE_TABLE).select("*").eq("coche_id", cocheId).in("estado", ["pendiente", "esperando_ia"]).maybeSingle()
   let item = queued as QueueRow | null
   if (item) {
-    await client.from(QUEUE_TABLE).update({ estado: "procesando", empezado_en: new Date().toISOString(), intentos: item.intentos + 1, fase: "final" }).eq("id", item.id)
+    // Solo si sigue en el mismo estado: si otra ejecución lo acaba de coger, no se procesa dos veces
+    const took = await client.from(QUEUE_TABLE).update({ estado: "procesando", empezado_en: new Date().toISOString(), intentos: item.intentos + 1, fase: "final" })
+      .eq("id", item.id).eq("estado", item.estado).select("id")
+    if (took.error) throw new Error(took.error.message)
+    if (!took.data?.length) return { ok: false, resumen: "Ya se está recalculando ese coche; espera un minuto" }
     item = { ...item, fase: "final", intentos: item.intentos + 1 }
   } else {
     const { data, error } = await client.from(QUEUE_TABLE)

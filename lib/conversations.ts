@@ -14,7 +14,8 @@ export interface Conversation {
   car_id: string | null
   car_title: string
   car_url: string | null
-  car_snapshot: SellerCar
+  /** No viene en el listado (listConversations): solo al abrir una conversación */
+  car_snapshot?: SellerCar | null
   language: SellerLanguage
   messages: ConversationMessage[]
   seller_sold_at: string | null
@@ -51,11 +52,53 @@ export async function loadConversation(id: string): Promise<Conversation | null>
   return (data as Conversation) ?? null
 }
 
+// Columnas del listado: sin la copia del coche (car_snapshot), que solo hace falta al abrir una
+const LIST_COLUMNS = "id, car_id, car_title, car_url, language, seller_sold_at, updated_at"
+
+/** Listado de conversaciones (con los mensajes, para el contador y el último; sin car_snapshot) */
 export async function listConversations(): Promise<Conversation[]> {
-  const { data, error } = await supabase.from("car_conversations").select("*").order("updated_at", { ascending: false })
+  const { data, error } = await supabase
+    .from("car_conversations")
+    .select(`${LIST_COLUMNS}, messages`)
+    .order("updated_at", { ascending: false })
   if (isMissingTable(error)) throw new Error(MISSING_TABLE_HINT)
   if (error) throw error
-  return (data as Conversation[]) ?? []
+  return ((data as any[]) ?? []).map((c) => ({ ...c, messages: Array.isArray(c.messages) ? c.messages : [] })) as Conversation[]
+}
+
+export interface ConversationSummary {
+  id: string
+  car_id: string | null
+  car_title: string
+  car_url: string | null
+  language: SellerLanguage
+  seller_sold_at: string | null
+  updated_at: string
+  /** Solo el último mensaje (los demás se piden al abrirla con loadConversationMessages) */
+  last_message: ConversationMessage | null
+}
+
+/** Listado ligero: sin mensajes ni car_snapshot, solo el último mensaje */
+export async function listConversationSummaries(): Promise<ConversationSummary[]> {
+  const { data, error } = await supabase
+    .from("car_conversations")
+    .select(`${LIST_COLUMNS}, last_message:messages->-1`)
+    .order("updated_at", { ascending: false })
+  if (isMissingTable(error)) throw new Error(MISSING_TABLE_HINT)
+  if (error) {
+    // Si la API no acepta el índice negativo, se saca el último del listado completo
+    const full = await listConversations()
+    return full.map(({ messages, car_snapshot: _snapshot, ...rest }) => ({ ...rest, last_message: messages[messages.length - 1] ?? null }))
+  }
+  return ((data as any[]) ?? []).map((c) => ({ ...c, last_message: c.last_message ?? null }))
+}
+
+/** Mensajes de una conversación (al abrirla desde el listado ligero) */
+export async function loadConversationMessages(id: string): Promise<ConversationMessage[]> {
+  const { data, error } = await supabase.from("car_conversations").select("messages").eq("id", id).maybeSingle()
+  if (isMissingTable(error)) throw new Error(MISSING_TABLE_HINT)
+  if (error) throw error
+  return Array.isArray(data?.messages) ? (data!.messages as ConversationMessage[]) : []
 }
 
 /** Guarda los mensajes; crea la conversación la primera vez (con la copia de los datos del coche) */

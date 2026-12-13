@@ -1,6 +1,6 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { supabase } from "@/lib/supabase"
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table"
 import { Badge } from "@/components/ui/badge"
@@ -103,9 +103,12 @@ function InviteUserButton({ canInviteSuperAdmin, onInvited }: { canInviteSuperAd
     )
 }
 
-export function AdminPanel() {
+export function AdminPanel({ isActive = true }: { isActive?: boolean }) {
     const { profile: myProfile } = useAuth()
     const currentUserRole = myProfile?.role as string | undefined
+    const isAdminUser = currentUserRole === 'admin' || currentUserRole === 'super_admin'
+    // Los datos se cargan la primera vez que se abre la pestaña (no al arrancar la app)
+    const loadedRef = useRef(false)
     const [users, setUsers] = useState<Profile[]>([])
     const [logs, setLogs] = useState<Log[]>([])
     const [loading, setLoading] = useState(true)
@@ -129,10 +132,14 @@ export function AdminPanel() {
     const [estimatedBandwidthGB, setEstimatedBandwidthGB] = useState<number>(0)
 
     useEffect(() => {
-        fetchData()
-        loadSettings()
+        if (!isAdminUser || !isActive) return
+        if (!loadedRef.current) {
+            loadedRef.current = true
+            fetchData()
+            loadSettings()
+        }
 
-        // Subscribe to realtime changes in imported_cars for storage updates
+        // Solo mientras la pestaña está abierta. Subscribe to realtime changes in imported_cars for storage updates
         const carsChannel = supabase
             .channel('imported_cars_changes')
             .on(
@@ -156,9 +163,9 @@ export function AdminPanel() {
             .subscribe()
 
         return () => {
-            carsChannel.unsubscribe()
+            supabase.removeChannel(carsChannel)
         }
-    }, [])
+    }, [isAdminUser, isActive])
 
     const loadSettings = async () => {
         // Cargar configuración global desde DB
@@ -196,45 +203,8 @@ export function AdminPanel() {
         const savedBlocked = localStorage.getItem('blockedEmails')
         if (savedBlocked) setBlockedEmails(JSON.parse(savedBlocked))
 
-        // Get real storage size from Supabase Storage API
-        getRealStorageSize()
-    }
-
-    const getRealStorageSize = async () => {
-        try {
-            const { data, error } = await supabase.storage.from('car-images').list()
-            if (error) throw error
-
-            let totalBytes = 0
-
-            // Recursively get all files
-            const getAllFiles = async (path = '') => {
-                const { data: files } = await supabase.storage.from('car-images').list(path)
-                if (!files) return
-
-                for (const file of files) {
-                    if (file.id) {
-                        // It's a file
-                        const { data: fileData } = await supabase.storage
-                            .from('car-images')
-                            .download(path ? `${path}/${file.name}` : file.name)
-
-                        if (fileData) {
-                            totalBytes += fileData.size
-                        }
-                    } else {
-                        // It's a folder, recurse
-                        await getAllFiles(path ? `${path}/${file.name}` : file.name)
-                    }
-                }
-            }
-
-            await getAllFiles()
-            const mb = totalBytes / (1024 * 1024)
-            setRealStorageMB(mb)
-        } catch (error) {
-            console.error('Error getting real storage size:', error)
-        }
+        // El tamaño real del Storage ya no se calcula al abrir: antes se descargaba cada foto del
+        // bucket solo para leer su tamaño (muchísimo tráfico). Ahora solo con el botón «Calcular real».
     }
 
     const fetchData = async () => {
@@ -325,46 +295,31 @@ export function AdminPanel() {
 
             console.warn("RPC storage failed, falling back to manual calculation", rpcError)
 
-            // 2. Fallback: Iterar sobre archivos (Lento)
+            // 2. Alternativa: sumar los tamaños que devuelve list() (metadatos, sin descargar nada)
             let totalBytes = 0
-            let allImageUrls: string[] = []
-            const { data: allCars } = await supabase.from('imported_cars').select('image_url, images')
-
-            if (allCars) {
-                // Recopilar todas las URLs de imágenes (tanto image_url como images array)
-                allCars.forEach(car => {
-                    if (car.image_url) allImageUrls.push(car.image_url)
-                    if (car.images && Array.isArray(car.images)) {
-                        allImageUrls.push(...car.images)
-                    }
-                })
-
-                // Limit concurrency to avoid browser limits
-                const chunks = [];
-                const chunkSize = 5;
-
-                for (let i = 0; i < allImageUrls.length; i += chunkSize) {
-                    chunks.push(allImageUrls.slice(i, i + chunkSize));
-                }
-
-                for (const chunk of chunks) {
-                    const promises = chunk.map(async (url) => {
-                        try {
-                            const res = await fetch(url, { method: 'HEAD' })
-                            const size = res.headers.get('content-length')
-                            return size ? parseInt(size) : 0
-                        } catch {
-                            return 0
+            let filesCount = 0
+            const sumFolder = async (path: string): Promise<void> => {
+                for (let offset = 0; ; offset += 1000) {
+                    const { data: items, error } = await supabase.storage.from('car-images').list(path, { limit: 1000, offset })
+                    if (error) throw error
+                    if (!items?.length) return
+                    for (const item of items) {
+                        const fullPath = path ? `${path}/${item.name}` : item.name
+                        if (item.id) {
+                            totalBytes += Number((item.metadata as any)?.size) || 0
+                            filesCount++
+                        } else {
+                            await sumFolder(fullPath)
                         }
-                    })
-                    const sizes = await Promise.all(promises)
-                    totalBytes += sizes.reduce((a, b) => a + b, 0)
+                    }
+                    if (items.length < 1000) return
                 }
             }
+            await sumFolder('')
 
             const mb = totalBytes / (1024 * 1024)
             setRealStorageMB(mb)
-            toast.success(`Almacenamiento real calculado: ${mb.toFixed(2)} MB (${allImageUrls.length} imágenes)`)
+            toast.success(`Almacenamiento real calculado: ${mb.toFixed(2)} MB (${filesCount} archivos)`)
         } catch (error) {
             console.error(error)
             toast.error("Error calculando almacenamiento real")

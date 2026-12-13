@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { supabase } from '@/lib/supabase'
 import { useAuth } from '@/components/auth-provider'
 import { Bell, Check, Trash2, X } from 'lucide-react'
@@ -34,16 +34,19 @@ export function NotificationsCenter() {
     const [isOpen, setIsOpen] = useState(false)
     const { user } = useAuth()
     const router = useRouter()
+    // En una ref para no volver a suscribirse si cambia el router
+    const routerRef = useRef(router)
+    routerRef.current = router
 
     useEffect(() => {
-        if (!user) return
+        if (!user?.id) return
 
         // Cargar notificaciones iniciales
         loadNotifications()
 
-        // Suscribirse a nuevas notificaciones en tiempo real
+        // Suscribirse a nuevas notificaciones en tiempo real (canal con nombre único por montaje)
         const channel = supabase
-            .channel('notifications')
+            .channel(`notifications_${user.id}_${crypto.randomUUID()}`)
             .on(
                 'postgres_changes',
                 {
@@ -62,7 +65,7 @@ export function NotificationsCenter() {
                         description: newNotification.message,
                         action: newNotification.link ? {
                             label: 'Ver',
-                            onClick: () => router.push(newNotification.link!)
+                            onClick: () => routerRef.current.push(newNotification.link!)
                         } : undefined
                     })
                 }
@@ -70,27 +73,38 @@ export function NotificationsCenter() {
             .subscribe()
 
         return () => {
-            channel.unsubscribe()
+            supabase.removeChannel(channel)
         }
-    }, [user, router])
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [user?.id])
 
     const loadNotifications = async () => {
-        if (!user) return
+        if (!user?.id) return
 
-        const { data, error } = await supabase
-            .from('notifications')
-            .select('*')
-            .eq('user_id', user.id)
-            .order('created_at', { ascending: false })
-            .limit(20)
+        // Las 20 últimas para la lista y el total de no leídas aparte (puede haber más de 20)
+        const [list, unread] = await Promise.all([
+            supabase
+                .from('notifications')
+                .select('id, type, title, message, link, read, created_at, metadata')
+                .eq('user_id', user.id)
+                .order('created_at', { ascending: false })
+                .limit(20),
+            supabase
+                .from('notifications')
+                .select('id', { count: 'exact', head: true })
+                .eq('user_id', user.id)
+                .eq('read', false),
+        ])
 
-        if (error) {
-            console.error('Error loading notifications:', error)
+        if (list.error) {
+            console.error('Error loading notifications:', list.error)
             return
         }
 
-        setNotifications(data || [])
-        setUnreadCount(data?.filter((n) => !n.read).length || 0)
+        setNotifications(list.data || [])
+        setUnreadCount(unread.error
+            ? (list.data?.filter((n) => !n.read).length || 0)
+            : (unread.count ?? 0))
     }
 
     const markAsRead = async (notificationId: string) => {

@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { Plus, Loader2, Search, Car } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
@@ -36,10 +36,16 @@ interface SpainCar {
 
 interface CarsSpainProps {
     role?: string | null
+    /** La pestaña está visible: solo entonces se cargan datos */
+    isActive?: boolean
 }
 
-export function CarsSpain({ role }: CarsSpainProps) {
+// Al volver a la pestaña no se recarga si los datos tienen menos de 60 s
+const STALE_MS = 60_000
+
+export function CarsSpain({ role, isActive = true }: CarsSpainProps) {
     const { user, isGodMode } = useAuth()
+    const lastFetchRef = useRef<{ key: string; at: number } | null>(null)
     const [cars, setCars] = useState<SpainCar[]>([])
     const [loading, setLoading] = useState(true)
     const [isModalOpen, setIsModalOpen] = useState(false)
@@ -51,39 +57,58 @@ export function CarsSpain({ role }: CarsSpainProps) {
 
     // Cargar datos desde Supabase
     useEffect(() => {
-        if (user) fetchCars()
-    }, [user])
+        if (!user?.id || !isActive) return
+        const key = `${user.id}|${isGodMode}`
+        const last = lastFetchRef.current
+        if (last && last.key === key && Date.now() - last.at < STALE_MS) return
+        fetchCars({ background: !!last && last.key === key })
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [user?.id, isGodMode, isActive])
 
-    // Abrir un coche concreto desde la búsqueda global (Ctrl+K)
+    // Abrir un coche concreto desde la búsqueda global (Ctrl+K). Si la lista aún no ha cargado, se abre al llegar
+    const pendingOpenRef = useRef<string | null>(null)
+    useEffect(() => {
+        const id = pendingOpenRef.current
+        if (!id) return
+        const car: any = cars.find(c => c.id === id)
+        if (!car) return
+        pendingOpenRef.current = null
+        if (car.user_id === user?.id || isGodMode) handleEdit(car)
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [cars])
     useEffect(() => {
         const onOpenCar = (event: Event) => {
             const { table, id } = (event as CustomEvent<OpenCarDetail>).detail
             if (table !== "spain_cars") return
             const car: any = cars.find(c => c.id === id)
+            if (!car) { pendingOpenRef.current = id; return }
+            pendingOpenRef.current = null
             // Solo el propietario (o el Modo Dios) puede editar; el resto solo ve la pestaña
-            if (car && (car.user_id === user?.id || isGodMode)) handleEdit(car)
+            if (car.user_id === user?.id || isGodMode) handleEdit(car)
         }
         window.addEventListener(OPEN_CAR_EVENT, onOpenCar)
         return () => window.removeEventListener(OPEN_CAR_EVENT, onOpenCar)
     }, [cars, user, isGodMode])
 
-    const fetchCars = async () => {
+    const fetchCars = async ({ background = false }: { background?: boolean } = {}) => {
+        const userId = user?.id
+        if (!userId) return
+        lastFetchRef.current = { key: `${userId}|${isGodMode}`, at: Date.now() }
         try {
-            setLoading(true)
+            // Las recargas con datos en pantalla no muestran spinner
+            if (!background) setLoading(true)
 
-            // Obtener todos los coches de España
-            const { data, error } = await supabase
+            // Coches propios O compartidos conmigo (bypass por God Mode), filtrado en la consulta
+            let query = supabase
                 .from('spain_cars')
                 .select('*')
                 .order('created_at', { ascending: false })
+            if (!isGodMode) query = query.or(`user_id.eq.${userId},shared_with.cs.{${userId}}`)
+            const { data, error } = await query
 
             if (error) throw error
 
-            // Filtrar: coches propios O compartidos conmigo (bypass por God Mode)
-            const filteredData = isGodMode ? (data || []) : (data || []).filter((car: any) =>
-                car.user_id === user?.id ||
-                (car.shared_with && car.shared_with.includes(user?.id))
-            )
+            const filteredData = data || []
 
             const formattedCars: SpainCar[] = filteredData.map((car: any) => ({
                 id: car.id,
@@ -112,6 +137,7 @@ export function CarsSpain({ role }: CarsSpainProps) {
         } catch (error) {
             console.error("Error fetching spain cars:", error)
             toast.error("Error al cargar coches de España")
+            lastFetchRef.current = null
         } finally {
             setLoading(false)
         }
@@ -165,7 +191,7 @@ export function CarsSpain({ role }: CarsSpainProps) {
 
             setIsModalOpen(false)
             setEditingCar(null)
-            fetchCars()
+            fetchCars({ background: true })
         } catch (error: any) {
             toast.error("Error al guardar: " + error.message)
         }
@@ -182,7 +208,7 @@ export function CarsSpain({ role }: CarsSpainProps) {
 
             if (error) throw error
             toast.success("Coche eliminado")
-            fetchCars()
+            fetchCars({ background: true })
         } catch (error) {
             toast.error("Error al eliminar")
         }
@@ -206,7 +232,7 @@ export function CarsSpain({ role }: CarsSpainProps) {
     const handleCloseShareModal = () => {
         setShareModalOpen(false)
         setSharingCar(null)
-        fetchCars() // Recargar para actualizar estados compartidos
+        fetchCars({ background: true }) // Recargar para actualizar estados compartidos
     }
 
     const filteredCars = cars.filter((car) => {
@@ -326,7 +352,7 @@ export function CarsSpain({ role }: CarsSpainProps) {
                     onClose={handleCloseShareModal}
                     carId={sharingCar.id}
                     currentSharedWith={(sharingCar as any).shared_with || []}
-                    onShare={fetchCars}
+                    onShare={() => fetchCars({ background: true })}
                 />
             )}
         </div>

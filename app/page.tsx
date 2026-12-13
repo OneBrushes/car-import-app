@@ -1,36 +1,17 @@
 "use client"
 
-import { useState, useEffect, useRef } from "react"
+import { useState, useEffect, useRef, type ComponentType } from "react"
 import { useRouter } from "next/navigation"
 import { motion, AnimatePresence } from "framer-motion"
-import { CarImport } from "@/components/tabs/car-import"
-import { CarsSpain } from "@/components/tabs/cars-spain"
-import { ComparativeAnalysis } from "@/components/tabs/comparative-analysis"
-import { CarsManagement } from "@/components/tabs/cars-management"
-import { ReportGenerator } from "@/components/tabs/report-generator"
-import { AdminPanel } from "@/components/tabs/admin-panel"
-import { ProfitableCars } from "@/components/tabs/profitable-cars"
-import { ChecklistTab } from "@/components/tabs/checklist-tab"
-import { Dashboard } from "@/components/dashboard"
-import { CarsMap } from "@/components/tabs/cars-map"
+import dynamic from "next/dynamic"
 import { Navigation } from "@/components/navigation"
 import { OnlineUsers } from "@/components/online-users"
 import { NotificationsCenter } from "@/components/notifications-center"
 import { ThemeToggle } from "@/components/theme-toggle"
-import { CompanyRoadmap } from "@/components/tabs/company-roadmap"
-import { GlobalExpenses } from "@/components/tabs/global-expenses"
 import { getNavGroups } from "@/components/navigation"
-import { ImportCalculator } from "@/components/tabs/import-calculator"
-import { CustomersTab } from "@/components/tabs/customers-tab"
-import { FiscalSummary } from "@/components/tabs/fiscal-summary"
-import { DonationsTab } from "@/components/tabs/donations-tab"
-import { RemindersTab } from "@/components/tabs/reminders-tab"
-import { BlogTab } from "@/components/tabs/blog-tab"
-import { ClaudeCarsTab } from "@/components/tabs/claude-cars"
-import { RequestsTab } from "@/components/tabs/requests-tab"
 import { exportToExcel } from "@/lib/excel-export"
 import { toast } from "sonner"
-import { CommandPalette, CommandPaletteTrigger, OPEN_CAR_EVENT } from "@/components/command-palette"
+import { CommandPalette, CommandPaletteTrigger, OPEN_CAR_EVENT, type OpenCarDetail } from "@/components/command-palette"
 import { ConnectionStatus } from "@/components/connection-status"
 import { LiveCursors } from "@/components/live-cursors"
 import { useAuth } from "@/components/auth-provider"
@@ -53,19 +34,74 @@ import { Badge } from "@/components/ui/badge"
 
 type TabType = "dashboard" | "import" | "spain" | "comparison" | "calculator" | "customers" | "fiscal" | "reminders" | "management" | "report" | "profitable" | "admin" | "checklist" | "donations" | "map" | "roadmap" | "expenses" | "blog" | "claude" | "requests"
 
+// Cada pestaña va en su propio trozo de JS (se descarga al abrirla por primera vez), así la app
+// arranca sin cargar el roadmap (@xyflow), Stripe, los informes, los gráficos… que nadie está mirando.
+const tabMountListeners = new Set<(tab: TabType) => void>()
+
+function TabLoading() {
+  return (
+    <div className="flex min-h-[40vh] items-center justify-center">
+      <Loader2 className="h-6 w-6 animate-spin text-primary" />
+    </div>
+  )
+}
+
+function lazyTab<P extends object>(tab: TabType, load: () => Promise<ComponentType<P>>) {
+  return dynamic<P>(async () => {
+    const Component = await load()
+    // Avisa cuando la pestaña ya está montada (sus efectos corren antes que este), para
+    // reenviarle el "abrir coche" que llegó mientras se descargaba
+    function MountedTab(props: P) {
+      useEffect(() => { tabMountListeners.forEach(listener => listener(tab)) }, [])
+      return <Component {...props} />
+    }
+    return MountedTab
+  }, { ssr: false, loading: TabLoading })
+}
+
+const Dashboard = lazyTab("dashboard", () => import("@/components/dashboard").then(m => m.Dashboard))
+const CarImport = lazyTab("import", () => import("@/components/tabs/car-import").then(m => m.CarImport))
+const ClaudeCarsTab = lazyTab("claude", () => import("@/components/tabs/claude-cars").then(m => m.ClaudeCarsTab))
+const CarsSpain = lazyTab("spain", () => import("@/components/tabs/cars-spain").then(m => m.CarsSpain))
+const CarsMap = lazyTab("map", () => import("@/components/tabs/cars-map").then(m => m.CarsMap))
+const ComparativeAnalysis = lazyTab("comparison", () => import("@/components/tabs/comparative-analysis").then(m => m.ComparativeAnalysis))
+const ImportCalculator = lazyTab("calculator", () => import("@/components/tabs/import-calculator").then(m => m.ImportCalculator))
+const RequestsTab = lazyTab("requests", () => import("@/components/tabs/requests-tab").then(m => m.RequestsTab))
+const CustomersTab = lazyTab("customers", () => import("@/components/tabs/customers-tab").then(m => m.CustomersTab))
+const FiscalSummary = lazyTab("fiscal", () => import("@/components/tabs/fiscal-summary").then(m => m.FiscalSummary))
+const BlogTab = lazyTab("blog", () => import("@/components/tabs/blog-tab").then(m => m.BlogTab))
+const RemindersTab = lazyTab("reminders", () => import("@/components/tabs/reminders-tab").then(m => m.RemindersTab))
+const CarsManagement = lazyTab("management", () => import("@/components/tabs/cars-management").then(m => m.CarsManagement))
+const ReportGenerator = lazyTab("report", () => import("@/components/tabs/report-generator").then(m => m.ReportGenerator))
+const ProfitableCars = lazyTab("profitable", () => import("@/components/tabs/profitable-cars").then(m => m.ProfitableCars))
+const ChecklistTab = lazyTab("checklist", () => import("@/components/tabs/checklist-tab").then(m => m.ChecklistTab))
+const DonationsTab = lazyTab("donations", () => import("@/components/tabs/donations-tab").then(m => m.DonationsTab))
+const CompanyRoadmap = lazyTab("roadmap", () => import("@/components/tabs/company-roadmap").then(m => m.CompanyRoadmap))
+const GlobalExpenses = lazyTab("expenses", () => import("@/components/tabs/global-expenses").then(m => m.GlobalExpenses))
+const AdminPanel = lazyTab("admin", () => import("@/components/tabs/admin-panel").then(m => m.AdminPanel))
+
+// Pestaña que abre cada tabla con el evento "abrir coche"
+const TAB_FOR_TABLE: Record<string, TabType> = { imported_cars: "import", inventory_cars: "management", spain_cars: "spain" }
+
 export default function Home() {
   const [activeTab, setActiveTab] = useState<TabType>("dashboard")
   const [isDark, setIsDark] = useState(false)
   const [mounted, setMounted] = useState(false)
-  const [role, setRole] = useState<string | null>(null)
-  const [avatarUrl, setAvatarUrl] = useState<string | null>(null)
   const [donationsEnabled, setDonationsEnabled] = useState(false)
   // Solo la cuenta dueña ve "Guardados por Claude" (no depende del rol)
   const [isClaudeOwner, setIsClaudeOwner] = useState(false)
   const [cursorsVisible, setCursorsVisible] = useState(true)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [mobileNavOpen, setMobileNavOpen] = useState(false)
-  const { user, loading, signOut } = useAuth()
+  const { user, loading, signOut, profile } = useAuth()
+  // El rol y el avatar ya vienen en el perfil del contexto (no hace falta volver a pedirlos)
+  const role: string | null = profile?.role ?? null
+  const avatarUrl: string | null = profile?.avatar_url ?? null
+  // Pestañas ya abiertas: se montan la primera vez que se visitan y después se quedan montadas
+  // (ocultas) para conservar su estado al volver
+  const [visited, setVisited] = useState<Set<TabType>>(() => new Set<TabType>(["dashboard"]))
+  const mountedTabsRef = useRef<Set<TabType>>(new Set())
+  const pendingOpenRef = useRef<OpenCarDetail | null>(null)
   const router = useRouter()
   // Instalar la app y notificaciones push (los avisos son de "Guardados por Claude": solo la cuenta dueña)
   const pwa = usePwa(isClaudeOwner)
@@ -137,28 +173,13 @@ export default function Home() {
     if (!loading && !user) {
       router.push("/login")
     } else if (user) {
-      // Cargar rol y avatar
-      supabase
-        .from('profiles')
-        .select('role, avatar_url')
-        .eq('id', user.id)
-        .single()
-        .then(({ data }) => {
-          if (data) {
-            setRole(data.role)
-            setAvatarUrl(data.avatar_url)
-          }
-        })
-
       // Cargar configuración global (donaciones)
       const loadDonationsConfig = async () => {
-        const { data, error } = await supabase
+        const { data } = await supabase
           .from('app_settings')
           .select('value')
           .eq('key', 'donations_enabled')
           .single()
-
-        console.log('Donations config:', { data, error })
 
         if (data) {
           setDonationsEnabled(data.value)
@@ -195,7 +216,40 @@ export default function Home() {
         channel.unsubscribe()
       }
     }
-  }, [user, loading, router])
+  }, [user?.id, loading, router])
+
+  useEffect(() => {
+    setVisited(prev => (prev.has(activeTab) ? prev : new Set(prev).add(activeTab)))
+  }, [activeTab])
+
+  // "Abrir coche" (búsqueda, recordatorios, enlaces…) hacia una pestaña que aún no se ha montado:
+  // se monta y, en cuanto está lista, se le reenvía el evento
+  useEffect(() => {
+    const onOpenCar = (event: Event) => {
+      const detail = (event as CustomEvent<OpenCarDetail>).detail
+      const tab = detail && TAB_FOR_TABLE[detail.table]
+      if (!tab || mountedTabsRef.current.has(tab)) return
+      pendingOpenRef.current = detail
+      setVisited(prev => (prev.has(tab) ? prev : new Set(prev).add(tab)))
+    }
+    const timers: ReturnType<typeof setTimeout>[] = []
+    const onTabMounted = (tab: TabType) => {
+      mountedTabsRef.current.add(tab)
+      const detail = pendingOpenRef.current
+      if (!detail || TAB_FOR_TABLE[detail.table] !== tab) return
+      pendingOpenRef.current = null
+      // Recién montada aún no tiene los coches: se reenvía al momento y otra vez cuando ya han cargado
+      const resend = () => window.dispatchEvent(new CustomEvent<OpenCarDetail>(OPEN_CAR_EVENT, { detail }))
+      timers.push(setTimeout(resend, 100), setTimeout(resend, 1500))
+    }
+    window.addEventListener(OPEN_CAR_EVENT, onOpenCar)
+    tabMountListeners.add(onTabMounted)
+    return () => {
+      window.removeEventListener(OPEN_CAR_EVENT, onOpenCar)
+      tabMountListeners.delete(onTabMounted)
+      timers.forEach(clearTimeout)
+    }
+  }, [])
 
   // Listen for tab change events from notifications
   useEffect(() => {
@@ -241,6 +295,11 @@ export default function Home() {
   }
 
   const navGroups = getNavGroups(role, donationsEnabled, isClaudeOwner)
+  // Solo se montan las pestañas que el rol puede ver (mismas reglas que el menú). Sin rol todavía
+  // (perfil cargando) solo las de todos los usuarios.
+  const allowedTabs = new Set(getNavGroups(role ?? 'usuario', donationsEnabled, isClaudeOwner).flatMap(group => group.items.map(item => item.id)))
+  const shouldMount = (tab: TabType) => allowedTabs.has(tab) && (visited.has(tab) || activeTab === tab)
+  const tabClass = (tab: TabType) => (activeTab === tab ? "block animate-in fade-in duration-300" : "hidden")
   const currentGroup = navGroups.find(group => group.items.some(item => item.id === activeTab))
   const currentItem = currentGroup?.items.find(item => item.id === activeTab)
 
@@ -387,66 +446,106 @@ export default function Home() {
       <main className="flex-1">
         <div className="max-w-[1600px] mx-auto w-full">
           <div className="p-4 sm:p-6 lg:p-8 relative">
-            <div className={activeTab === "dashboard" ? "block animate-in fade-in duration-300" : "hidden"}>
-              <Dashboard isActive={activeTab === "dashboard"} />
-            </div>
-            <div className={activeTab === "import" ? "block animate-in fade-in duration-300" : "hidden"}>
-              <CarImport role={role} />
-            </div>
-            <div className={activeTab === "claude" && isClaudeOwner ? "block animate-in fade-in duration-300" : "hidden"}>
-              {isClaudeOwner && <ClaudeCarsTab isActive={activeTab === "claude"} />}
-            </div>
-            <div className={activeTab === "spain" ? "block animate-in fade-in duration-300" : "hidden"}>
-              <CarsSpain role={role} />
-            </div>
-            <div className={activeTab === "map" ? "block animate-in fade-in duration-300" : "hidden"}>
-              <CarsMap />
-            </div>
-            <div className={activeTab === "comparison" ? "block animate-in fade-in duration-300" : "hidden"}>
-              <ComparativeAnalysis />
-            </div>
-            <div className={activeTab === "calculator" ? "block animate-in fade-in duration-300" : "hidden"}>
-              <ImportCalculator />
-            </div>
-            <div className={activeTab === "requests" && (role === 'gestor' || role === 'importador' || role === 'admin' || role === 'super_admin') ? "block animate-in fade-in duration-300" : "hidden"}>
-              <RequestsTab isActive={activeTab === "requests"} />
-            </div>
-            <div className={activeTab === "customers" && (role === 'gestor' || role === 'importador' || role === 'admin' || role === 'super_admin') ? "block animate-in fade-in duration-300" : "hidden"}>
-              <CustomersTab role={role} />
-            </div>
-            <div className={activeTab === "fiscal" && (role === 'importador' || role === 'admin' || role === 'super_admin') ? "block animate-in fade-in duration-300" : "hidden"}>
-              <FiscalSummary isActive={activeTab === "fiscal"} />
-            </div>
-            <div className={activeTab === "blog" && (role === 'gestor' || role === 'importador' || role === 'admin' || role === 'super_admin') ? "block animate-in fade-in duration-300" : "hidden"}>
-              <BlogTab isActive={activeTab === "blog"} />
-            </div>
-            <div className={activeTab === "reminders" ? "block animate-in fade-in duration-300" : "hidden"}>
-              <RemindersTab isActive={activeTab === "reminders"} />
-            </div>
-            <div className={activeTab === "management" && (role === 'gestor' || role === 'importador' || role === 'admin' || role === 'super_admin') ? "block animate-in fade-in duration-300" : "hidden"}>
-              <CarsManagement isActive={activeTab === "management"} />
-            </div>
-            <div className={activeTab === "report" && (role === 'importador' || role === 'admin' || role === 'super_admin') ? "block animate-in fade-in duration-300" : "hidden"}>
-              <ReportGenerator />
-            </div>
-            <div className={activeTab === "profitable" ? "block animate-in fade-in duration-300" : "hidden"}>
-              <ProfitableCars role={role || 'usuario'} />
-            </div>
-            <div className={activeTab === "checklist" && (role === 'importador' || role === 'admin' || role === 'super_admin') ? "block animate-in fade-in duration-300" : "hidden"}>
-              <ChecklistTab />
-            </div>
-            <div className={activeTab === "donations" ? "block animate-in fade-in duration-300" : "hidden"}>
-              {(donationsEnabled || role === "admin" || role === "super_admin") && <DonationsTab />}
-            </div>
-            <div className={activeTab === "roadmap" ? "block animate-in fade-in duration-300" : "hidden"}>
-              <CompanyRoadmap role={role} />
-            </div>
-            <div className={activeTab === "expenses" ? "block animate-in fade-in duration-300" : "hidden"}>
-              <GlobalExpenses role={role} />
-            </div>
-            <div className={activeTab === "admin" && (role === 'admin' || role === 'super_admin') ? "block animate-in fade-in duration-300" : "hidden"}>
-              <AdminPanel />
-            </div>
+            {shouldMount("dashboard") && (
+              <div className={tabClass("dashboard")}>
+                <Dashboard isActive={activeTab === "dashboard"} />
+              </div>
+            )}
+            {shouldMount("import") && (
+              <div className={tabClass("import")}>
+                <CarImport role={role} isActive={activeTab === "import"} />
+              </div>
+            )}
+            {shouldMount("claude") && (
+              <div className={tabClass("claude")}>
+                <ClaudeCarsTab isActive={activeTab === "claude"} />
+              </div>
+            )}
+            {shouldMount("spain") && (
+              <div className={tabClass("spain")}>
+                <CarsSpain role={role} isActive={activeTab === "spain"} />
+              </div>
+            )}
+            {shouldMount("map") && (
+              <div className={tabClass("map")}>
+                <CarsMap isActive={activeTab === "map"} />
+              </div>
+            )}
+            {shouldMount("comparison") && (
+              <div className={tabClass("comparison")}>
+                <ComparativeAnalysis isActive={activeTab === "comparison"} />
+              </div>
+            )}
+            {shouldMount("calculator") && (
+              <div className={tabClass("calculator")}>
+                <ImportCalculator isActive={activeTab === "calculator"} />
+              </div>
+            )}
+            {shouldMount("requests") && (
+              <div className={tabClass("requests")}>
+                <RequestsTab isActive={activeTab === "requests"} />
+              </div>
+            )}
+            {shouldMount("customers") && (
+              <div className={tabClass("customers")}>
+                <CustomersTab role={role} isActive={activeTab === "customers"} />
+              </div>
+            )}
+            {shouldMount("fiscal") && (
+              <div className={tabClass("fiscal")}>
+                <FiscalSummary isActive={activeTab === "fiscal"} />
+              </div>
+            )}
+            {shouldMount("blog") && (
+              <div className={tabClass("blog")}>
+                <BlogTab isActive={activeTab === "blog"} />
+              </div>
+            )}
+            {shouldMount("reminders") && (
+              <div className={tabClass("reminders")}>
+                <RemindersTab isActive={activeTab === "reminders"} />
+              </div>
+            )}
+            {shouldMount("management") && (
+              <div className={tabClass("management")}>
+                <CarsManagement isActive={activeTab === "management"} />
+              </div>
+            )}
+            {shouldMount("report") && (
+              <div className={tabClass("report")}>
+                <ReportGenerator isActive={activeTab === "report"} />
+              </div>
+            )}
+            {shouldMount("profitable") && (
+              <div className={tabClass("profitable")}>
+                <ProfitableCars role={role || 'usuario'} isActive={activeTab === "profitable"} />
+              </div>
+            )}
+            {shouldMount("checklist") && (
+              <div className={tabClass("checklist")}>
+                <ChecklistTab isActive={activeTab === "checklist"} />
+              </div>
+            )}
+            {shouldMount("donations") && (
+              <div className={tabClass("donations")}>
+                <DonationsTab isActive={activeTab === "donations"} />
+              </div>
+            )}
+            {shouldMount("roadmap") && (
+              <div className={tabClass("roadmap")}>
+                <CompanyRoadmap role={role} isActive={activeTab === "roadmap"} />
+              </div>
+            )}
+            {shouldMount("expenses") && (
+              <div className={tabClass("expenses")}>
+                <GlobalExpenses role={role} isActive={activeTab === "expenses"} />
+              </div>
+            )}
+            {shouldMount("admin") && (
+              <div className={tabClass("admin")}>
+                <AdminPanel isActive={activeTab === "admin"} />
+              </div>
+            )}
           </div>
         </div>
       </main>

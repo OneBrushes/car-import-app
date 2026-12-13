@@ -282,20 +282,20 @@ export function diffComparables(existing: { id: number | string; fuente: string;
 
 /** No cuentan como cambio (se ponen solas en cada recálculo) */
 const IGNORE_ON_COMPARE = new Set(["fecha_recalculo", "updated_at"])
-/** Si ninguno de estos cambia, el recálculo no ha cambiado nada que importe: no se escribe el coche ni el historial */
-const MEANINGFUL = ["precio_venta_estimado_espana", "precio_venta_propuesto", "revisar_precio", "confianza_precio", "n_comparables", "facilidad_venta"]
 
 /**
  * Qué escribir del coche tras un recálculo:
- *  · Si no cambia el precio de venta (ni la propuesta, la confianza, el nº de comparables o la facilidad): nada, ni historial.
- *  · Si cambia algo de eso: solo las columnas que cambian (más la fecha del recálculo). Historial solo si cambia el precio o la propuesta.
+ *  · Si no cambia ninguna columna: nada, ni historial.
+ *  · Si cambia alguna (precio, equipamiento, avisos, resumen, percentiles…): solo esas (más la fecha del recálculo), para que
+ *    el coche no se quede desfasado respecto a sus comparables. Historial solo si cambia el precio o la propuesta.
  */
 export function recalcWrites(car: Record<string, unknown>, carPatch: Record<string, unknown>): { patch: Record<string, unknown> | null; historial: boolean } {
   const differs = (k: string) => k in carPatch && stableJson(carPatch[k]) !== stableJson(car[k] ?? null)
+  const changed = Object.keys(carPatch).filter(k => !IGNORE_ON_COMPARE.has(k) && differs(k))
   // Primer recálculo: siempre se escribe
-  if (car.fecha_recalculo && !MEANINGFUL.some(differs)) return { patch: null, historial: false }
+  if (car.fecha_recalculo && !changed.length) return { patch: null, historial: false }
   const patch: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(carPatch)) if (IGNORE_ON_COMPARE.has(k) || differs(k)) patch[k] = v
+  for (const [k, v] of Object.entries(carPatch)) if (IGNORE_ON_COMPARE.has(k) || changed.includes(k) || !car.fecha_recalculo) patch[k] = v
   const historial = !car.fecha_recalculo || differs("precio_venta_estimado_espana") || differs("precio_venta_propuesto")
   return { patch, historial }
 }

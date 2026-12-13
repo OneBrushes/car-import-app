@@ -42,7 +42,8 @@ import { cn } from "@/lib/utils"
 interface AddCarModalProps {
   isOpen: boolean
   onClose: () => void
-  onSubmit: (data: any) => void
+  /** Devuelve true si se guardó; con false (o error) el formulario se queda como está */
+  onSubmit: (data: any) => Promise<boolean> | boolean | void
   initialData?: any
 }
 
@@ -146,6 +147,8 @@ export function AddCarModal({ isOpen, onClose, onSubmit, initialData }: AddCarMo
   const [step, setStep] = useState(0)
   const [convertedPrice, setConvertedPrice] = useState<number | null>(null)
   const [isConverting, setIsConverting] = useState(false)
+  // Guardando: bloquea el botón para no crear duplicados con doble clic
+  const [saving, setSaving] = useState(false)
   const [formData, setFormData] = useState({
     // Información Básica
     brand: "",
@@ -590,24 +593,37 @@ export function AddCarModal({ isOpen, onClose, onSubmit, initialData }: AddCarMo
     return Number.parseFloat(formData.price || "0") + calculateTotalExpenses()
   }
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    if (saving) return
 
     // Usar el precio convertido si no está en EUR, sino el precio original
     const priceInEUR = formData.currency !== '€' && convertedPrice
       ? convertedPrice
       : Number.parseFloat(formData.price)
 
-    onSubmit({
-      ...formData,
-      price: priceInEUR, // Siempre guardar en EUR
-      mileage: Number.parseInt(formData.mileage),
-      cv: Number.parseInt(formData.cv),
-      totalExpenses: calculateTotalExpenses(),
-      finalPrice: priceInEUR + calculateTotalExpenses(),
-    })
+    setSaving(true)
+    let ok = false
+    try {
+      const result = await onSubmit({
+        ...formData,
+        price: priceInEUR, // Siempre guardar en EUR
+        mileage: Number.parseInt(formData.mileage),
+        cv: Number.parseInt(formData.cv),
+        totalExpenses: calculateTotalExpenses(),
+        finalPrice: priceInEUR + calculateTotalExpenses(),
+      })
+      ok = result !== false
+    } catch (error) {
+      console.error("Error guardando el coche:", error)
+      ok = false
+    } finally {
+      setSaving(false)
+    }
 
-    // Clear draft from localStorage after successful submit
+    // Si falla, el formulario y el borrador se quedan para no perder nada
+    if (!ok) return
+
     localStorage.removeItem('car-draft-autosave')
 
     // Only reset if not editing (or maybe just close)
@@ -1375,12 +1391,17 @@ export function AddCarModal({ isOpen, onClose, onSubmit, initialData }: AddCarMo
               <Button
                 type="button"
                 onClick={() => document.getElementById('car-form')?.dispatchEvent(new Event('submit', { cancelable: true, bubbles: true }))}
-                disabled={isSharedCar}
+                disabled={isSharedCar || saving}
               >
                 {isSharedCar ? (
                   <>
                     <Eye className="h-4 w-4" />
                     Solo lectura
+                  </>
+                ) : saving ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Guardando…
                   </>
                 ) : (
                   initialData ? "Guardar cambios" : "Guardar coche"

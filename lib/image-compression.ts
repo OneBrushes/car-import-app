@@ -50,3 +50,46 @@ export async function compressProfileImage(file: File): Promise<File> {
 export async function compressCarImage(file: File): Promise<File> {
     return compressImage(file, 0.1, 1200) // 100KB, 1200px
 }
+
+// ¿El navegador sabe codificar WebP en un canvas? (Safari antiguo no: devuelve PNG y pesaría más que el original)
+let webpSupport: boolean | null = null
+function canEncodeWebp(): boolean {
+    if (webpSupport === null) {
+        try {
+            const canvas = document.createElement('canvas')
+            canvas.width = canvas.height = 1
+            webpSupport = canvas.toDataURL('image/webp').startsWith('data:image/webp')
+        } catch {
+            webpSupport = false
+        }
+    }
+    return webpSupport
+}
+
+/** Por debajo de esto la foto se sube tal cual (recomprimir no ahorra casi nada) */
+export const UPLOAD_SKIP_BYTES = 300 * 1024
+
+/**
+ * Foto para subir a Storage: lado mayor ~1600 px, WebP calidad 0.8 (JPEG si no hay WebP).
+ * Las fotos del móvil (3–5 MB) quedan en unos 200–400 KB. Si ya es pequeña, o algo falla, se sube el original.
+ */
+export async function compressForUpload(file: File, maxWidthOrHeight = 1600, quality = 0.8): Promise<File> {
+    if (file.size < UPLOAD_SKIP_BYTES || file.type === 'image/gif' || file.type === 'image/svg+xml') return file
+    const webp = canEncodeWebp()
+    const fileType = webp ? 'image/webp' : 'image/jpeg'
+    try {
+        const out = await imageCompression(file, {
+            maxSizeMB: 2, // tope alto: manda la calidad, no el peso
+            maxWidthOrHeight,
+            useWebWorker: true,
+            fileType,
+            initialQuality: quality,
+        })
+        if (out.size >= file.size) return file
+        const name = file.name.replace(/\.[^/.]+$/, '') + (webp ? '.webp' : '.jpg')
+        return new File([out], name, { type: fileType, lastModified: Date.now() })
+    } catch (error) {
+        console.error('Error compressing image:', error)
+        return file
+    }
+}

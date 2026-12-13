@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { Plus, X, Loader2, LayoutList, LayoutGrid, AlignJustify, Scale } from "lucide-react"
 import { Button } from "@/components/ui/button"
 import { Label } from "@/components/ui/label"
@@ -46,8 +46,12 @@ interface Comparison {
   spainCar?: SpainCar
 }
 
-export function ComparativeAnalysis() {
+// Al volver a la pestaña no se recarga si los datos tienen menos de 60 s
+const STALE_MS = 60_000
+
+export function ComparativeAnalysis({ isActive = true }: { isActive?: boolean }) {
   const { user, isGodMode } = useAuth()
+  const lastFetchRef = useRef<{ key: string; at: number } | null>(null)
   const [comparisons, setComparisons] = useState<Comparison[]>([])
   const [importedCars, setImportedCars] = useState<ImportedCar[]>([])
   const [spainCars, setSpainCars] = useState<SpainCar[]>([])
@@ -60,37 +64,49 @@ export function ComparativeAnalysis() {
   })
 
   // Cargar datos
+  // Solo con la pestaña visible; al volver, si los datos tienen más de 60 s o cambió el modo dios
   useEffect(() => {
-    if (user) {
-      fetchData()
-    }
-  }, [user])
+    if (!user?.id || !isActive) return
+    const key = `${user.id}|${isGodMode}`
+    const last = lastFetchRef.current
+    if (last && last.key === key && Date.now() - last.at < STALE_MS) return
+    fetchData({ background: !!last && last.key === key })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, isGodMode, isActive])
 
-  const fetchData = async () => {
+  const fetchData = async ({ background = false }: { background?: boolean } = {}) => {
+    const userId = user?.id
+    if (!userId) return
+    lastFetchRef.current = { key: `${userId}|${isGodMode}`, at: Date.now() }
     try {
-      setLoading(true)
+      // Las recargas con datos en pantalla no muestran spinner
+      if (!background) setLoading(true)
 
-      // 1. Cargar Comparativas (con JOINs)
-      const { data: compsData, error: compsError } = await supabase
+      // 1. Comparativas con solo las columnas que usan las tarjetas (no el coche entero)
+      let compsQuery = supabase
         .from('comparisons')
         .select(`
-          *,
-          imported_cars (*),
-          spain_cars (*)
+          id, user_id, imported_car_id, spain_car_id, steering_adjustment,
+          imported_cars (id, brand, model, year, price, total_cost, steering, cv, mileage, url),
+          spain_cars (id, brand, model, year, price, cv, mileage, url)
         `)
         .order('created_at', { ascending: false })
+      // Fuera del modo dios, solo las mías (filtrado en la consulta)
+      if (!isGodMode) compsQuery = compsQuery.eq('user_id', userId)
+
+      // 2. Listas para el select (solo ID y nombre), todo a la vez
+      const [{ data: compsData, error: compsError }, { data: impData }, { data: espData }] = await Promise.all([
+        compsQuery,
+        supabase.from('imported_cars').select('id, brand, model, year'),
+        supabase.from('spain_cars').select('id, brand, model, year'),
+      ])
 
       if (compsError) throw compsError
-
-      // 2. Cargar listas para el select (solo ID y nombre)
-      const { data: impData } = await supabase.from('imported_cars').select('id, brand, model, year')
-      const { data: espData } = await supabase.from('spain_cars').select('id, brand, model, year')
 
       setImportedCars(impData as any || [])
       setSpainCars(espData as any || [])
 
-      // Formatear comparativas y apalancar el Modo Dios
-      const myCompsData = isGodMode ? compsData : (compsData || []).filter((c: any) => c.user_id === user?.id)
+      const myCompsData: any[] = compsData || []
 
       const formattedComps: Comparison[] = myCompsData.map((c: any) => ({
         id: c.id,
@@ -106,7 +122,8 @@ export function ComparativeAnalysis() {
           totalExpenses: Number(c.imported_cars.total_cost) - Number(c.imported_cars.price),
           steering: c.imported_cars.steering,
           cv: Number(c.imported_cars.cv),
-          mileage: Number(c.imported_cars.mileage)
+          mileage: Number(c.imported_cars.mileage),
+          url: c.imported_cars.url || undefined
         } : undefined,
         spainCar: c.spain_cars ? {
           id: c.spain_cars.id,
@@ -125,6 +142,7 @@ export function ComparativeAnalysis() {
     } catch (error) {
       console.error("Error fetching comparisons:", error)
       toast.error("Error al cargar comparativas")
+      lastFetchRef.current = null
     } finally {
       setLoading(false)
     }
@@ -148,7 +166,7 @@ export function ComparativeAnalysis() {
       toast.success("Comparativa creada")
       setNewComparison({ importedCarId: "", spainCarId: "" })
       setShowForm(false)
-      fetchData() // Recargar todo
+      fetchData({ background: true }) // Recargar todo
     } catch (error) {
       toast.error("Error al crear comparativa")
     }

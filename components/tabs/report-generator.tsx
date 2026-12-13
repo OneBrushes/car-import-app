@@ -239,8 +239,59 @@ function CarTags({ recommended, cheapest, size = 9 }: { recommended?: boolean; c
     )
 }
 
-export function ReportGenerator() {
-    const [cars, setCars] = useState<ReportCar[]>([])
+/** Opción del selector de coches: solo lo que se ve en la lista */
+interface CarOption {
+    id: string
+    brand: string
+    model: string
+    year: number | null
+}
+
+/** Fila completa de imported_cars → coche del informe */
+function toReportCar(car: any): ReportCar {
+    const expenses = Array.isArray(car.expenses)
+        ? car.expenses.map((e: any) => ({ label: e.type || e.description || e.concept || 'Gasto', amount: Number(e.amount) || 0 }))
+        : []
+    return {
+        id: car.id,
+        brand: car.brand || '',
+        model: car.model || '',
+        year: num(car.year),
+        month: num(car.month),
+        price: Number(car.price) || 0,
+        totalCost: Number(car.total_cost) || 0,
+        expenses,
+        mileage: num(car.mileage),
+        cv: num(car.cv),
+        fuelType: car.fuel_type || '',
+        transmission: car.transmission || '',
+        color: car.color || '',
+        location: car.location || '',
+        origin: car.origin || '',
+        motorType: car.motor_type || '',
+        displacement: car.displacement ? String(car.displacement) : '',
+        doors: car.doors ? String(car.doors) : '',
+        traction: car.traction || '',
+        co2: num(car.co2),
+        images: car.images?.length ? car.images : (car.image_url ? [car.image_url] : []),
+        equipment: Array.isArray(car.equipment) ? car.equipment : [],
+        notes: car.notes || '',
+    }
+}
+
+// Columnas que usa el informe de cada coche (se piden al añadirlo, no para toda la lista)
+const REPORT_CAR_COLUMNS = 'id, brand, model, year, month, price, total_cost, expenses, mileage, cv, fuel_type, transmission, color, location, origin, motor_type, displacement, doors, traction, co2, images, image_url, equipment, notes'
+// Al volver a la pestaña no se recarga la lista si tiene menos de 60 s
+const STALE_MS = 60_000
+
+export function ReportGenerator({ isActive = true }: { isActive?: boolean }) {
+    // Lista ligera para el selector y coches completos solo de los elegidos
+    const [cars, setCars] = useState<CarOption[]>([])
+    const [fullCars, setFullCars] = useState<Record<string, ReportCar>>({})
+    const lastFetchRef = useRef(0)
+    // URLs blob creadas (para liberarlas) y coches cuyas fotos se están descargando
+    const blobUrlsRef = useRef<Record<string, string[]>>({})
+    const blobsLoadingRef = useRef<Set<string>>(new Set())
     const [spainCars, setSpainCars] = useState<SpainCar[]>([])
     const [configs, setConfigs] = useState<CarConfig[]>([])
     const [showPreview, setShowPreview] = useState(false)
@@ -267,54 +318,34 @@ export function ReportGenerator() {
     // Gastos fijos guardados (los mismos que la Calculadora y el MCP)
     useEffect(() => { loadImportCostSettings().then(setCostSettings) }, [])
 
-    // Cargar coches
+    // Cargar la lista de coches (ligera) con la pestaña visible; al volver, solo si tiene más de 60 s
     useEffect(() => {
+        if (!isActive) return
+        if (lastFetchRef.current && Date.now() - lastFetchRef.current < STALE_MS) return
+        lastFetchRef.current = Date.now()
         const fetchReportData = async () => {
             try {
-                const { data: importedData, error: importedError } = await supabase
-                    .from('imported_cars')
-                    .select('*')
-                    .order('created_at', { ascending: false })
-                if (importedError) throw importedError
+                const [importedRes, spainRes] = await Promise.all([
+                    supabase
+                        .from('imported_cars')
+                        .select('id, brand, model, year')
+                        .order('created_at', { ascending: false }),
+                    supabase
+                        .from('spain_cars')
+                        .select('id, brand, model, year, price, mileage, cv, equipment_level')
+                        .order('created_at', { ascending: false }),
+                ])
+                if (importedRes.error) throw importedRes.error
+                if (spainRes.error) throw spainRes.error
 
-                setCars((importedData || []).map((car: any): ReportCar => {
-                    const expenses = Array.isArray(car.expenses)
-                        ? car.expenses.map((e: any) => ({ label: e.type || e.description || e.concept || 'Gasto', amount: Number(e.amount) || 0 }))
-                        : []
-                    return {
-                        id: car.id,
-                        brand: car.brand || '',
-                        model: car.model || '',
-                        year: num(car.year),
-                        month: num(car.month),
-                        price: Number(car.price) || 0,
-                        totalCost: Number(car.total_cost) || 0,
-                        expenses,
-                        mileage: num(car.mileage),
-                        cv: num(car.cv),
-                        fuelType: car.fuel_type || '',
-                        transmission: car.transmission || '',
-                        color: car.color || '',
-                        location: car.location || '',
-                        origin: car.origin || '',
-                        motorType: car.motor_type || '',
-                        displacement: car.displacement ? String(car.displacement) : '',
-                        doors: car.doors ? String(car.doors) : '',
-                        traction: car.traction || '',
-                        co2: num(car.co2),
-                        images: car.images?.length ? car.images : (car.image_url ? [car.image_url] : []),
-                        equipment: Array.isArray(car.equipment) ? car.equipment : [],
-                        notes: car.notes || '',
-                    }
-                }))
+                setCars((importedRes.data || []).map((car: any): CarOption => ({
+                    id: car.id,
+                    brand: car.brand || '',
+                    model: car.model || '',
+                    year: num(car.year),
+                })))
 
-                const { data: spainData, error: spainError } = await supabase
-                    .from('spain_cars')
-                    .select('*')
-                    .order('created_at', { ascending: false })
-                if (spainError) throw spainError
-
-                setSpainCars((spainData || []).map((car: any) => ({
+                setSpainCars((spainRes.data || []).map((car: any) => ({
                     id: car.id,
                     brand: car.brand,
                     model: car.model,
@@ -327,13 +358,40 @@ export function ReportGenerator() {
             } catch (error) {
                 console.error("Error loading report data:", error)
                 toast.error("Error al cargar datos para informes")
+                lastFetchRef.current = 0
             }
         }
         fetchReportData()
-    }, [])
+    }, [isActive])
 
     const selectedIds = configs.map(c => c.carId)
     const selectedKey = selectedIds.join(',')
+
+    // Coche completo (equipamiento, notas, fotos…) solo de los que se añaden al informe
+    useEffect(() => {
+        const missing = selectedIds.filter(id => !fullCars[id])
+        if (missing.length === 0) return
+        let cancelled = false
+        supabase
+            .from('imported_cars')
+            .select(REPORT_CAR_COLUMNS)
+            .in('id', missing)
+            .then(({ data, error }) => {
+                if (cancelled) return
+                if (error) {
+                    console.error("Error loading report car:", error)
+                    toast.error("No se pudo cargar el coche del informe")
+                    return
+                }
+                setFullCars(prev => {
+                    const next = { ...prev }
+                    for (const row of data || []) next[(row as any).id] = toReportCar(row)
+                    return next
+                })
+            })
+        return () => { cancelled = true }
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [selectedKey])
 
     // Checklists e imágenes (como blob para que se impriman sin problemas de CORS)
     useEffect(() => {
@@ -348,25 +406,64 @@ export function ReportGenerator() {
                 setChecklists(map)
             })
 
-        const missing = selectedIds.filter(id => !imageBlobs[id])
+        const missing = selectedIds.filter(id => !blobUrlsRef.current[id] && !blobsLoadingRef.current.has(id))
         missing.forEach(async (id) => {
-            const car = cars.find(c => c.id === id)
+            const car = fullCars[id]
             if (!car || car.images.length === 0) return
+            blobsLoadingRef.current.add(id)
+            const created: string[] = []
             const blobs = await Promise.all(car.images.slice(0, 7).map(async (url) => {
                 try {
                     const response = await fetch(url)
-                    return URL.createObjectURL(await response.blob())
+                    const blobUrl = URL.createObjectURL(await response.blob())
+                    created.push(blobUrl)
+                    return blobUrl
                 } catch {
                     return url
                 }
             }))
+            blobsLoadingRef.current.delete(id)
+            // Si mientras tanto se quitó el coche (o se desmontó), se liberan en seguida
+            if (!configsRef.current.some(c => c.carId === id)) {
+                created.forEach(u => URL.revokeObjectURL(u))
+                return
+            }
+            blobUrlsRef.current[id] = created
             setImageBlobs(prev => ({ ...prev, [id]: blobs }))
         })
-    }, [selectedKey, cars])
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [selectedKey, fullCars])
+
+    // Coches elegidos ahora mismo (para saber si unas fotos descargadas siguen haciendo falta)
+    const configsRef = useRef(configs)
+    configsRef.current = configs
+
+    // Al quitar un coche se liberan sus fotos en memoria
+    useEffect(() => {
+        const removed = Object.keys(blobUrlsRef.current).filter(id => !selectedIds.includes(id))
+        if (removed.length === 0) return
+        for (const id of removed) {
+            blobUrlsRef.current[id].forEach(u => URL.revokeObjectURL(u))
+            delete blobUrlsRef.current[id]
+        }
+        setImageBlobs(prev => {
+            const next = { ...prev }
+            for (const id of removed) delete next[id]
+            return next
+        })
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [selectedKey])
+
+    // Al desmontar, se liberan todas
+    useEffect(() => () => {
+        configsRef.current = []
+        Object.values(blobUrlsRef.current).forEach(urls => urls.forEach(u => URL.revokeObjectURL(u)))
+        blobUrlsRef.current = {}
+    }, [])
 
     const reportCars = useMemo(() => configs
         .map(config => {
-            const car = cars.find(c => c.id === config.carId)
+            const car = fullCars[config.carId]
             if (!car) return null
             const spain = spainCars.find(s => s.id === config.spainCarId) || null
             const price = priceFor(car, config.discount || 0, costSettings)
@@ -375,7 +472,7 @@ export function ReportGenerator() {
         })
         .filter(Boolean) as {
             car: ReportCar; config: CarConfig; spain: SpainCar | null; price: PriceBreakdown; images: string[]; checklist: any
-        }[], [configs, cars, spainCars, imageBlobs, checklists, costSettings])
+        }[], [configs, fullCars, spainCars, imageBlobs, checklists, costSettings])
 
     const cheapestId = reportCars.length > 1
         ? reportCars.reduce((best, item) => (item.price.final < best.price.final ? item : best)).car.id

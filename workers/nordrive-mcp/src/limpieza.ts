@@ -108,9 +108,11 @@ export async function cleanDiscardedPhotos(client: SupabaseClient, env: Env, now
     const all = car.fotos ?? []
     const main = car.foto_url ?? all[0] ?? null
     const keep = main ? [main] : []
+    // Primero la fila y luego los archivos: si la fila no se guarda, no se borra nada (no quedan enlaces rotos)
+    const upd = await client.from(CARS_TABLE).update({ fotos: keep, foto_url: main, fotos_limpiadas_en: now.toISOString() }).eq("id", car.id)
+    if (upd.error) { console.error("cleanDiscardedPhotos:", car.id, upd.error.message); continue }
     await pruneFolder(client, env.SUPABASE_URL, car.id, keep)
     fotos += Math.max(0, all.length - keep.length)
-    await client.from(CARS_TABLE).update({ fotos: keep, foto_url: main, fotos_limpiadas_en: now.toISOString() }).eq("id", car.id)
   }
   return { limpiados: cars.length, fotos }
 }
@@ -162,7 +164,7 @@ export async function cleanupBatch(client: SupabaseClient, env: Env, estado: Cle
       const r = await pruneFolder(client, env.SUPABASE_URL, car.id, main ? [main] : [])
       fotos_antes += r.antes
       fotos_despues += r.despues
-      for (const f of r.quedan) para_comprimir.push({ id: car.id, path: f.name, url: prefix + f.name, size: f.size })
+      for (const f of r.quedan.filter(f => !f.name.endsWith("-mini.webp"))) para_comprimir.push({ id: car.id, path: f.name, url: prefix + f.name, size: f.size })
       mains.set(car.id, main)
     } else {
       const r = await pruneFolder(client, env.SUPABASE_URL, car.id, [])

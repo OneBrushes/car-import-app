@@ -1,5 +1,8 @@
 // Generado con `npm run build:workers` desde workers/src/car-scrape.ts. No editar a mano.
 
+// lib/image-size.ts
+var CARD_PHOTO_ASPECT = 16 / 10;
+
 // lib/listing-parser.ts
 function parseListing(html, url) {
   const car = { url, images: [] };
@@ -173,6 +176,45 @@ var json = (body, status = 200) => new Response(JSON.stringify(body), {
   status,
   headers: { "Content-Type": "application/json", "Cache-Control": "no-store" }
 });
+function listingPlatform(listing) {
+  if (listing.protocol !== "https:" && listing.protocol !== "http:") return void 0;
+  if (listing.username || listing.password || listing.port) return void 0;
+  const host = listing.hostname.toLowerCase().replace(/\.$/, "");
+  return ALLOWED_HOSTS.find((h) => h.endsWith(".") ? countryDomain(host, h) : host === h || host.endsWith("." + h));
+}
+function countryDomain(host, base) {
+  const i = host === base.slice(0, -1) ? -1 : host.startsWith(base) ? 0 : host.indexOf("." + base) + 1;
+  if (i < 0) return false;
+  return /^[a-z]{2,3}(\.[a-z]{2})?$/.test(host.slice(i + base.length));
+}
+var MAX_REDIRECTS = 5;
+async function fetchListingHtml(listing) {
+  try {
+    let url = listing;
+    let res = null;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      res = await fetch(url.toString(), {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+          "Accept-Language": "es-ES,es;q=0.9,en;q=0.8,de;q=0.7,fr;q=0.6",
+          Accept: "text/html,application/xhtml+xml"
+        },
+        redirect: "manual"
+      });
+      const location = res.status >= 300 && res.status < 400 ? res.headers.get("Location") : null;
+      if (!location) break;
+      const next = new URL(location, url);
+      if (!listingPlatform(next)) return { error: "El anuncio redirige fuera del portal", status: 400 };
+      url = next;
+      res = null;
+    }
+    if (!res) return { error: "Demasiadas redirecciones", status: 502 };
+    if (!res.ok) return { error: `El portal respondi\xF3 ${res.status}. Puede estar bloqueando lecturas autom\xE1ticas.`, status: 502 };
+    return { html: (await res.text()).slice(0, 3e6) };
+  } catch {
+    return { error: "No se pudo descargar el anuncio", status: 502 };
+  }
+}
 async function handleScrape(request, env) {
   const target = new URL(request.url).searchParams.get("url");
   if (!target) return json({ error: "Falta el par\xE1metro url" }, 400);
@@ -185,8 +227,7 @@ async function handleScrape(request, env) {
   if (listing.protocol !== "https:" && listing.protocol !== "http:") {
     return json({ error: "Solo se admiten enlaces http(s)" }, 400);
   }
-  const host = listing.hostname.toLowerCase();
-  const platform = ALLOWED_HOSTS.find((h) => host === h || host.endsWith("." + h) || host.includes(h));
+  const platform = listingPlatform(listing);
   if (!platform) {
     return json({ error: "Portal no soportado todav\xEDa", supported: ALLOWED_HOSTS }, 400);
   }
@@ -198,22 +239,9 @@ async function handleScrape(request, env) {
     headers: { apikey: env.SUPABASE_ANON_KEY, Authorization: authHeader }
   });
   if (!userRes.ok) return json({ error: "Sesi\xF3n no v\xE1lida" }, 401);
-  let html;
-  try {
-    const res = await fetch(listing.toString(), {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-        "Accept-Language": "es-ES,es;q=0.9,en;q=0.8,de;q=0.7,fr;q=0.6",
-        Accept: "text/html,application/xhtml+xml"
-      },
-      redirect: "follow"
-    });
-    if (!res.ok) return json({ error: `El portal respondi\xF3 ${res.status}. Puede estar bloqueando lecturas autom\xE1ticas.` }, 502);
-    html = (await res.text()).slice(0, 3e6);
-  } catch {
-    return json({ error: "No se pudo descargar el anuncio" }, 502);
-  }
-  const car = parseListing(html, listing.toString());
+  const page = await fetchListingHtml(listing);
+  if ("error" in page) return json({ error: page.error }, page.status);
+  const car = parseListing(page.html, listing.toString());
   car.platform = platform.replace(/\.$/, "");
   return json(car);
 }

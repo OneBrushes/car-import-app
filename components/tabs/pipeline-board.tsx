@@ -1,6 +1,7 @@
 "use client"
 
 import { useEffect, useMemo, useState } from "react"
+import dynamic from "next/dynamic"
 import { Ban, Car as CarIcon, ClipboardCheck, Eye, EyeOff, Loader2, RotateCcw } from "lucide-react"
 import { toast } from "sonner"
 import { supabase } from "@/lib/supabase"
@@ -15,7 +16,10 @@ import { loadClientCars, type ClientCarInfo } from "@/lib/client-cars"
 import { loadPurchasePhotos, type PurchasePhoto } from "@/lib/purchase-photos"
 import { PurchasePanel } from "@/components/purchase-panel"
 import { RevisionBadge, useRevisionIndicators } from "@/components/revision/revision-indicator"
-import { RevisionModal } from "@/components/revision/revision-app"
+import { miniPhotoUrl } from "@/lib/image-size"
+// La revisión (con jsPDF, ~550 KB) va en su propio trozo: no entra en la carga inicial de la app
+const RevisionModal = dynamic(() => import("@/components/revision/revision-app").then(m => m.RevisionModal), { ssr: false })
+const preloadRevision = () => import("@/components/revision/revision-app").catch(() => { })
 import type { CarRef } from "@/lib/revision-api"
 
 type ImportedStage = "found" | "contacted" | "negotiating"
@@ -63,8 +67,20 @@ interface BoardCard {
   amount: number | null
   amountLabel: string
   image?: string | null
+  /** Miniatura de ~400 px (fotos de nuestro Storage); si falla se usa image */
+  thumb?: string | null
   days?: number
   raw: any
+}
+
+/** Foto de la tarjeta: la miniatura si la hay; si no carga (fotos antiguas sin miniatura), la grande */
+function CardThumb({ src, thumb }: { src: string; thumb?: string | null }) {
+  const [miniFailed, setMiniFailed] = useState(false)
+  const url = thumb && !miniFailed ? thumb : src
+  return (
+    <img src={url} alt="" className="h-full w-full object-cover" loading="lazy" decoding="async"
+      onError={() => { if (thumb && !miniFailed) setMiniFailed(true) }} />
+  )
 }
 
 const eur = (n: number) => n.toLocaleString("es-ES", { maximumFractionDigits: 0 }) + " €"
@@ -89,6 +105,21 @@ export function PipelineBoard({ isActive = true, embedded = false }: { isActive?
   /** Revisión del coche (checklist en el concesionario): coches en «Negociando» y «Reservado» */
   const revisions = useRevisionIndicators(isActive)
   const [revisionCar, setRevisionCar] = useState<(CarRef & { titulo?: string }) | null>(null)
+  // El modal de la revisión se monta la primera vez que se abre (y se queda, para la animación de cierre)
+  const [revisionMounted, setRevisionMounted] = useState(false)
+  useEffect(() => { if (revisionCar) setRevisionMounted(true) }, [revisionCar])
+  // Con la pestaña abierta se baja el trozo de la revisión en un rato libre: abre al momento y queda guardado
+  // por el service worker para poder hacer la revisión (y el PDF) sin cobertura
+  useEffect(() => {
+    if (!isActive) return
+    const w = window as Window & { requestIdleCallback?: (cb: () => void, o?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void }
+    if (w.requestIdleCallback) {
+      const id = w.requestIdleCallback(() => { void preloadRevision() }, { timeout: 8000 })
+      return () => w.cancelIdleCallback?.(id)
+    }
+    const t = setTimeout(() => { void preloadRevision() }, 3000)
+    return () => clearTimeout(t)
+  }, [isActive])
 
   const companyRole = ["importador", "admin", "super_admin"].includes(profile?.role || "")
 
@@ -144,6 +175,7 @@ export function PipelineBoard({ isActive = true, embedded = false }: { isActive?
         amount: total,
         amountLabel: "Coste estimado",
         image: car.images?.[0] || car.image_url,
+        thumb: miniPhotoUrl(car.images?.[0] || car.image_url),
         days: daysSince(car.created_at),
         raw: car,
       })
@@ -167,6 +199,7 @@ export function PipelineBoard({ isActive = true, embedded = false }: { isActive?
           amountLabel: "Beneficio",
           days: daysSince(car.date_purchased),
           image: photos.get(car.id)?.src,
+          thumb: photos.get(car.id)?.thumb,
 
           raw: car,
         })
@@ -190,6 +223,7 @@ export function PipelineBoard({ isActive = true, embedded = false }: { isActive?
           amountLabel: "Honorarios",
           days: daysSince(car.date_purchased),
           image: photos.get(car.id)?.src,
+          thumb: photos.get(car.id)?.thumb,
 
           raw: car,
         })
@@ -209,6 +243,7 @@ export function PipelineBoard({ isActive = true, embedded = false }: { isActive?
         amountLabel: isReserved ? "Falta por pagar" : "Invertido",
         days: daysSince(car.date_purchased),
         image: photos.get(car.id)?.src,
+        thumb: photos.get(car.id)?.thumb,
 
         raw: car,
       })
@@ -407,7 +442,7 @@ export function PipelineBoard({ isActive = true, embedded = false }: { isActive?
                         <div className="flex gap-2.5">
                           <div className="h-10 w-14 shrink-0 overflow-hidden rounded-md bg-muted">
                             {card.image ? (
-                              <img src={card.image} alt="" className="h-full w-full object-cover" loading="lazy" />
+                              <CardThumb src={card.image} thumb={card.thumb} />
                             ) : (
                               <div className="flex h-full w-full items-center justify-center"><CarIcon className="h-4 w-4 text-muted-foreground/60" /></div>
                             )}
@@ -469,7 +504,7 @@ export function PipelineBoard({ isActive = true, embedded = false }: { isActive?
 
       <PurchasePanel carId={panelId} onClose={() => setPanelId(null)} onChanged={() => load(true)} />
 
-      <RevisionModal car={revisionCar} onClose={() => { setRevisionCar(null); revisions.reload() }} />
+      {revisionMounted && <RevisionModal car={revisionCar} onClose={() => { setRevisionCar(null); revisions.reload() }} />}
 
       <MarkAsBoughtModal
         isOpen={!!buyCarId}

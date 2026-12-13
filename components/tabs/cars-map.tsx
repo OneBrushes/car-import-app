@@ -1,11 +1,15 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import dynamic from "next/dynamic"
 import { useAuth } from "@/components/auth-provider"
 import { supabase } from "@/lib/supabase"
 import { Loader2, RefreshCw } from "lucide-react"
 import { Button } from "@/components/ui/button"
+import { toast } from "sonner"
+
+// Al volver a la pestaña no se recarga si los datos tienen menos de 60 s
+const STALE_MS = 60_000
 
 // Dynamically import the map component to avoid SSR issues with Leaflet
 const MapView = dynamic(() => import("@/components/map/map-view"), { 
@@ -18,8 +22,9 @@ const MapView = dynamic(() => import("@/components/map/map-view"), {
   )
 })
 
-export function CarsMap() {
+export function CarsMap({ isActive = true }: { isActive?: boolean }) {
   const { user, isGodMode } = useAuth()
+  const lastFetchRef = useRef<{ key: string; at: number } | null>(null)
   const [cars, setCars] = useState<any[]>([])
   const [loading, setLoading] = useState(true)
 
@@ -27,32 +32,31 @@ export function CarsMap() {
 
   const fetchCars = async () => {
     try {
+      const userId = user?.id
+      if (!userId) return
+      lastFetchRef.current = { key: `${userId}|${isGodMode}`, at: Date.now() }
       setLoading(true)
-      // 1. Fetch imported cars
-      const { data: importedData, error: copyError } = await supabase
+      // Solo las columnas que pinta el mapa; fuera del modo dios, solo los míos o compartidos conmigo
+      let importedQuery = supabase
         .from('imported_cars')
-        .select('*')
+        .select('id, brand, model, year, price, image_url, images, origin, location')
         .order('created_at', { ascending: false })
+      if (!isGodMode) importedQuery = importedQuery.or(`user_id.eq.${userId},shared_with.cs.{${userId}}`)
 
+      // Coches importados y comprados a la vez (los comprados marcan cuáles se compraron)
+      const [{ data: importedData, error: copyError }, { data: inventoryData, error: invError }] = await Promise.all([
+        importedQuery,
+        supabase.from('inventory_cars').select('brand, model, year, status'),
+      ])
       if (copyError) throw copyError
-
-      // 2. Fetch inventory cars to see which ones are 'bought'
-      const { data: inventoryData, error: invError } = await supabase
-        .from('inventory_cars')
-        .select('brand, model, year, status')
-        
       if (invError) throw invError
 
-      // Filter cars: show only user's cars OR cars shared with user
-      const filteredData = isGodMode ? importedData : importedData.filter((car: any) =>
-        car.user_id === user?.id ||
-        (car.shared_with && car.shared_with.includes(user?.id))
-      )
+      const filteredData = importedData ?? []
 
       // Transform for the map view, checking if it exists in inventory
       const mapCars = filteredData.map((car: any) => {
         // Simple heuristic to detect if this car was bought
-        const isBought = inventoryData.some((invCar: any) => 
+        const isBought = (inventoryData ?? []).some((invCar: any) => 
             invCar.brand?.toLowerCase() === car.brand?.toLowerCase() && 
             invCar.model?.toLowerCase() === car.model?.toLowerCase() && 
             invCar.year === car.year
@@ -76,16 +80,21 @@ export function CarsMap() {
       setCars(mapCars)
     } catch (error) {
       console.error("Error fetching map cars:", error)
+      toast.error("No se pudieron cargar los coches del mapa")
+      lastFetchRef.current = null
     } finally {
       setLoading(false)
     }
   }
 
+  // Carga solo con la pestaña visible; al volver, solo si los datos tienen más de 60 s o cambió el modo dios
   useEffect(() => {
-    if (user) {
-      fetchCars()
-    }
-  }, [user])
+    if (!user?.id || !isActive) return
+    const last = lastFetchRef.current
+    if (last && last.key === `${user.id}|${isGodMode}` && Date.now() - last.at < STALE_MS) return
+    fetchCars()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, isGodMode, isActive])
 
   return (
     <div className="space-y-6 animate-in">
@@ -112,7 +121,7 @@ export function CarsMap() {
               </button>
             ))}
           </div>
-          <Button variant="outline" size="icon-sm" onClick={fetchCars} disabled={loading} className="ml-auto shrink-0 sm:ml-0" aria-label="Actualizar" title="Actualizar">
+          <Button variant="outline" size="icon-sm" onClick={() => fetchCars()} disabled={loading} className="ml-auto shrink-0 sm:ml-0" aria-label="Actualizar" title="Actualizar">
             <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin' : ''}`} />
           </Button>
         </div>

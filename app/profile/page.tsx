@@ -15,7 +15,7 @@ import { compressProfileImage } from "@/lib/image-compression"
 import { Badge } from "@/components/ui/badge"
 
 export default function ProfilePage() {
-    const { user, loading } = useAuth()
+    const { user, loading, refreshProfile } = useAuth()
     const router = useRouter()
     const [role, setRole] = useState<string>("usuario")
     const [avatarUrl, setAvatarUrl] = useState<string | null>(null)
@@ -106,6 +106,7 @@ export default function ProfilePage() {
 
             setAvatarUrl(publicUrl)
             toast.success("Foto de perfil actualizada")
+            refreshProfile().catch(() => { })
         } catch (error: any) {
             toast.error("Error al subir la imagen: " + error.message)
         } finally {
@@ -151,6 +152,7 @@ export default function ProfilePage() {
             if (authError) throw authError
 
             toast.success("Nombre actualizado correctamente")
+            refreshProfile().catch(() => { })
         } catch (error: any) {
             toast.error(error.message)
         } finally {

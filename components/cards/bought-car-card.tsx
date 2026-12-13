@@ -28,6 +28,7 @@ interface BoughtCarCardProps {
 
 export function BoughtCarCard({ car, onAddExpense, onRemoveExpense, onMarkAsSold, onDelete, onUpdateCar, onPrintInvoice, onChanged, onOpen }: BoughtCarCardProps) {
   const [isExpanded, setIsExpanded] = useState(false)
+  const [miniFailed, setMiniFailed] = useState(false)
   const [isDocsOpen, setIsDocsOpen] = useState(false)
   const [isPortalOpen, setIsPortalOpen] = useState(false)
   const [localDocs, setLocalDocs] = useState<CarDocument[]>(car.documents || [])
@@ -151,8 +152,10 @@ export function BoughtCarCard({ car, onAddExpense, onRemoveExpense, onMarkAsSold
         {/* Miniatura: primera foto del coche del que viene, con el mismo encuadre que en "Guardados por Claude" */}
         <button type="button" onClick={onOpen} disabled={!onOpen} title="Abrir ficha" className="h-16 w-24 shrink-0 overflow-hidden rounded-md bg-muted enabled:hover:opacity-90">
           {car.photo?.src ? (
-            <img src={car.photo.src} alt={`${car.brand} ${car.model}`} loading="lazy" className="h-full w-full object-cover"
-              style={{ objectPosition: `center ${car.photo.posY}%` }} />
+            <img src={!miniFailed && car.photo.thumb ? car.photo.thumb : car.photo.src} alt={`${car.brand} ${car.model}`} loading="lazy" decoding="async"
+              className="h-full w-full object-cover" style={{ objectPosition: `center ${car.photo.posY}%` }}
+              // Miniatura de ~400 px; si no existe (fotos antiguas) se usa la foto grande
+              onError={() => { if (!miniFailed && car.photo.thumb) setMiniFailed(true) }} />
           ) : (
             <div className="flex h-full w-full items-center justify-center text-[10px] text-muted-foreground">Sin foto</div>
           )}

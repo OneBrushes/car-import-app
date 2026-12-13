@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation"
 import { LayoutDashboard, Loader2, Maximize2, Minus, Plus } from "lucide-react"
 import { useAuth } from "@/components/auth-provider"
 import { supabase } from "@/lib/supabase"
+import { usePageVisibility } from "@/hooks/use-page-visibility"
 import {
     computeLayout, pointAlong, routeBetween, routeIn, routeLength, routeOut, spotsOfZone, streetEntry,
     truckCarPosition, zoneForStage, LABEL_BAND, TRUCK_CAPACITY, type GarageLayout, type Point, type Spot, type ZoneId,
@@ -95,38 +96,71 @@ export default function GaragePage() {
     }, [demo, authLoading, user, router])
 
     // --- Carga de datos y refresco (intervalo + tiempo real) ---
+    const userId = user?.id ?? null
+    const role = profile?.role ?? null
+    /** Última carga (ms) y si hay una en marcha: así el intervalo, el tiempo real y volver a la pestaña no cargan dos veces */
+    const lastLoadRef = useRef(0)
+    const busyRef = useRef(false)
+    const againRef = useRef(false)
     const load = useCallback(async () => {
+        if (busyRef.current) { againRef.current = true; return }
+        busyRef.current = true
+        lastLoadRef.current = Date.now()
         try {
             if (demo) {
                 setData(demoGarageData(1, demoCount))
                 return
             }
-            if (!user) return
-            const next = await loadGarageData({ userId: user.id, role: profile?.role ?? null, godMode: isGodMode })
+            if (!userId) return
+            const next = await loadGarageData({ userId, role, godMode: isGodMode })
             setData(next)
             setError(null)
         } catch (e: any) {
             setError(e.message || "No se pudieron cargar los datos")
+        } finally {
+            busyRef.current = false
+            // Llegó un cambio mientras cargaba: una sola recarga más al terminar
+            if (againRef.current) { againRef.current = false; void loadRef.current() }
         }
-    }, [demo, demoCount, user, profile?.role, isGodMode])
+    }, [demo, demoCount, userId, role, isGodMode])
+    const loadRef = useRef(load)
+    useEffect(() => { loadRef.current = load }, [load])
 
+    // Intervalo: solo con la página a la vista (en segundo plano no gasta consultas)
     useEffect(() => {
         load()
-        const timer = setInterval(load, REFRESH_MS)
+        const timer = setInterval(() => {
+            if (document.visibilityState === "visible" && Date.now() - lastLoadRef.current >= REFRESH_MS - 1000) void loadRef.current()
+        }, REFRESH_MS)
         return () => clearInterval(timer)
     }, [load])
 
+    // Al volver a la pestaña, se refresca si los datos tienen más de REFRESH_MS
+    const onVisibility = useCallback((visible: boolean) => {
+        if (visible && Date.now() - lastLoadRef.current >= REFRESH_MS) void loadRef.current()
+    }, [])
+    usePageVisibility(onVisibility)
+
+    // Tiempo real: varios cambios seguidos (p. ej. un coche y su compra) = una sola recarga a los 1,5 s
     useEffect(() => {
-        if (demo || !user) return
+        if (demo || !userId) return
         let debounce: ReturnType<typeof setTimeout> | null = null
-        const schedule = () => { if (debounce) clearTimeout(debounce); debounce = setTimeout(load, 1500) }
+        const schedule = () => {
+            if (debounce) clearTimeout(debounce)
+            debounce = setTimeout(() => {
+                // Con la pestaña oculta no se recarga: ya se hará al volver
+                if (document.visibilityState === "visible") void loadRef.current()
+                else lastLoadRef.current = 0
+            }, 1500)
+        }
+        // Nombre único: con dos pestañas o un remontaje no se pisan los canales
         const channel = supabase
-            .channel("garage-live")
+            .channel(`garage-live-${userId}-${Math.random().toString(36).slice(2, 8)}`)
             .on("postgres_changes", { event: "*", schema: "public", table: "inventory_cars" }, schedule)
             .on("postgres_changes", { event: "*", schema: "public", table: "imported_cars" }, schedule)
             .subscribe()
-        return () => { if (debounce) clearTimeout(debounce); channel.unsubscribe() }
-    }, [demo, user, load])
+        return () => { if (debounce) clearTimeout(debounce); void supabase.removeChannel(channel) }
+    }, [demo, userId])
 
     useEffect(() => {
         const t = setInterval(() => setClock(new Date()), 30_000)

@@ -1,6 +1,6 @@
 "use client"
 
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { TrendingUp, TrendingDown, DollarSign, ShoppingCart, Zap, Loader2 } from "lucide-react"
 import { RecentSalesSection } from "@/components/dashboard/recent-sales"
 import { HighlightsSection } from "@/components/dashboard/highlights"
@@ -10,6 +10,13 @@ import { loadClientCars } from "@/lib/client-cars"
 import { supabase } from "@/lib/supabase"
 import { purchaseTotals } from "@/lib/purchases"
 import { useAuth } from "@/components/auth-provider"
+import { toast } from "sonner"
+
+// Columnas que usa el dashboard (métricas, destacados, ventas y gráficos)
+const INVENTORY_COLUMNS = "id, user_id, brand, model, year, initial_price, initial_expenses, date_purchased, status, sell_price, date_sold, logistic_status, client_fee, senal, expenses:car_expenses(amount)"
+const IMPORTED_COLUMNS = "id, brand, model, year, price, total_cost, mileage, cv, origin"
+// Al volver a la pestaña no se recarga si los datos tienen menos de 60 s
+const STALE_MS = 60_000
 
 interface BoughtCar {
   id: string
@@ -58,38 +65,56 @@ export function Dashboard({ isActive = true }: DashboardProps) {
     globalExpenses: 0
   })
 
+  // Última carga (usuario + modo dios + hora)
+  const lastFetchRef = useRef<{ key: string; at: number } | null>(null)
+
   useEffect(() => {
-    if (user && isActive) fetchData()
-  }, [user, isActive])
+    if (!user?.id || !isActive) return
+    const key = `${user.id}|${isGodMode}`
+    const last = lastFetchRef.current
+    if (last && last.key === key && Date.now() - last.at < STALE_MS) return
+    lastFetchRef.current = { key, at: Date.now() }
+    // Con datos ya en pantalla se recarga sin spinner
+    fetchData(!!last && last.key === key)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [user?.id, isGodMode, isActive])
 
-  const fetchData = async () => {
+  const fetchData = async (background = false) => {
+    const userId = user?.id
+    if (!userId) return
     try {
-      setLoading(true)
+      if (!background) setLoading(true)
 
-      // 1. Cargar Inventario (con gastos)
-      const { data: inventoryData } = await supabase
-        .from('inventory_cars')
-        .select(`*, expenses:car_expenses(*)`)
+      // Fuera del modo dios se filtra por propietario en la propia consulta
+      let inventoryQuery = supabase.from('inventory_cars').select(INVENTORY_COLUMNS)
+      if (!isGodMode) inventoryQuery = inventoryQuery.eq('user_id', userId)
+      let importedQuery = supabase.from('imported_cars').select(IMPORTED_COLUMNS)
+      if (!isGodMode) importedQuery = importedQuery.or(`user_id.eq.${userId},shared_with.cs.{${userId}}`)
 
-      // 2. Cargar Importados
-      const { data: importedData } = await supabase
-        .from('imported_cars')
-        .select('*')
+      // Todo a la vez (antes eran 4 consultas seguidas)
+      const [inventoryRes, importedRes, globalExpensesRes, clientCars] = await Promise.all([
+        inventoryQuery,
+        importedQuery,
+        supabase.from('global_expenses').select('amount'),
+        // Coches de cliente: no son inversión propia; el beneficio son los honorarios cuando se entregan
+        loadClientCars(),
+      ])
 
-      // 3. Cargar Comparativas
-      const { data: comparisonsData } = await supabase
-        .from('comparisons')
-        .select('*')
+      let inventoryData: any[] | null = inventoryRes.data
+      if (inventoryRes.error) {
+        // Si falta alguna columna de una migración, se vuelve a pedir todo
+        let retry = supabase.from('inventory_cars').select('*, expenses:car_expenses(amount)')
+        if (!isGodMode) retry = retry.eq('user_id', userId)
+        const { data, error } = await retry
+        if (error) throw error
+        inventoryData = data
+      }
+      if (importedRes.error) throw importedRes.error
+      if (globalExpensesRes.error) throw globalExpensesRes.error
 
-      // 4. Cargar Gastos Globales
-      const { data: globalExpensesData } = await supabase
-        .from('global_expenses')
-        .select('amount')
-
-      // Filtrado Local basado en God Mode
-      const myInventory = isGodMode ? inventoryData : (inventoryData || []).filter(item => item.user_id === user?.id)
-      const myImported = isGodMode ? importedData : (importedData || []).filter(item => item.user_id === user?.id || (item.shared_with && item.shared_with.includes(user?.id)))
-      const myComparisons = isGodMode ? comparisonsData : (comparisonsData || []).filter(item => item.user_id === user?.id)
+      const myInventory = inventoryData ?? []
+      const myImported = importedRes.data ?? []
+      const globalExpensesData = globalExpensesRes.data
 
       // Transformar datos para que coincidan con las interfaces
       const formattedInventory: BoughtCar[] = (myInventory || []).map((car: any) => ({
@@ -133,8 +158,6 @@ export function Dashboard({ isActive = true }: DashboardProps) {
       const daysInInventory: number[] = []
       let totalFacturacion = 0
 
-      // Coches de cliente: no son inversión propia; el beneficio son los honorarios cuando se entregan
-      const clientCars = await loadClientCars()
       const rawById = new Map((myInventory || []).map((c: any) => [c.id, c]))
 
       formattedInventory.forEach((car) => {
@@ -193,12 +216,15 @@ export function Dashboard({ isActive = true }: DashboardProps) {
         carsInInventory,
         avgDaysInInventory: avgDays,
         totalFacturacion,
-        comparisons: myComparisons || [],
+        comparisons: [],
         globalExpenses,
       })
 
     } catch (error) {
       console.error("Error loading dashboard data:", error)
+      toast.error("No se pudieron cargar los datos del dashboard")
+      // Se reintenta al volver a la pestaña
+      lastFetchRef.current = null
     } finally {
       setLoading(false)
     }
