@@ -12,6 +12,8 @@ import { ventaApi } from "@/components/spain-comparables"
 import { EquipmentSettings, PhotoSettings } from "@/components/equipment-settings"
 
 const LOTE_KEY = "nordrive.venta.lote"
+/** Pausa entre coches en «Recalcular todos» (uno cada vez): sin picos de escrituras en la base de datos */
+const RECALC_PAUSE_MS = 10_000
 
 interface Progress { total: number; hechos: number; errores: number; esperando: number }
 
@@ -91,9 +93,9 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
     let stop = false
     ;(async () => {
       try {
-        // 2 coches a la vez: con 3 (más el cron) y el análisis de fotos, el servidor cortaba varios de golpe
-        await Promise.all([0, 1].map(async lane => {
-          await new Promise(res => setTimeout(res, lane * 1500))
+        // Un coche cada vez y 10 s de pausa entre coches: sin picos de escrituras en Supabase. Solo mientras la app está abierta
+        // (el servidor ya no procesa la cola por su cuenta)
+        await Promise.all([0].map(async () => {
           // Un error (corte del servidor, red, móvil en segundo plano…) no para la fila: espera y sigue. Antes paraba tras 5
           // seguidos y el resto quedaba al cron (1 por minuto); ahora solo se rinde tras 30 seguidos (~10 min sin respuesta)
           let fallos = 0
@@ -106,7 +108,7 @@ export function SpainPricePanel({ cars }: { cars: ClaudeCar[] }) {
             }
             fallos = 0
             if (!r.procesado && !r.quedan) break
-            if (!r.procesado) await new Promise(res => setTimeout(res, 5000))
+            await new Promise(res => setTimeout(res, r.procesado ? RECALC_PAUSE_MS : 5000))
             loadProgress()
           }
         }))

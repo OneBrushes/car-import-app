@@ -4,6 +4,7 @@
 //  · Sin comparables suficientes: no se toca el precio; quedan las estadísticas y el aviso.
 //  · Si no: precio_venta_estimado_espana = el de los comparables, y se recalculan coste, beneficio y margen con la fórmula de la app.
 import { computeClaudeCar, type ClaudeCarFields } from "../claude-cars"
+import { stableJson } from "../claude-car-fields"
 import type { ImportCostSettings } from "../import-costs"
 import type { EstimateOptions } from "./estimate"
 import { DEFAULT_EQUIPMENT_OPTIONS, type EquipmentOptions } from "./equipment"
@@ -70,8 +71,8 @@ const eur = (n: number | null | undefined) => (n == null ? "—" : `${Math.round
 /** Columnas enteras: algunos anuncios traen decimales raros (p. ej. «1.4» en la potencia) */
 const int = (n: number | null | undefined) => (n == null || !Number.isFinite(n) ? null : Math.round(n))
 
-/** Máximo de comparables guardados por coche (todos los usados + los descartados más parecidos) */
-const MAX_ROWS = 120
+/** Comparables guardados por coche: todos los usados y, como mucho, estos descartados (los más parecidos) */
+export const MAX_DESCARTADOS = 30
 
 export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: ImportCostSettings, origen: RecalcOrigin | "app", now = new Date()): SalePricePlan {
   const res = r.result
@@ -168,7 +169,11 @@ export function planSalePrice(car: RecalcCar, r: PipelineResult, settings: Impor
     }
   })
   const rank = (row: (typeof rows)[number]) => (row.usado ? 0 : row.carroceria === r.target.carroceria ? 1 : 2)
-  const comparables = rows.sort((a, b) => rank(a) - rank(b) || a.precio - b.precio).slice(0, MAX_ROWS)
+  const sorted = rows.sort((a, b) => rank(a) - rank(b) || a.precio - b.precio)
+  // Un anuncio una sola vez (la clave del coche en comparables_espana es fuente + anuncio)
+  const seen = new Set<string>()
+  const unique = sorted.filter(row => { const k = key(row); if (seen.has(k)) return false; seen.add(k); return true })
+  const comparables = [...unique.filter(c => c.usado), ...unique.filter(c => !c.usado).slice(0, MAX_DESCARTADOS)]
 
   return { carPatch, historial, comparables, resumen, aplicado }
 }
@@ -230,4 +235,67 @@ export function normalizeEquipmentOptions(raw: unknown, base: EquipmentOptions =
     factorProbable: num(v.factorProbable, 0, 1, base.factorProbable ?? DEFAULT_EQUIPMENT_OPTIONS.factorProbable),
     minListaProbable: Math.round(num(v.minListaProbable, 0, 50, base.minListaProbable ?? DEFAULT_EQUIPMENT_OPTIONS.minListaProbable)),
   }
+}
+
+// --- Escribir lo justo tras un recálculo (menos disco en Supabase) ---------------------------------------------------------
+
+export { stableJson }
+
+/** Huella corta de un texto (cyrb53): para saber si un comparable ha cambiado sin volver a leerlo entero */
+export function shortHash(text: string): string {
+  let h1 = 0xdeadbeef, h2 = 0x41c6ce57
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charCodeAt(i)
+    h1 = Math.imul(h1 ^ ch, 2654435761)
+    h2 = Math.imul(h2 ^ ch, 1597334677)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36)
+}
+
+export type ComparableRow = Record<string, unknown> & { coche_id: string; fuente: string; anuncio_id: string }
+export const comparableKey = (c: { fuente: string; anuncio_id: string }) => `${c.fuente}:${c.anuncio_id}`
+/** Huella de una fila de comparables (todo menos el coche y la propia huella) */
+export const comparableHash = (row: Record<string, unknown>) => {
+  const { coche_id: _c, id: _i, firma: _f, created_at: _t, ...rest } = row
+  return shortHash(stableJson(rest))
+}
+
+/**
+ * Qué hay que cambiar en comparables_espana: borrar los anuncios que ya no están y escribir solo los nuevos o cambiados
+ * (con su huella). Si salen los mismos comparables que la vez anterior, no se escribe nada.
+ */
+export function diffComparables(existing: { id: number | string; fuente: string; anuncio_id: string; firma: string | null }[], nuevos: ComparableRow[]) {
+  const before = new Map(existing.map(e => [comparableKey(e), e]))
+  const keep = new Set<string>()
+  const upsert: ComparableRow[] = []
+  for (const row of nuevos) {
+    const k = comparableKey(row)
+    keep.add(k)
+    const firma = comparableHash(row)
+    if (before.get(k)?.firma !== firma) upsert.push({ ...row, firma })
+  }
+  const borrar = existing.filter(e => !keep.has(comparableKey(e))).map(e => e.id)
+  return { borrar, upsert }
+}
+
+/** No cuentan como cambio (se ponen solas en cada recálculo) */
+const IGNORE_ON_COMPARE = new Set(["fecha_recalculo", "updated_at"])
+/** Si ninguno de estos cambia, el recálculo no ha cambiado nada que importe: no se escribe el coche ni el historial */
+const MEANINGFUL = ["precio_venta_estimado_espana", "precio_venta_propuesto", "revisar_precio", "confianza_precio", "n_comparables", "facilidad_venta"]
+
+/**
+ * Qué escribir del coche tras un recálculo:
+ *  · Si no cambia el precio de venta (ni la propuesta, la confianza, el nº de comparables o la facilidad): nada, ni historial.
+ *  · Si cambia algo de eso: solo las columnas que cambian (más la fecha del recálculo). Historial solo si cambia el precio o la propuesta.
+ */
+export function recalcWrites(car: Record<string, unknown>, carPatch: Record<string, unknown>): { patch: Record<string, unknown> | null; historial: boolean } {
+  const differs = (k: string) => k in carPatch && stableJson(carPatch[k]) !== stableJson(car[k] ?? null)
+  // Primer recálculo: siempre se escribe
+  if (car.fecha_recalculo && !MEANINGFUL.some(differs)) return { patch: null, historial: false }
+  const patch: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(carPatch)) if (IGNORE_ON_COMPARE.has(k) || differs(k)) patch[k] = v
+  const historial = !car.fecha_recalculo || differs("precio_venta_estimado_espana") || differs("precio_venta_propuesto")
+  return { patch, historial }
 }

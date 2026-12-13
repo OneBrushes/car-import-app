@@ -11,7 +11,7 @@ import { AuthorizationError, CimdFetchError, OAuthProvider, type ConsentDescript
 import { handleMcp, refreshCarPhotos } from "./mcp"
 import { CAR_WORK_SELECT, CARS_TABLE, costSettings, db, logCall, ownerId } from "./db"
 import { notifyAlerts, reviewCars, runDailyBatch, saveReviews, saveSummary, reviewableCars, SUMMARY_TABLE } from "./revision"
-import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewedToday, type CarRow } from "../../../lib/listing-check"
+import { compareReviewPriority, dailyReviewNotice, listingPortal, madridDate, madridHour, mobileAdId, planReview, reviewDue, reviewedToday, type CarRow } from "../../../lib/listing-check"
 import type { Env } from "./env"
 import { webApi } from "./web"
 import { cleanDiscardedPhotos, cleanupBatch, compactOldDiscarded, replacePhoto } from "./limpieza"
@@ -57,14 +57,14 @@ export default {
     },
 
     // Cron de cada minuto. De 06:00 a 06:59 de Madrid (invierno y verano): revisión diaria de anuncios, la siguiente tanda de
-    // coches pendientes de hoy (sin mobile.de). El resto del tiempo, o si ya está todo revisado: cola del precio de venta en España.
+    // coches pendientes de hoy (sin mobile.de). De 03:00 a 03:59, limpieza de descartados. NUNCA recalcula precios de venta:
+    // la cola de «Recalcular todos» solo la procesa la app mientras está abierta (botón), a un coche cada vez.
     async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
         const now = new Date(controller.scheduledTime)
         ctx.waitUntil((async () => {
             if (madridHour(now) === 6 && await dailyReviewTick(env, now)) return
             // 03:00–03:59 de Madrid: fotos de los descartados hace más de 2 días (todas menos la principal)
-            if (madridHour(now) === 3 && await discardCleanupTick(env)) return
-            await saleQueueTick(env, now)
+            if (madridHour(now) === 3) await discardCleanupTick(env)
         })())
     },
 } satisfies ExportedHandler<Env>
@@ -328,16 +328,6 @@ async function ventaApi(request: Request, env: Env, path: string, ctx?: Executio
 }
 
 /** Cron de cada minuto: el siguiente coche de la cola (solo hay coches si los has mandado tú: botón o «Recalcular todos») */
-async function saleQueueTick(env: Env, _now: Date) {
-    const client = db(env)
-    try {
-        const { lote, coche } = await runQueueTick(client, env)
-        if (lote) await logCall(client, { herramienta: "lote_ia", ok: !lote.startsWith("Error"), resumen: lote })
-        if (coche && !coche.esperandoIa) await logCall(client, { herramienta: "recalcular_venta (cola)", ok: coche.ok, resumen: coche.resumen, error: coche.ok ? undefined : coche.resumen })
-    } catch (e) {
-        await logCall(client, { herramienta: "recalcular_venta (cola)", ok: false, error: e instanceof Error ? e.message : String(e) })
-    }
-}
 
 
 /** La sesión de Supabase de la app ("Authorization: Bearer …") tiene que ser la de la cuenta dueña (mcp_config) */
@@ -507,7 +497,8 @@ async function localReviewApi(request: Request, env: Env, path: string): Promise
                 coches: mobile.map(c => ({
                     id: c.id, idMobile: mobileAdId(c.url), url: c.url, precio: c.precio_alemania ?? null,
                     nombre: [c.marca, c.modelo, c.anio ? `(${c.anio})` : null].filter(Boolean).join(" "),
-                    revisado_hoy: reviewedToday(c.anuncio_ultima_comprobacion, now),
+                    // true = hoy no toca (ya revisado hoy, o guardado hace más de 15 días y revisado hace menos de 3)
+                    revisado_hoy: !reviewDue(c, now),
                 })),
             })
         }

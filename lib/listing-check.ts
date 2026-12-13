@@ -179,7 +179,29 @@ export function reviewedToday(lastCheck: string | null | undefined, now = new Da
     return !Number.isNaN(d.getTime()) && madridDate(d) === madridDate(now)
 }
 
-type PriorityCar = { estado?: string | null; beneficio?: number | null; anuncio_ultima_comprobacion?: string | null }
+type PriorityCar = { estado?: string | null; beneficio?: number | null; anuncio_ultima_comprobacion?: string | null; created_at?: string | null }
+
+/** Coches guardados hace menos de esto: se revisan cada día */
+export const DAILY_REVIEW_MAX_AGE_DAYS = 15
+/** Los más antiguos: cada tantos días */
+export const OLD_REVIEW_EVERY_DAYS = 3
+
+/** Días de Madrid entre dos fechas (0 = el mismo día) */
+const madridDaysBetween = (a: Date, b: Date) => Math.round((Date.parse(madridDate(b)) - Date.parse(madridDate(a))) / 86400_000)
+
+/**
+ * ¿Toca revisar hoy el anuncio? Cada día los guardados hace menos de 15 días, los que nunca se comprobaron y los que están en
+ * contacto o negociación; los demás, cada 3 días (menos peticiones a los portales y menos escrituras en la base de datos)
+ */
+export function reviewDue(car: PriorityCar, now = new Date()): boolean {
+    const last = car.anuncio_ultima_comprobacion
+    if (reviewedToday(last, now)) return false
+    if (!last || Number.isNaN(Date.parse(last))) return true
+    if (car.estado === "contactado" || car.estado === "negociacion") return true
+    const created = Date.parse(car.created_at ?? "")
+    if (Number.isNaN(created) || now.getTime() - created < DAILY_REVIEW_MAX_AGE_DAYS * 86400_000) return true
+    return madridDaysBetween(new Date(last), now) >= OLD_REVIEW_EVERY_DAYS
+}
 
 /** Orden de revisión: 'contactado' y 'negociacion' primero, luego más beneficio, luego la comprobación más antigua (nunca comprobado = la más antigua) */
 export function compareReviewPriority(a: PriorityCar, b: PriorityCar): number {
@@ -195,11 +217,11 @@ export function compareReviewPriority(a: PriorityCar, b: PriorityCar): number {
 
 /**
  * Siguiente tanda del Worker: coches en estados revisables, NO de mobile.de (los revisa el script del PC),
- * sin comprobar hoy, por prioridad, como mucho n. Lo ya revisado hoy hace de cursor: cada ejecución coge los siguientes.
+ * a los que les toca hoy (reviewDue), por prioridad, como mucho n. Lo ya revisado hoy hace de cursor: cada ejecución coge los siguientes.
  */
 export function nextWorkerBatch<T extends PriorityCar & { url: string }>(cars: T[], n: number, now = new Date()): T[] {
     return cars
-        .filter(c => (REVIEWED_CAR_STATES as readonly string[]).includes(c.estado ?? "") && listingPortal(c.url) !== "mobile.de" && !reviewedToday(c.anuncio_ultima_comprobacion, now))
+        .filter(c => (REVIEWED_CAR_STATES as readonly string[]).includes(c.estado ?? "") && listingPortal(c.url) !== "mobile.de" && reviewDue(c, now))
         .sort(compareReviewPriority)
         .slice(0, n)
 }

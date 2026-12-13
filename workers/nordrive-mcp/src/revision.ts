@@ -17,7 +17,7 @@ import { notifyOwner } from "./push"
 
 export const REVIEWS_TABLE = "revisiones_anuncios"
 /** Coches por ejecución: 1 petición al portal cada uno (+1 si redirige). Con 15 caben de sobra en las 50 peticiones del plan gratuito, incluso guardando coche a coche si falta el SQL de aplicar_revisiones_anuncios */
-export const RUN_BATCH = 15
+export const RUN_BATCH = 10
 export const SUMMARY_TABLE = "revisiones"
 const MAX_REDIRECTS = 3
 
@@ -39,7 +39,8 @@ const BROWSER_HEADERS: Record<string, string> = {
 
 export const sleep = (ms: number) => new Promise(r => setTimeout(r, ms))
 /** 1,5–2,5 s entre anuncios: 15 coches caben en ~45 s, antes de que salte el cron del minuto siguiente */
-export const politePause = () => sleep(1500 + Math.random() * 1000)
+// 4–5 s entre coches: sin picos de escrituras en la base de datos (10 coches ≈ 1 min de reloj, sin gastar CPU)
+export const politePause = () => sleep(4000 + Math.random() * 1000)
 
 /** Pide la ficha siguiendo las redirecciones a mano (para ver si manda al buscador) */
 export async function fetchListing(url: string): Promise<ListingFetch> {
@@ -155,7 +156,7 @@ export async function saveSummary(client: SupabaseClient, row: SummaryRow, now =
  * Columnas para elegir la tanda (nextWorkerBatch: url, estado, última comprobación y beneficio) y para la lista de mobile.de.
  * Leer la fila entera de los ~480 coches activos en cada tanda eran ~4 MB (×30 tandas cada mañana)
  */
-export const REVIEW_LIST_COLUMNS = "id, url, estado, anuncio_ultima_comprobacion, beneficio, precio_alemania, marca, modelo, anio"
+export const REVIEW_LIST_COLUMNS = "id, url, estado, anuncio_ultima_comprobacion, beneficio, precio_alemania, marca, modelo, anio, created_at"
 
 /** Coches en estados revisables, solo con las columnas para elegir la tanda (el orden y la tanda los decide nextWorkerBatch) */
 export async function reviewableCars(client: SupabaseClient): Promise<CarRow[]> {

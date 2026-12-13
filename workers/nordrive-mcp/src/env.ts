@@ -18,6 +18,8 @@ export interface Env {
     ANTHROPIC_API_KEY?: string
     /** KV donde el proveedor OAuth guarda clientes, permisos y tokens (solo hashes) */
     OAUTH_KV: KVNamespace
+    /** Caché de páginas de los portales (24 h). Opcional: sin ella se usa Postgres (busquedas_cache) */
+    PORTAL_CACHE?: KVNamespace
     /** Lo inyecta OAuthProvider en el defaultHandler */
     OAUTH_PROVIDER: OAuthHelpers
 }

@@ -26,7 +26,7 @@ import {
 } from "../../../lib/claude-cars"
 import { HACIENDA_MIN_SCORE, buscarValorHacienda, needsVersionCheck, type HaciendaMatch } from "../../../lib/hacienda"
 import {
-    MANUAL_REVIEW_BATCH, MANUAL_REVIEW_MAX, nextReviewPrompt, reviewShard, REVIEWED_CAR_STATES, compareReviewPriority, manualReviewText, planManualReviews, listingPortal, madridDate, planReview, reviewedToday, revisionDayText, summarizeRevisionDays,
+    MANUAL_REVIEW_BATCH, MANUAL_REVIEW_MAX, nextReviewPrompt, reviewShard, REVIEWED_CAR_STATES, compareReviewPriority, manualReviewText, planManualReviews, listingPortal, madridDate, planReview, reviewDue, reviewedToday, revisionDayText, summarizeRevisionDays,
     type CarRow, type RevisionRow,
 } from "../../../lib/listing-check"
 import { notifyAlerts, saveReviews, saveSummary } from "./revision"
@@ -48,6 +48,7 @@ import { CAR_WORK_SELECT, CARS_TABLE, CONTACTS_TABLE, costSettings, db, logCall,
 import { publicPrefix, pruneCarFolder, refreshFromListing, samePhoto, storePhotos, type StoredPhotos } from "./photos"
 import type { Env } from "./env"
 import { recalcNow, startRecalcAll } from "./venta"
+import { changedColumns } from "../../../lib/claude-car-fields"
 import { SUMMARY_HEADER, beforeRecalc, filterRecalcChanges, isLikelyDuplicate, keepSalePrice, shortCarLine, summaryLine, type HistoryRow } from "../../../lib/claude-car-summary"
 import { BODY_LABELS, BODY_TYPES } from "../../../lib/spain-prices/classify"
 import { EXTRA_BY_ID, EXTRA_IDS, EXTRAS, mergeEquipment, photoRule, sanitizeEquipment, withPhotos, type ExtraId, type StoredEquipment } from "../../../lib/spain-prices/equipment"
@@ -432,11 +433,18 @@ export function buildServer(env: Env): McpServer {
             const row = { ...incoming, ...computeClaudeCar(merged, settings), ...(manualEq ? { equipamiento_manual: manualEq } : {}), updated_at: new Date().toISOString() }
             // Respuesta corta: solo lo que enseña su línea (y las fotos, para saber si hay que copiarlas); la fila entera solo con «completa»
             const ret = respuesta === "completa" ? "*" : `${SHORT_LINE_SELECT}, fotos, valor_hacienda_origen` as "*"
-            const saved = await saveTolerant(row, r => existing.data
-                ? client.from(CARS_TABLE).update(r).eq("id", existing.data.id).select(ret).single()
-                : client.from(CARS_TABLE).insert({ ...r, user_id: owner, estado: "nuevo" }).select(ret).single())
-            if (saved.error) throw new Error(saved.error.message)
-            let car = saved.data as ClaudeCar
+            // Ya guardado: solo las columnas que cambian (nada si es igual); nuevo: la fila entera
+            const write = changedColumns(row, existing.data as Record<string, unknown> | null)
+            let car: ClaudeCar
+            if (existing.data && !write.changed) {
+                car = (respuesta === "completa" ? (await client.from(CARS_TABLE).select("*").eq("id", existing.data.id).single()).data : existing.data) as ClaudeCar
+            } else {
+                const saved = await saveTolerant(write.patch, r => existing.data
+                    ? client.from(CARS_TABLE).update(r).eq("id", existing.data.id).select(ret).single()
+                    : client.from(CARS_TABLE).insert({ ...r, user_id: owner, estado: "nuevo" }).select(ret).single())
+                if (saved.error) throw new Error(saved.error.message)
+                car = saved.data as ClaudeCar
+            }
 
             // Fotos: las que indique Claude o, si no, todas las del anuncio (coche nuevo, sin fotos o con fotos por copiar)
             let notes: string[] = []
@@ -620,9 +628,17 @@ export function buildServer(env: Env): McpServer {
             }
             // Respuesta corta: solo lo que enseña su línea; la fila entera (con contactos) solo con «completa»
             const completa = respuesta === "completa"
-            const saved = await saveTolerant(row, r => client.from(CARS_TABLE).update(r).eq("id", id).select(completa ? "*" : SHORT_LINE_SELECT).single())
-            if (saved.error) throw new Error(saved.error.message)
-            const [car] = completa ? await attachContacts(client, [saved.data as unknown as ClaudeCar]) : [saved.data as unknown as ClaudeCar]
+            // Solo las columnas cuyo valor cambia (no se reescriben el desglose ni las fotos si son iguales); si no cambia nada, nada
+            const write = changedColumns(row, current.data as Record<string, unknown>)
+            let savedRow: ClaudeCar
+            if (!write.changed) {
+                savedRow = (completa ? (await client.from(CARS_TABLE).select("*").eq("id", id).single()).data : current.data) as ClaudeCar
+            } else {
+                const saved = await saveTolerant(write.patch, r => client.from(CARS_TABLE).update(r).eq("id", id).select(completa ? "*" : SHORT_LINE_SELECT).single())
+                if (saved.error) throw new Error(saved.error.message)
+                savedRow = saved.data as unknown as ClaudeCar
+            }
+            const [car] = completa ? await attachContacts(client, [savedRow]) : [savedRow]
             const changed = [...Object.keys(patch), ...(equipmentChange ? ["equipamiento"] : []), ...PHOTO_KEYS.filter(k => ({ foto_url, fotos, foto_posicion_y })[k] !== undefined)]
             notes = [...priceNotes, ...notes]
             return {
@@ -1258,12 +1274,12 @@ export function buildServer(env: Env): McpServer {
             if ((chat == null) !== (de == null) || (chat && de && chat > de))
                 return { result: errorResult("Pasa chat y de juntos, con chat entre 1 y de (p. ej. chat=2, de=3).") }
             const { data, error } = await client.from(CARS_TABLE)
-                .select("id, marca, modelo, anio, url, estado, beneficio, precio_alemania, anuncio_estado, anuncio_ultima_comprobacion, anuncio_fallos_seguidos")
+                .select("id, marca, modelo, anio, url, estado, beneficio, precio_alemania, anuncio_estado, anuncio_ultima_comprobacion, anuncio_fallos_seguidos, created_at")
                 .in("estado", [...REVIEWED_CAR_STATES]).or("anuncio_estado.eq.no_comprobado,url.ilike.*mobile.de*")
             if (error) throw new Error(error.message)
             const now = new Date()
             const pendientes = (data ?? [])
-                .filter(c => c.anuncio_estado === "no_comprobado" || !reviewedToday(c.anuncio_ultima_comprobacion, now))
+                .filter(c => c.anuncio_estado === "no_comprobado" || reviewDue(c, now))
                 .filter(c => !de || reviewShard(c.id, de) === chat)
                 .sort(compareReviewPriority)
             const cars = pendientes.slice(0, limite ?? MANUAL_REVIEW_BATCH)

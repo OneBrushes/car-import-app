@@ -2,7 +2,7 @@
 //  · Cola (recalculos_cola): el botón de la app y el MCP procesan su coche al momento; «Recalcular todos», los coches nuevos
 //    y el recálculo de cada noche esperan a que el cron (cada minuto) los vaya cogiendo de uno en uno.
 //  · Plan gratuito: 50 peticiones por ejecución → un coche por ejecución (~7 al portal, ~10 a la IA, ~15 a Supabase).
-//  · Portales: ~1 petición por segundo y caché de 24 h por URL (busquedas_cache). IA: caché por anuncio (clasificaciones_cache).
+//  · Portales: ~1 petición por segundo y caché de 24 h por URL (Cloudflare KV, src/portal-cache.ts). IA: caché por anuncio (clasificaciones_cache).
 //  · Noche: la IA va por lotes (Message Batches, mitad de precio). 1.ª pasada: se buscan los anuncios y se apuntan los que
 //    necesitan IA (ia_pendientes); se manda un lote; al terminar (y la 2.ª ronda con Sonnet si Haiku dudó) se recalcula cada
 //    coche otra vez, ya todo desde la caché.
@@ -11,9 +11,9 @@ import type { SupabaseClient } from "@supabase/supabase-js"
 import { classifyParams, costUsd, classifyWithAI, HAIKU, makeAnthropic, parseAnswer, SONNET, type AiUsage } from "../../../lib/spain-prices/ai"
 import type { Classification } from "../../../lib/spain-prices/classify"
 import { DEFAULT_OPTIONS, type EstimateOptions } from "../../../lib/spain-prices/estimate"
-import { runPipeline, type CachedPage, type CarInput } from "../../../lib/spain-prices/pipeline"
+import { runPipeline, type CarInput } from "../../../lib/spain-prices/pipeline"
 import {
-  manualPricePatch, normalizeEquipmentOptions, normalizeSaleOptions, planSalePrice, RECALC_PRIORITY, RECALC_STATES, SALE_SETTINGS_KEY, type RecalcCar, type RecalcOrigin,
+  diffComparables, manualPricePatch, normalizeEquipmentOptions, normalizeSaleOptions, planSalePrice, recalcWrites, RECALC_PRIORITY, RECALC_STATES, SALE_SETTINGS_KEY, type ComparableRow, type RecalcCar, type RecalcOrigin,
 } from "../../../lib/spain-prices/apply"
 import { ageInYears, depreciationPercent, type ImportCostSettings } from "../../../lib/import-costs"
 import {
@@ -26,12 +26,12 @@ import {
 } from "../../../lib/spain-prices/photos-ai"
 type Anthropic = ReturnType<typeof makeAnthropic>
 import { notifyOwner } from "./push"
-import { CAR_WORK_SELECT, CARS_TABLE, costSettings } from "./db"
+import { CARS_TABLE, costSettings } from "./db"
+import { portalCache } from "./portal-cache"
 import type { Env } from "./env"
 
 export const QUEUE_TABLE = "recalculos_cola"
 const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
-const CACHE_HOURS = 24
 /** Consultas a la IA por coche y ejecución (cada una puede gastar 2 de las 50 peticiones si reintenta) */
 const MAX_AI_CALLS = 10
 /** Un recálculo dura menos de 1 min: si lleva más de 3 «procesando», es que Cloudflare cortó la ejecución */
@@ -116,7 +116,7 @@ export async function recalcCar(
   client: SupabaseClient, env: Env, cocheId: string, origen: RecalcOrigin,
   opts: { modoLote?: boolean; settings?: ImportCostSettings; saleOpts?: EstimateOptions; ahorro?: boolean; analizarFotos?: boolean; reanalizarFotos?: boolean } = {},
 ): Promise<ProcessOutcome> {
-  const { data: car, error } = await client.from(CARS_TABLE).select(CAR_WORK_SELECT).eq("id", cocheId).maybeSingle()
+  const { data: car, error } = await client.from(CARS_TABLE).select("*").eq("id", cocheId).maybeSingle()
   if (error) throw new Error(error.message)
   if (!car) return { ok: false, resumen: "Ese coche ya no existe" }
   const [settings, saleOpts, priceRows] = await Promise.all([opts.settings ?? costSettings(client), opts.saleOpts ?? saleOptions(client), extraPriceRows(client)])
@@ -132,15 +132,8 @@ export async function recalcCar(
       return { status: res.status, text: await res.text() }
     } catch { return { status: 0, text: "" } }
   }
-  const newPages: { url: string; status: number; pagina: unknown }[] = []
-  const since = new Date(Date.now() - CACHE_HOURS * 3600_000).toISOString()
-  const pageCache = {
-    get: async (url: string) => {
-      const { data } = await client.from("busquedas_cache").select("status, pagina, created_at").eq("url", url).gte("created_at", since).maybeSingle()
-      return data ? ({ ...(data.pagina as Omit<CachedPage, "status">), status: data.status } as CachedPage) : null
-    },
-    set: (url: string, page: CachedPage) => { newPages.push({ url, status: page.status, pagina: { listings: page.listings, next: page.next, pages: page.pages } }) },
-  }
+  // Páginas de los portales: caché de 24 h en Cloudflare KV (Postgres solo si KV se llena ese día), compartida entre coches
+  const pageCache = portalCache(client, env, m => console.log(`[venta ${car.id.slice(0, 8)}] ${m}`))
 
   // IA: caché por anuncio; en modo lote, lo que falta se apunta para el lote de la noche
   // Modo ahorro (reintento tras un corte): sin IA ni coches.net, solo reglas de texto; no puede pasarse del límite
@@ -235,8 +228,8 @@ export async function recalcCar(
   const unCoche = origen === "boton" || origen === "mcp"
   const cochesNet = !opts.ahorro && origen !== "noche" ? {
     paginas: unCoche ? 2 : 1,
-    blocked: async () => !!(await client.from("busquedas_cache").select("url").eq("url", bloqueoCn).maybeSingle()).data,
-    markBlocked: async () => { await client.from("busquedas_cache").upsert({ url: bloqueoCn, status: 403, pagina: {}, created_at: new Date().toISOString() }) },
+    blocked: () => pageCache.flag(bloqueoCn),
+    markBlocked: () => pageCache.setFlag(bloqueoCn),
   } : undefined
   console.log(`[venta ${car.id.slice(0, 8)}] origen ${origen} · coches.net ${cochesNet ? "sí" : "no"}`)
   const r = await runPipeline(input, { fetchText, classifyAI, prefetchAI: loadCache, pageCache, cochesNet, equipmentDetails, photoAnalysis, log: m => console.log(`[venta ${car.id.slice(0, 8)}] ${m}`) }, saleOpts)
@@ -246,10 +239,7 @@ export async function recalcCar(
   }
 
   // Cachés y gasto (una escritura de cada)
-  if (newPages.length) {
-    const { error: e } = await client.from("busquedas_cache").upsert(newPages.map(p => ({ ...p, created_at: new Date().toISOString() })))
-    if (e) console.error("busquedas_cache:", e.message)
-  }
+  await pageCache.flush()
   if (newCache.length) {
     const { error: e } = await client.from("clasificaciones_cache").upsert(newCache)
     if (e) console.error("clasificaciones_cache:", e.message)
@@ -271,36 +261,66 @@ export async function recalcCar(
   if (equipamientoNuevo) plan.carPatch.equipamiento = equipamientoNuevo
   if (fotosCoche && (fotosCocheNuevas || photo)) plan.carPatch.equipamiento_fotos = fotosCoche
   if (plan0?.aviso) plan.carPatch.avisos_recalculo = [plan.carPatch.avisos_recalculo, plan0.aviso].filter(Boolean).join(" · ")
-  const del = await client.from("comparables_espana").delete().eq("coche_id", car.id)
-  if (del.error) throw new Error(`comparables_espana: ${del.error.message}`)
-  if (plan.comparables.length) {
-    let ins = await client.from("comparables_espana").insert(plan.comparables)
-    // Sin el SQL 2026-12_vendedor_duplicados.sql: se guardan sin el tipo de vendedor
-    if (ins.error && /\b(profesional|vendedor)\b/.test(ins.error.message)) {
-      console.warn("Falta ejecutar 2026-12_vendedor_duplicados.sql: comparables sin el vendedor")
-      ins = await client.from("comparables_espana").insert(plan.comparables.map(({ profesional: _p, vendedor: _v, ...row }) => row))
+  await saveComparables(client, car.id, plan.comparables as ComparableRow[])
+  // Coche e historial: solo si cambia el precio de venta (o la propuesta, la confianza, los comparables o la facilidad), y solo esas columnas
+  const writes = recalcWrites(car as Record<string, unknown>, plan.carPatch)
+  if (writes.patch) {
+    // Columnas de SQL recientes (2026-12_dias_publicado.sql, 2026-12_facilidad_fuente.sql): si aún no existen, se guarda lo demás
+    const OPCIONALES = ["dias_publicado_n", "portales_faltan", "facilidad_venta_fuente", "precios_vendedor"]
+    let patch = { ...writes.patch }
+    let upd = await client.from(CARS_TABLE).update(patch).eq("id", car.id)
+    for (let i = 0; i < OPCIONALES.length && upd.error; i++) {
+      const falta = OPCIONALES.filter(c => c in patch && new RegExp(`(^|[^A-Za-z0-9_])${c}($|[^A-Za-z0-9_])`).test(upd.error!.message))
+      if (!falta.length) break
+      console.warn(`Falta ejecutar el SQL de ${falta.join(", ")}: se guarda sin esas columnas`)
+      patch = Object.fromEntries(Object.entries(patch).filter(([k]) => !falta.includes(k)))
+      upd = await client.from(CARS_TABLE).update(patch).eq("id", car.id)
     }
-    if (ins.error) throw new Error(`comparables_espana: ${ins.error.message}`)
+    if (upd.error) throw new Error(upd.error.message)
   }
-  // Columnas de SQL recientes (2026-12_dias_publicado.sql, 2026-12_facilidad_fuente.sql): si aún no existen, se guarda lo demás
-  const OPCIONALES = ["dias_publicado_n", "portales_faltan", "facilidad_venta_fuente", "precios_vendedor"]
-  let patch = { ...plan.carPatch }
-  let upd = await client.from(CARS_TABLE).update(patch).eq("id", car.id)
-  for (let i = 0; i < OPCIONALES.length && upd.error; i++) {
-    const falta = OPCIONALES.filter(c => c in patch && new RegExp(`(^|[^A-Za-z0-9_])${c}($|[^A-Za-z0-9_])`).test(upd.error!.message))
-    if (!falta.length) break
-    console.warn(`Falta ejecutar el SQL de ${falta.join(", ")}: se guarda sin esas columnas`)
-    patch = Object.fromEntries(Object.entries(patch).filter(([k]) => !falta.includes(k)))
-    upd = await client.from(CARS_TABLE).update(patch).eq("id", car.id)
+  if (writes.historial) {
+    let hist = await client.from("precio_venta_historial").insert(plan.historial)
+    if (hist.error && /\bprecios_vendedor\b/.test(hist.error.message)) {
+      const { precios_vendedor: _pv, ...sin } = plan.historial
+      hist = await client.from("precio_venta_historial").insert(sin)
+    }
+    if (hist.error) console.error("precio_venta_historial:", hist.error.message)
   }
-  if (upd.error) throw new Error(upd.error.message)
-  let hist = await client.from("precio_venta_historial").insert(plan.historial)
-  if (hist.error && /\bprecios_vendedor\b/.test(hist.error.message)) {
-    const { precios_vendedor: _pv, ...sin } = plan.historial
-    hist = await client.from("precio_venta_historial").insert(sin)
+  const resumen = writes.patch ? plan.resumen : `${plan.resumen} · sin cambios (no se ha escrito nada)`
+  return { ok: true, resumen, aplicado: plan.aplicado && !!writes.patch, precio: r.result.precio }
+}
+
+const COMPARABLES_TABLE = "comparables_espana"
+
+/**
+ * Guarda los comparables de un coche escribiendo solo lo que cambia: borra los anuncios que ya no salen y escribe los nuevos o
+ * cambiados (huella por fila). Si salen los mismos que la vez anterior, no se escribe nada. Sin el SQL
+ * 2026-12_disco.sql (columna firma e índice único), como antes: borrar todo y volver a insertar.
+ */
+async function saveComparables(client: SupabaseClient, cocheId: string, rows: ComparableRow[]) {
+  const prev = await client.from(COMPARABLES_TABLE).select("id, fuente, anuncio_id, firma").eq("coche_id", cocheId)
+  if (!prev.error) {
+    const { borrar, upsert } = diffComparables((prev.data ?? []) as { id: number; fuente: string; anuncio_id: string; firma: string | null }[], rows)
+    if (borrar.length) {
+      const del = await client.from(COMPARABLES_TABLE).delete().in("id", borrar)
+      if (del.error) throw new Error(`${COMPARABLES_TABLE}: ${del.error.message}`)
+    }
+    if (!upsert.length) return
+    const up = await client.from(COMPARABLES_TABLE).upsert(upsert, { onConflict: "coche_id,fuente,anuncio_id" })
+    if (!up.error) return
+    if (!/unique|exclusion|constraint|firma|profesional|vendedor/i.test(up.error.message)) throw new Error(`${COMPARABLES_TABLE}: ${up.error.message}`)
+    console.warn(`comparables_espana sin el SQL 2026-12_disco.sql (${up.error.message}): se reescriben todos`)
+  } else if (!/firma/.test(prev.error.message)) throw new Error(`${COMPARABLES_TABLE}: ${prev.error.message}`)
+  // Como antes (falta el SQL): borrar todo e insertar
+  const del = await client.from(COMPARABLES_TABLE).delete().eq("coche_id", cocheId)
+  if (del.error) throw new Error(`${COMPARABLES_TABLE}: ${del.error.message}`)
+  if (!rows.length) return
+  let ins = await client.from(COMPARABLES_TABLE).insert(rows)
+  // Sin el SQL 2026-12_vendedor_duplicados.sql: se guardan sin el tipo de vendedor
+  if (ins.error && /\b(profesional|vendedor)\b/.test(ins.error.message)) {
+    ins = await client.from(COMPARABLES_TABLE).insert(rows.map(({ profesional: _p, vendedor: _v, ...row }) => row))
   }
-  if (hist.error) console.error("precio_venta_historial:", hist.error.message)
-  return { ok: true, resumen: plan.resumen, aplicado: plan.aplicado, precio: r.result.precio }
+  if (ins.error) throw new Error(`${COMPARABLES_TABLE}: ${ins.error.message}`)
 }
 
 /** Mete coches en la cola (los que ya estén esperando no se duplican) */

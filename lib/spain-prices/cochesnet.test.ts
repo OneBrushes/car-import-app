@@ -63,7 +63,7 @@ describe("coches.net", () => {
     const q = { marca: "Mercedes-Benz", modelo: "Clase C", version: "C 220 d Estate", anio: 2019, carroceria: "familiar" as const }
     expect(cochesNetPaths(q)).toEqual(["mercedes-benz/clase_c"])
     expect(cochesNetUrl("mercedes-benz/clase_c", q)).toBe("https://www.coches.net/mercedes-benz/clase_c/segunda-mano/?MinYear=2017&MaxYear=2021")
-    expect(cochesNetUrl("mercedes-benz/clase_c", { ...q, km: 104100 })).toBe("https://www.coches.net/mercedes-benz/clase_c/segunda-mano/?MinYear=2017&MaxYear=2021&MinKms=54000&MaxKms=154000")
+    expect(cochesNetUrl("mercedes-benz/clase_c", { ...q, km: 104100 })).toBe("https://www.coches.net/mercedes-benz/clase_c/segunda-mano/?MinYear=2017&MaxYear=2021&MinKms=50000&MaxKms=160000")
     expect(cochesNetPaths({ marca: "Audi", modelo: "Q3 Sportback", version: null, anio: 2022, carroceria: "suv_coupe" })).toEqual(["audi/q3_sportback"])
     expect(cochesNetPaths({ marca: "Alfa Romeo", modelo: "Giulia", version: null, anio: 2020, carroceria: "berlina" })).toEqual(["alfa_romeo/giulia"])
   })

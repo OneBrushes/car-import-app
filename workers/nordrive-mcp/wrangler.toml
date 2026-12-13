@@ -18,9 +18,15 @@ VAPID_PUBLIC_KEY = "BNNC4zvxH0BTeTZ0OanZJ3Fe5hyE44mVEPBwVda0-z4vdWrj0cOgn_EnFmWA
 binding = "OAUTH_KV"
 id = "94265d2988b34768a127eaa47ee3e9b4"
 
-# Un solo cron, cada minuto:
-#  · de 06:00 a 06:59 de Madrid, revisión diaria de anuncios (src/revision.ts): 15 coches por minuto (hasta 900 al día, sin mobile.de)
-#  · el resto del tiempo (o cuando ya no queda nada por revisar), la cola del precio de venta en España (src/venta.ts)
+# Caché de 24 h de las páginas de los portales (src/portal-cache.ts). Si se pasa del límite diario de escrituras del plan
+# gratis (1.000), ese día se guarda en Postgres (busquedas_cache) como antes
+[[kv_namespaces]]
+binding = "PORTAL_CACHE"
+id = "16fb4dccd27e4ec5b14695eed9313e09"
+
+# Un solo cron, cada minuto (nunca recalcula precios de venta: eso solo con el botón de la app o si se lo pides a Claude):
+#  · de 06:00 a 06:59 de Madrid, revisión diaria de anuncios (src/revision.ts): 10 coches por minuto con 4–5 s de pausa (sin mobile.de)
+#  · de 03:00 a 03:59, limpieza de fotos de descartados y compactación de los descartados hace más de 30 días
 [triggers]
 crons = ["* * * * *"]
 

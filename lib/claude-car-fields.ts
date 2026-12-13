@@ -24,3 +24,28 @@ export const CAR_WORK_SELECT = [...LIST_COLUMNS, "fotos"].join(", ")
 
 /** Lo que enseña la respuesta corta de guardar_coche / actualizar_coche (shortCarLine) */
 export const SHORT_LINE_SELECT = "id, marca, modelo, version, anio, km, precio_alemania, precio_venta_estimado_espana, beneficio, n_comparables, confianza_precio, precio_venta_fuente, estado, fecha_recalculo, coste_total_espana"
+
+/** JSON con las claves ordenadas (jsonb de Postgres no guarda el orden): para comparar valores */
+export function stableJson(v: unknown): string {
+  if (v === undefined) return "null"
+  if (v === null || typeof v !== "object") return JSON.stringify(v)
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(",")}]`
+  const o = v as Record<string, unknown>
+  return `{${Object.keys(o).sort().filter(k => o[k] !== undefined).map(k => `${JSON.stringify(k)}:${stableJson(o[k])}`).join(",")}}`
+}
+
+/**
+ * De una fila a guardar, solo las columnas cuyo valor cambia respecto a lo guardado (más updated_at si cambia algo).
+ * Así una actualización no reescribe los JSON grandes (desglose, fotos…) si son iguales. changed = false: no hay que escribir.
+ */
+export function changedColumns(row: Record<string, unknown>, current: Record<string, unknown> | null | undefined, always: string[] = ["updated_at"]): { patch: Record<string, unknown>; changed: boolean } {
+  if (!current) return { patch: row, changed: true }
+  const patch: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(row)) {
+    if (always.includes(k)) continue
+    if (!(k in current) || stableJson(v) !== stableJson(current[k])) patch[k] = v
+  }
+  const changed = Object.keys(patch).length > 0
+  if (changed) for (const k of always) if (k in row) patch[k] = row[k]
+  return { patch, changed }
+}

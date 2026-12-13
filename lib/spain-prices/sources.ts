@@ -308,8 +308,9 @@ export function cochesNetUrl(path: string, q: CarQuery, page = 1): string {
   const p = new URLSearchParams()
   if (page > 1) p.set("pg", String(page))
   if (q.anio) { p.set("MinYear", String(q.anio - 2)); p.set("MaxYear", String(q.anio + 2)) }
-  // km ±50.000 (coches.net no filtra por potencia, carrocería ni combustible desde la URL)
-  if (q.km != null) { p.set("MinKms", String(Math.max(0, Math.round((q.km - 50000) / 1000) * 1000))); p.set("MaxKms", String(Math.round((q.km + 50000) / 1000) * 1000)) }
+  // km ±50.000 redondeado a tramos de 10.000: coches del mismo modelo con km parecidos hacen la MISMA búsqueda y comparten la
+  // página de la caché (coches.net no filtra por potencia, carrocería ni combustible desde la URL)
+  if (q.km != null) { p.set("MinKms", String(Math.max(0, Math.floor((q.km - 50000) / 10000) * 10000))); p.set("MaxKms", String(Math.ceil((q.km + 50000) / 10000) * 10000)) }
   return `https://www.coches.net/${path}/segunda-mano/${p.size ? `?${p}` : ""}`
 }
 
